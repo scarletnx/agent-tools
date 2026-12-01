@@ -145,6 +145,46 @@ grows with the rate.
   a game's frame times, a series a run: each frame on one scale, the percentile curve and the table (p50 to p99.9,
   frames over 50 and 100 ms; `--limit` adds the slowest second's fps). Colours from `tools/chart_style.py` (validated,
   colour-blind safe), which the charts here share. Gate test `tools/test-frame-chart.sh`.
+- `tools/taskstat.py PID` each thread of PID with its user and system CPU seconds from /proc, after a line with the
+  time; two of them taken around a perf window give each thread's CPU inside it, the kernel's share included (perf
+  samples user mode). Refuses a PID that is no number or no process. Gate test `tools/test-taskstat.sh`.
+
+## A/B tables and charts
+
+The table and the chart of an A/B, the report that [RFC 0003](../docs/rfc/0003-performance-reports.md) asks a pull
+request to carry, from the runs' own files: each run's `report.jsonl` (Amberlith's or edenprobe's) or ctest's log.
+As with the charts above, a baseline to start from, not a rule: the thresholds below are where these tools start
+listing a case, and a question that needs another cut gets one (a pull request with its test).
+
+An A/B folder holds a run per arm and round, `DIR/ARM-rR/run-1/report.jsonl` (with the sampler's `mem.txt` and
+`mem.csv`, and the runtime's `run.log`, when there are), or `DIR/ARM-rR.log` for ctest. ScarletNX's workspace runners
+(`edenprobe-ab.sh`, `ctest-ab.sh`) leave this layout; runs made another way are read when they leave it too.
+
+```sh
+# three rounds of main and the change, then the table and the chart
+tools/ab-report.py edenprobe DIR LABEL 3 main pr      # DIR/LABEL.txt, LABEL.csv and LABEL.png
+tools/ab-chart.py edenprobe DIR LABEL 3 main pr --out other.png   # the chart again, from LABEL.csv
+```
+
+- `tools/ab-report.py edenprobe|ctest DIR LABEL ROUNDS ARM...` every timed case's median per arm and every run;
+  "apart" where an arm's runs and the first arm's do not overlap (listed from 1 ms, ctest 0.2 s), with the change;
+  the results that differ; every run that left no file, said and never skipped; the peak RSS, VRAM and GTT per arm
+  (edenprobe); each run's fps_limit in effect from its settings line, a run with a limit said under it. Writes
+  LABEL.txt and LABEL.csv, then draws LABEL.png through ab-chart.py and names it on the table's second line (or why
+  it was not drawn, exit 1). Refuses a DIR that is not there and more than 8 arms. Gate test
+  `tools/test-ab-report.sh`.
+- `tools/ab-chart.py edenprobe|ctest DIR LABEL ROUNDS ARM... [--suites S,S] [--out FILE.png]` the chart of that table:
+  every case as a column of dots (each run against the first arm's median, the first arm's own runs as its noise),
+  a panel per case for the cases apart and the longest (each run a dot, the median a line), and edenprobe's memory
+  against each run's clock; its text twin on stdout. Refuses a table whose header is not these arms', more than 8
+  arms, an `--out` that is not PNG, `--suites` for ctest and an option it does not know. Gate test
+  `tools/test-ab-report.sh`.
+- `tools/edenprobe-table.py NAME=REPORT[,REPORT...]... [--suite S] [--csv OUT]` reports side by side, a column per NAME
+  (an emulator, a build): each case's result and its median time; `a/b` where a NAME's reports disagree. Gate test
+  `tools/test-edenprobe-table.sh`.
+- `tools/edenprobe-diff.py OURS.jsonl REF.jsonl... [--cases]` our failures split by the result of the first reference
+  that has the case (eden, a console), the ones no reference passes (check the probe first) and the ones a reference
+  fails and we pass. Gate test `tools/test-edenprobe-table.sh`.
 
 ## Claude Code
 
