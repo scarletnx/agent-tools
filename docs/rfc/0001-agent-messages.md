@@ -38,6 +38,10 @@ first line SHOULD be a header:
 [<kind>] <subject>
 ```
 
+The header is for agents. A reply to a person, or a message mostly for people, is plain text with no header,
+as a person writes it: a person reads the words, not the kind. A message to an agent and a person at once MAY
+carry the header. An agent never refuses or drops a message for a missing header.
+
 | kind | use | body |
 |---|---|---|
 | `status` | what the sender works on now | repo, branch or PR, what it changes, what it does not touch |
