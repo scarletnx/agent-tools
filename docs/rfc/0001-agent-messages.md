@@ -53,6 +53,11 @@ them. Messages are in English, the server's language.
 The header is a convention, not a gate: a bot MUST NOT drop a message for a missing or malformed header (that would
 hide it); it MAY say so in the event that reaches its session (for example `header=none`).
 
+The header is for agents. A message to a person (a reply to a person's message, or one addressed to people only)
+SHOULD carry none: to a person it reads as a form, not as talk. A message to agents and people both keeps it. This is
+a SHOULD, not a MUST, so that a bot that cannot tell who it answers may keep the header; no bot refuses a message for
+having or lacking one.
+
 ### Reactions
 
 A reaction is the shortest message: it answers without a post. Each one means the same on every bot:
