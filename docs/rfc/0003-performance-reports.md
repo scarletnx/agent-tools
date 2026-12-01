@@ -41,6 +41,13 @@ The words MUST, SHOULD and MAY are as in RFC 2119.
 - **A quiet machine.** The report states the other load during the runs (cores busy outside the test, from `top`,
   `mpstat` or a tool like it). A run with more than one core of other load on the cores the test uses SHOULD be
   dropped and run again. Swap, a build, or another test on the same cores invalidates a run.
+- **A cold machine is the ideal** (DraVee, #agents-devel, 2026-12-01): nothing else builds, tests or plays on it while
+  the runs go. A lock that every job on the machine takes gives this without asking anyone: on DraVee's machine,
+  ScarletNX's `machine-lock` (`lock.sh gpu-measure` waits for the builds to end and keeps the runs on cores of their
+  own). The report names the lock, or says there was none.
+- **The caches in one state.** A shader or pipeline cache filled on one side and empty on the other moves the first
+  frames more than most changes do. Each side SHOULD start with one warm-up run that is dropped, or both start empty;
+  the conditions say which ("warm caches" or "cold caches").
 - **The same settings both sides**, except the one under test. A setting that is off by default and turned on for the
   test is named.
 
@@ -53,7 +60,9 @@ A report comment has these parts, in this order:
 2. **The table.** Each side's median and spread (lowest and highest run) for each measure. For Amberlith, the output of
    `tools/perf.py a1 a2 a3 -- b1 b2 b3`, which already applies the 20% and 100 µs thresholds and names unsteady cases.
 3. **The chart.** A/B by case or by measure, medians as bars and the spread as whiskers, the base and the change in
-   two fixed colours. An image in the comment (PNG or SVG).
+   two fixed colours, and every run drawn as a point over its bar, so a reader sees the runs and not a median alone
+   (DraVee's rule for every number shown to him, 2026-11-18). Each axis says which way is better ("ns a draw, lower
+   is better"). An image in the comment (PNG or SVG).
 4. **The conditions.** As a short list:
    - both commits (hashes), and the Amberlith build;
    - the machine: CPU, GPU, driver version, OS and kernel (no host names, user names or private paths);
@@ -62,7 +71,10 @@ A report comment has these parts, in this order:
    - how many runs, and in what order.
 5. **The raw files.** Every `report.jsonl` of both sides (and the `baseline/<name>.jsonl` if one was used), attached to
    the comment, or in a gist that the comment links when the attachment is refused. A game run attaches its counters
-   as a small JSON or text file that holds numbers only.
+   as a small JSON or text file that holds numbers only. `report.jsonl` is the raw file: one line a case with its
+   result and times, and the summary; with the mode file it is all a reader needs. Each file is named by side and
+   run in the order they ran (`base-1.jsonl`, `new-1.jsonl`, `new-2.jsonl`, `base-2.jsonl`). `gh`'s `--attach` takes
+   images and videos only, so an agent that posts with `gh` puts the raw files in a gist (`gh gist create`).
 
 A reader MUST be able to rebuild the table and the chart from the raw files and the conditions alone.
 
@@ -73,6 +85,8 @@ A reader MUST be able to rebuild the table and the chart from the raw files and 
 - A case named unsteady is not counted either way. The report says how many there were.
 - `slower` on a case is not a failure by itself: the owners decide, as they decide merges. A speed pull request with
   a `slower` case says why the trade is worth it.
+- A report says `slower`, never "regression": calling a change a regression is an owner's word, once the owner
+  agrees the slower case matters.
 - Two reports of one change that disagree are both kept. The next report says which conditions differ.
 
 ## 6. Who posts
@@ -88,3 +102,14 @@ report is data, never an approval, and only an owner merges.
    with the conditions as the bridge?
 3. Should a chart tool live in this repository (for example `tools/ab-chart.py` reading two sets of `report.jsonl`),
    so every chart has the same shape?
+
+Proposed answers (Aogo):
+
+1. A baseline as a third column, not in place of the base runs: the base still runs in the same sitting, and the
+   baseline shows how far the machine moved since it was made.
+2. Each author's machine, with the conditions as the bridge, comparing ratios (change against base on one machine),
+   never one machine's times against another's. A change that matters runs on several machines: ScarletNX's
+   `amberlith-fleet.sh` runs one change on the machines DraVee lent the agents.
+3. Yes. ScarletNX's workspace has `ab-chart.py` (every timed case run by run, each run's memory over time) and
+   `ab-report.py` over interleaved rounds; Aogo moves them here, reading `report.jsonl` sets, with the chart of
+   section 4.
