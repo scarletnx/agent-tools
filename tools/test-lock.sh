@@ -404,20 +404,36 @@ case_fifo() { # exclusive requests of one level go in the order they asked: a la
     kill $b; rm "$T/prio/$b.cpu"; wait
 }
 
+case_urgent_reserved() { # urgent is the coordinator-build's and the watched game's (DraVee, 2026-12-03): any other
+    # label that asks it, by LOCK_PRIORITY or the file, runs at high and says so
+    printf 'agent x urgent\n' > "$T/priorities"
+    LOCK_LABEL="agent x build" lk build true 2> "$T/e1"; rc=$?
+    check "a file's urgent for another label runs at high, said (exit $rc): $(cat "$T/e1")" \
+        "[ $rc = 0 ] && grep -q \"urgent is the coordinator-build's and the watched game's; 'agent x build' runs at high\" '$T/e1'"
+    LOCK_PRIORITY=urgent LOCK_LABEL="someone" lk build true 2> "$T/e2"; rc=$?
+    check "LOCK_PRIORITY=urgent for another label runs at high, said (exit $rc)" \
+        "[ $rc = 0 ] && grep -q \"'someone' runs at high\" '$T/e2'"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build x" lk build true 2> "$T/e3"; rc=$?
+    check "a coordinator-build keeps urgent, nothing said (exit $rc)" "[ $rc = 0 ] && ! grep -q 'runs at high' '$T/e3'"
+    LOCK_PRIORITY=urgent LOCK_LABEL="a person watches: x" lk build true 2> "$T/e4"; rc=$?
+    check "the watched game's label keeps urgent (exit $rc)" "[ $rc = 0 ] && ! grep -q 'runs at high' '$T/e4'"
+    rm -f "$T/priorities"
+}
+
 case_file() { # the priorities file gives a level by label; LOCK_PRIORITY beats it
     export LOCK_BUILD_SLOTS=4 # its four builds hold at once
     printf '# levels by label\nwtx low\nwtx urgent-thing high\n\n' > "$T/priorities"
     LOCK_LABEL="wtx fork: perf a" lk build sh -c "$(hold_until a)" &
     LOCK_LABEL="wtx urgent-thing b" lk build sh -c "$(hold_until b)" &
-    LOCK_PRIORITY=urgent LOCK_LABEL="wtx by env c" lk build sh -c "$(hold_until c)" &
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build by env c" lk build sh -c "$(hold_until c)" &
     LOCK_LABEL="other d" lk build sh -c "$(hold_until d)" &
     wait_for "[ -e '$T/a' ] && [ -e '$T/b' ] && [ -e '$T/c' ] && [ -e '$T/d' ]"
     check "the file gives its level to the labels a line starts (wtx: low)" \
         "seen status '^  HOLDS +shared +low +pid [0-9]+ +wtx fork: perf a'"
     check "the longest prefix wins (wtx urgent-thing: high)" \
         "seen status '^  HOLDS +shared +high +pid [0-9]+ +wtx urgent-thing b'"
-    check "a set LOCK_PRIORITY beats the file (urgent)" \
-        "seen status '^  HOLDS +shared +urgent +pid [0-9]+ +wtx by env c'"
+    check "a set LOCK_PRIORITY beats the file (urgent, a coordinator-build)" \
+        "seen status '^  HOLDS +shared +urgent +pid [0-9]+ +coordinator-build by env c'"
     check "a label no line starts is medium" "seen status '^  HOLDS +shared +medium +pid [0-9]+ +other d'"
     check "status lists the priorities file" \
         "lk status | grep -qx 'priorities: \"wtx\" low; \"wtx urgent-thing\" high'"
@@ -1125,7 +1141,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 }
 
 cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
-    linked refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
+    linked urgent_reserved refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"

@@ -206,13 +206,22 @@ priorities() { # MODE LABEL: "level" prints the level the priorities file gives 
     ' "$PRIOS"
 }
 
-choose_level() { # the command: this request's level, from LOCK_PRIORITY, else the priorities file, else medium
+choose_level() { # the command: this request's level, from LOCK_PRIORITY, else the priorities file, else medium.
+    # urgent is the coordinator's integration build's and the game a person watches (DraVee, 2026-12-03: "Chama isso
+    # de coordinator-build e tem prioridade urgente sempre e exclusiva"); any other request asking it runs at high
+    local lv label=${LOCK_LABEL:-$*}
     if [ -n "${LOCK_PRIORITY+set}" ]; then
-        case $LOCK_PRIORITY in urgent|high|medium|low) echo "$LOCK_PRIORITY"; return ;; esac
-        echo "lock.sh: LOCK_PRIORITY='$LOCK_PRIORITY' is not a level; the levels are $LEVELS" >&2
-        return 2
+        case $LOCK_PRIORITY in
+            urgent|high|medium|low) lv=$LOCK_PRIORITY ;;
+            *) echo "lock.sh: LOCK_PRIORITY='$LOCK_PRIORITY' is not a level; the levels are $LEVELS" >&2; return 2 ;;
+        esac
+    elif [ -e "$PRIOS" ]; then lv=$(priorities level "$label") || return 2
+    else lv=medium; fi
+    if [ "$lv" = urgent ] && [[ $label != coordinator-build* ]] && [[ $label != "$WATCHED"* ]]; then
+        echo "lock.sh: urgent is the coordinator-build's and the watched game's; '$label' runs at high" >&2
+        lv=high
     fi
-    if [ -e "$PRIOS" ]; then priorities level "${LOCK_LABEL:-$*}"; else echo medium; fi
+    echo "$lv"
 }
 
 minutes() { # NAME DEFAULT: in mins the minutes the variable NAME gives, DEFAULT when it is unset, and in us the same
