@@ -10,7 +10,7 @@
 set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
-unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS
+unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
 L=${LOCK_SH:-$(dirname "$(readlink -f "$0")")/lock.sh}
@@ -713,7 +713,7 @@ case_minutes() { # LOCK_PATIENCE and LOCK_RETRY take whole or decimal minutes; a
 }
 
 case_split() { # with the CPUs split, no build runs beside a measurement: a measurement waits for a running build to
-    # end and a build waits for a measurement; with no measurement a build takes every CPU, at nice 19; a game still keeps a
+    # end and a build waits for a measurement; with no measurement a build takes every CPU, at LOCK_NICE (0 unset); a game still keeps a
     # measurement out; wrong CPU lists are refused, named
     export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
     taskset -p $$ | sed 's/.*mask: //' > "$T/own"
@@ -734,10 +734,10 @@ case_split() { # with the CPUs split, no build runs beside a measurement: a meas
     LOAD_MAX=1000 lk measure sh -c "taskset -p \$\$ > '$T/maff'; $(hold_until m)" &
     wait_for "[ -e '$T/m' ]"
     lk build sh -c "ps -o ni= -p \$\$ > '$T/bni'; $(stamp b)" &
-    seen status "Builds and tests \(CPUs 1, nice 19; measurements on CPUs 0\)"
+    seen status "Builds and tests \(CPUs 1, nice 0; measurements on CPUs 0\)"
     sleep 1; go m; wait
     check "a build waits for the measurement that holds the CPU lock to end" "before m.end b"
-    check "the build ran at nice 19: $(tr -d ' ' < "$T/bni" 2>/dev/null)" "[ \"\$(tr -d ' ' < '$T/bni')\" = 19 ]"
+    check "the build ran at nice 0 (LOCK_NICE unset): $(tr -d ' ' < "$T/bni" 2>/dev/null)" "[ \"\$(tr -d ' ' < '$T/bni')\" = 0 ]"
     check "the measurement ran on its CPU only: $(cat "$T/maff" 2>/dev/null)" "grep -q 'mask: 1\$' '$T/maff'"
     lk build sh -c "$(stamp ck)"; rc=$?
     check "with no measurement a run that times nothing (a check, marked dirty) still goes beside other work (exit $rc)" \
@@ -882,21 +882,35 @@ case_load_wait() { # a measurement drains the builds' lane before it waits for t
         "[ $rc = 2 ] && grep -q \"LOCK_LOAD_WAIT='x' is not a number of minutes\" '$T/err'"
 }
 
-case_nice() { # a build runs at nice 19 whatever the caller's niceness, with the CPUs split or not, and so does a
-    # gpu-shared test with them split: nice -n 19 adds to the caller's, and a caller at -4 ran its builds at 15. The
-    # caller's niceness here is a nice on PATH that says -4 with no arguments
-    local mode
+case_nice() { # a build runs at LOCK_NICE (0 unset) whatever the caller's niceness, with the CPUs split or not, and so
+    # does a gpu-shared test with them split: nice -n adds to the caller's, so the step is the difference (a caller at -4
+    # asks -n 4 for 0, -n 23 for 19). The caller's niceness here is a nice on PATH that says -4 with no arguments
+    local mode want step
     mkdir -p "$T/bin"
     printf '#!/bin/sh\n[ $# = 0 ] && { echo -4; exit 0; }\necho "$*" > "%s/nice.args"\nshift 2\nexec "$@"\n' "$T" > "$T/bin/nice"
     chmod +x "$T/bin/nice"
-    for mode in "none build" "split build" "split gpu-shared"; do
-        set -- $mode
-        if [ "$1" = split ]; then export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1; else export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=; fi
-        rm -f "$T/nice.args"
-        PATH="$T/bin:$PATH" lk "$2" true
-        check "CPUs split: $1; from a caller at -4 a $2 runs under nice -n 23: $(cat "$T/nice.args" 2>/dev/null)" \
-            "grep -q '^-n 23 true\$' '$T/nice.args'"
+    for want in unset 19; do
+        if [ "$want" = unset ]; then unset LOCK_NICE; step=4; else export LOCK_NICE=$want; step=23; fi
+        for mode in "none build" "split build" "split gpu-shared"; do
+            set -- $mode
+            if [ "$1" = split ]; then export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1; else export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=; fi
+            rm -f "$T/nice.args"
+            PATH="$T/bin:$PATH" lk "$2" true
+            check "LOCK_NICE $want, CPUs split: $1; from a caller at -4 a $2 runs under nice -n $step: $(cat "$T/nice.args" 2>/dev/null)" \
+                "grep -q '^-n $step true\$' '$T/nice.args'"
+        done
     done
+    unset LOCK_NICE
+    LOCK_NICE=x PATH="$T/bin:$PATH" lk build true 2> "$T/err"; rc=$?
+    check "LOCK_NICE=x is refused (exit $rc), named: $(cat "$T/err")" \
+        "[ $rc = 2 ] && grep -q \"LOCK_NICE='x' is not a niceness from 0 to 19; unset, builds run at 0\" '$T/err'"
+    LOCK_NICE=20 PATH="$T/bin:$PATH" lk build true 2> "$T/err"; rc=$?
+    check "LOCK_NICE=20 is refused (exit $rc)" "[ $rc = 2 ] && grep -q \"LOCK_NICE='20'\" '$T/err'"
+    printf '#!/bin/sh\n[ $# = 0 ] && { echo 10; exit 0; }\necho "$*" > "%s/nice.args"\nshift 2\nexec "$@"\n' "$T" > "$T/bin/nice"
+    rm -f "$T/nice.args"
+    LOCK_NICE=0 PATH="$T/bin:$PATH" lk build true 2> "$T/err"
+    check "below the caller's 10, LOCK_NICE=0 runs at 10 and says so: $(cat "$T/err")" \
+        "grep -q '^-n 0 true\$' '$T/nice.args' && grep -q 'LOCK_NICE=0 is below this process.s niceness 10' '$T/err'"
     printf '#!/bin/sh\necho x\n' > "$T/bin/nice"
     PATH="$T/bin:$PATH" lk build true 2> "$T/err"; rc=$?
     check "a nice that gives no niceness stops the build (exit $rc), named: $(cat "$T/err")" \
