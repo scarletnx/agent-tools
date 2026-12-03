@@ -30,19 +30,15 @@
 #                           from then on, those that already wait included (they read it again each second)
 # LOCK_PRIORITY=urgent|high|medium|low orders the requests that wait. Unset, the file priorities in the lock folder
 # gives it, by lines "<label prefix> <level>" (the longest prefix the label starts with wins), else it is medium.
-# LOCK_BUILD_GAP (minutes, default 10): a measurement not started yet lets in first the builds and holds that waited
-#                           for measurements that long, so measurements one after another never keep builds out. The
-#                           wait counts from the first measurement waited for until the command runs, through the
-#                           slots' line; a build that waits while every build slot is held counts only once one is free
+# LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
+#                           builds never wait for a measurement, and without the split they give way as before
 # LOCK_PATIENCE (minutes, default 15): an exclusive request on the CPU lock that shared holders still keep out that long
 # after it asked defers: the shared requests stop giving way to it, and it gets in whenever the CPU lock is free.
 # LOCK_RETRY (minutes, default 15): it asks again that long after it deferred, once the holders that kept it out are
 # gone.
-# LOCK_DRAIN (minutes, default 2): with the CPUs split, a measurement that holds the CPU lock and waits that long for the
-# builds and tests of the builds' lane to end gives the CPU lock back, so the builds behind it go on, and asks again once
-# the holders that kept it out are gone.
-# LOCK_LOAD_WAIT (minutes, default 2): a measurement that holds the CPU lock (and with the CPUs split the builds' lane)
-# and waits that long for the CPUs busy to fall under LOAD_MAX gives them back, so the builds behind it go on, and asks
+# LOCK_DRAIN (minutes, default 2): read and checked, with no effect since 2026-12-03 (T748): a measurement no longer
+# waits for the builds' lane to end; it moves the builds onto their CPUs and runs beside them.
+# LOCK_LOAD_WAIT (minutes, default 2): a measurement that holds the CPU lock and waits that long for the CPUs busy to fall under LOAD_MAX gives them back, so the builds behind it go on, and asks
 # again. The four take whole or decimal minutes; any other value stops the call.
 # LOCK_BUILD_SLOTS (a whole number from 1): how many builds run at once (with the CPUs split the gpu-shared tests too;
 # a hold takes none); the others wait, the higher level first, then the one that asked first. Unset, the number
@@ -183,6 +179,8 @@ cpu_split() { # in MC and BC the measurement's and the builds' CPU lists, both e
         echo "lock.sh: the CPUs split (measurements on $MC, builds on $BC) needs taskset (util-linux), not on PATH" >&2
         return 2
     fi
+    ALLC= # the CPUs the builds get back when no measurement holds: both lists (a bad CPU in neither)
+    [ -z "$MC" ] || ALLC="$MC,$BC"
     return 0
 }
 
@@ -493,17 +491,6 @@ gpu_then_cpu() { # KIND: the GPU lock as KIND, then the CPU lock shared; the GPU
     done
 }
 
-wait_measure() { # a request of the builds' lane waits while a measurement holds the CPU lock exclusive. Its mark
-    # (P/PID.bwait, when it first began to wait for one) stays until its command holds the builds' lock (_lane, _hold take
-    # it away), through the measurements' ends and the slots' line, so measurements that come one after another let it
-    # in once it waited LOCK_BUILD_GAP for them (builds_starved)
-    export LOCK_BWAIT=$P/$$.bwait
-    while cpu_holders; [ "$hx" = 1 ]; do
-        if [ -z "$wm_said" ]; then echo "lock.sh: waits for the measurement that holds the CPU lock to end" >&2; wm_said=1; fi
-        [ -e "$LOCK_BWAIT" ] || echo "$EPOCHSECONDS" > "$LOCK_BWAIT"
-        sleep 1
-    done
-}
 
 # The build slots: about 7 builds ran at once on 10 CPUs (load 63 to 71), each wanting
 # every core, so each one crawled, and a level only ordered the requests that waited. Now at most LOCK_BUILD_SLOTS run:
@@ -616,15 +603,15 @@ wait_watched() { # a build that has not started: while watched says yes, it wait
 }
 
 slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request it gives way to waits for one; within
-    # SECONDS when given, else 1 and its place in line left. With the CPUs split none is taken while a measurement holds
-    # the CPU lock (a build waits for it first: wait_measure); with none a build gives way to a measurement that
+    # SECONDS when given, else 1 and its place in line left. With the CPUs split a build takes one beside a measurement
+    # (it runs on the builds' CPUs); with the CPUs not split a build gives way to a measurement that
     # waits, as before slots, marked on the CPU lock as asking while it waits for a slot (a lower measurement gives way
     # to it as it does to the builds that run)
     local end= cm=
     slotfd= slot=
     [ -z "${1:-}" ] || end=$((SECONDS + $1))
     if in_slot; then
-        if [ -z "$BC" ]; then give_way cpu shared; elif [ -z "$end" ]; then wait_measure; fi
+        [ -n "$BC" ] || give_way cpu shared
         return 0
     fi
     [ -n "$slot_at" ] || slot_at=${EPOCHREALTIME/[.,]/}
@@ -642,12 +629,8 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
                 sleep 1 8>&- 9>&-; continue
             fi
             [ "$cm" = asks ] || { mark cpu shared asks; cm=asks; }
-        elif [ -z "$end" ]; then
-            wait_measure
         fi
-        if [ -n "$BC" ] && [ -n "$end" ] && cpu_holders && [ "$hx" = 1 ]; then
-            smark waits "$slot_at" # a gpu-shared test takes no slot while a measurement holds the CPU lock
-        elif slot_outranked; then
+        if slot_outranked; then
             smark yields "$slot_at"
         elif slot_try; then
             smark holds "${EPOCHREALTIME/[.,]/}" "$slot"
@@ -692,31 +675,9 @@ slot_free() { # is a build slot free: fewer than nslots held in all, the count r
     while read -r sl hp; do [ -z "$sl" ] || held=$((held + 1)); done < <(slots_held)
     [ "$held" -lt "$nslots" ]
 }
-builds_starved() { # has a request of the builds' lane that can get in waited for measurements longer than LOCK_BUILD_GAP
-    # (gap_us)? Measurements one after another kept the builds out for 40 minutes (2026-11-20); a measurement not yet
-    # started then lets them in first. The wait counts from the mark wait_measure wrote, kept through the slots' line:
-    # builds that gave way there wrote it anew at each measurement and never reached the gap, over an hour behind game
-    # A/Bs (2026-11-27). One in the slots' line counts only while a slot is free: with all held it waits for builds,
-    # which a measurement standing aside does not end
-    local f p t k l s state rest free=
-    for f in "$P"/*.bwait; do
-        [ -e "$f" ] || continue
-        p=${f##*/}; p=${p%.bwait}
-        kill -0 "$p" 2> /dev/null || { rm -f "$f"; continue; }
-        read -r t < "$f" 2> /dev/null || continue
-        [ $(((EPOCHSECONDS - t) * 1000000)) -ge "$gap_us" ] || continue
-        if read -r k l s state rest 2> /dev/null < "$P/$p.slot" && [ "$state" != holds ]; then
-            [ -n "$free" ] || { free=0; slot_free && free=1; }
-            [ "$free" = 1 ] || continue
-        fi
-        return 0
-    done
-    return 1
-}
 take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one gives way to waiting
-    local now due rc secs gap_us said_gap=
-    minutes LOCK_BUILD_GAP 10 || exit 2
-    gap_us=$us
+    local now due rc secs
+    minutes LOCK_BUILD_GAP 10 || exit 2 # still checked; no effect since 2026-12-03 (said once by the caller)
     exec 8> "$CPU"
     marked= deferred=0 asks_at=0 blockers=
     waited=${EPOCHREALTIME/[.,]/}; asked=$waited
@@ -744,12 +705,6 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
             *) echo "lock.sh: flock -w $secs -x on $CPU ended with exit $rc" >&2; exit 2 ;;
         esac
         rm -f "$P/$$.cpu"; marked=
-        if [ "$level" != urgent ] && builds_starved; then # not started yet: builds that waited past the gap go first
-            [ -n "$said_gap" ] || { echo "lock.sh: lets in the builds that waited for measurements over $mins min first" >&2; said_gap=1; }
-            flock -u 8
-            sleep 2 8>&- 9>&-
-            continue
-        fi
         # The command has not started, so a request of a higher level that waits by now (one the kernel woke with
         # this one) gets the lock back. Once the command runs it keeps the lock: a holder is never preempted.
         outranked cpu exclusive || return 0
@@ -757,29 +712,21 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
     done
 }
 
-drain_lane() { # with the CPUs split and the CPU lock held, the builds' lane exclusive on descriptor 7: 0 once it has it;
-    # 1 once it gave the CPU lock back, LOCK_DRAIN past, and the holders that kept it out are gone
-    local rc held secs
-    exec 7> "$BUILDL"
-    flock -n -x 7 && return 0
-    echo "lock.sh: the measurement waits for the builds and tests of the builds' lane to end," \
-        "LOCK_DRAIN=$drain_min min at most" >&2
-    printf -v secs '%d.%06d' $((drain / 1000000)) $((drain % 1000000))
-    # 8>&-: a flock left waiting when this script is killed must not keep the CPU lock (2026-11-25, 12 more minutes)
-    LC_ALL=C flock -w "$secs" -x 7 8>&-; rc=$?
-    case $rc in
-        0) return 0 ;;
-        1) ;;
-        *) echo "lock.sh: flock -w $secs -x on $BUILDL ended with exit $rc" >&2; exit 2 ;;
-    esac
-    lane_kept ""; held=$lh
-    [ -z "$held" ] && flock -n -x 7 8>&- && return 0 # the last holder left as the wait ran out
-    echo "lock.sh: the builds' lane is still held by pid ${held//,/, } after LOCK_DRAIN=$drain_min min: the" \
-        "measurement gives the CPU lock back and asks again once they end" >&2
-    exec 7>&-
-    flock -u 8
-    while lane_kept "$held"; do sleep 1 8>&-; done
-    return 1
+repin_lane() { # CPUS: every process of the builds' lane (the holders of the builds' lock and all their descendants,
+    # threads too) moved onto CPUS. A measurement moves them onto the builds' CPUs as it starts and gives them every
+    # CPU back as it ends, so builds use the whole machine except while a measurement runs (DraVee, 2026-12-03, T748)
+    local p q i=0 out pids=()
+    lane_kept ""
+    for p in ${lh//,/ }; do pids+=("$p"); done
+    while [ "$i" -lt "${#pids[@]}" ]; do
+        for q in $(pgrep -P "${pids[$i]}" 2>/dev/null); do pids+=("$q"); done
+        i=$((i + 1))
+    done
+    for p in "${pids[@]}"; do
+        out=$(taskset -a -p -c "$1" "$p" 2>&1 > /dev/null) && continue
+        [ -e "/proc/$p" ] || continue # it ended between the listing and the move
+        echo "lock.sh: taskset -a -p -c $1 $p (a process of the builds' lane) failed: $out" >&2
+    done
 }
 
 load_wait() { # with the CPU lock held (and the lane drained): 0 once the CPUs busy fall under LOAD_MAX; 1 when a request
@@ -1138,6 +1085,14 @@ BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
+if [ -n "$BC" ]; then
+    case $mode in
+        measure|gpu-measure) [ -z "${LOCK_DRAIN+set}" ] || echo "lock.sh: LOCK_DRAIN=$LOCK_DRAIN has no effect since" \
+            "2026-12-03: the measurement runs beside the builds, which move to CPUs $BC" >&2 ;;
+        build|hold|gpu-shared) [ -z "${LOCK_BUILD_GAP+set}" ] || echo "lock.sh: LOCK_BUILD_GAP=$LOCK_BUILD_GAP has no" \
+            "effect since 2026-12-03: with the CPUs split builds never wait for a measurement" >&2 ;;
+    esac
+fi
 case $mode in status|watch) slots_given || exit 2 ;; esac
 wait_free() { # MINUTES: busy, again every 30 s, until it says nothing (0) or MINUTES pass (3, what keeps it said)
     local m=${1:-} until n
@@ -1208,7 +1163,6 @@ case $mode in
     # whole lane (the builds' lock exclusive), and moving the lane to the builds' CPUs only made that wait longer
     # (2026-11-20: five builds on 4 of 12 CPUs, the machine 58% idle, the measurement waiting for them)
     _lane)
-        [ -z "${LOCK_BWAIT:-}" ] || rm -f "$LOCK_BWAIT"
         slot_close
         cpu_holders
         nice19
@@ -1216,11 +1170,10 @@ case $mode in
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
     # line would leave root's zfs pull unguarded while the builds run
     hold)
-        if [ -n "$BC" ]; then wait_measure; flock -o -s "$BUILDL" "$BASH" "$0" _hold "$hpid" "$hsince"
+        if [ -n "$BC" ]; then flock -o -s "$BUILDL" "$BASH" "$0" _hold "$hpid" "$hsince"
         else give_way cpu shared; flock -o -s "$CPU" "$BASH" "$0" _hold "$hpid" "$hsince"; fi ;;
     # The process held for is read from /proc, not signalled: it belongs to another user (root) as a rule
     _hold)
-        [ -z "${LOCK_BWAIT:-}" ] || rm -f "$LOCK_BWAIT"
         echo held
         while started "$1"; [ "$since" = "$2" ]; do sleep 1; done ;;
     # The GPU half is a second lock.sh under the shared CPU lock, so that it gives way on the GPU lock as well
@@ -1255,16 +1208,13 @@ case $mode in
         flock -s 9
         run_fwd "$@" ;;
     measure|gpu-measure)
-        # the builds' lane held exclusive: the builds and tests running now end first, and none starts until the
-        # measurement does (a build waits while the CPU lock is held exclusive: wait_measure). That wait held every
-        # build out for 12 minutes behind one game run, so past LOCK_DRAIN the CPU lock goes
-        # back: the builds behind it run beside the holders that kept it out, and it asks again once those are gone
-        # The lane first: the builds in it run on every CPU, the measurement's too, so the load waits for them. Then
-        # the load, LOCK_LOAD_WAIT at most: the CPU lock held without a bound while something outside the locks keeps
-        # the CPUs busy kept every build out
+        # With the CPUs split the measurement runs beside the builds: it moves the builds' lane onto the builds' CPUs
+        # and waits only for its own CPUs to quieten (LOCK_LOAD_WAIT at most), and gives the builds every CPU back as
+        # it ends. Holding the whole lane for a timed run kept 3/4 of the machine idle for half an hour at a time
+        # (DraVee, 2026-12-03, T748)
         while :; do
             take_cpu
-            if [ -n "$BC" ]; then drain_lane || continue; fi
+            if [ -n "$BC" ]; then repin_lane "$BC"; fi
             load_wait; rc=$?
             [ "$rc" = 0 ] && break
             exec 7>&-
@@ -1278,7 +1228,12 @@ case $mode in
         # command, and both stay locked until it ends (a flock that ran it died of the TERM, and let the GPU go)
         if [ "$mode" = gpu-measure ]; then exec 9> "$GPU"; flock -x 9 7>&- 8>&-; fi
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
-        run_fwd "${pin[@]}" "$@" ;;
+        run_fwd "${pin[@]}" "$@"; rc=$?
+        if [ -n "$BC" ]; then
+            exec 9>&- 8>&- # the locks go first, so a measurement that waits takes the CPUs before the builds widen
+            cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"
+        fi
+        exit "$rc" ;;
     status)  status ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;
     busy)    [ $# -eq 0 ] || usage; busy ;;
