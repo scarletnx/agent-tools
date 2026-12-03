@@ -278,7 +278,7 @@ case_comm() { # status and line name a holder that registered no label by the la
     LOCK_LABEL="outer label" lk build "$T/my holder" &
     wait_for "[ -e '$T/c' ]"
     check "line names a holder whose comm has a space by the label of its lock.sh" \
-        "only line 'cpu outer label | gpu outer label x'"
+        "only line 'cpu outer label | builds 1/3 | gpu outer label x'"
     check "status does too" "seen status 'HOLDS  exclusive medium pid [0-9]+ +outer label\$' GPU"
     go c; wait
 }
@@ -961,6 +961,22 @@ case_slots() { # with LOCK_BUILD_SLOTS=2 a third build waits until one of two en
     touch "$T/left.go"
 }
 
+case_line_slots() { # line shows the build slots while a build holds or waits for one (the builds' lane takes no CPU
+    # lock with the CPUs split, and line said "cpu free" under five builds), and leaves them out when none does
+    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1 LOCK_BUILD_SLOTS=1
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    out=$(lk line 2>&1)
+    check "one build holding: $out" "[ \"\$out\" = 'cpu free | builds 1/1 | gpu free' ]"
+    LOCK_LABEL="the waiter" lk build sh -c "$(stamp w)" &
+    wait_for "in_line 'the waiter'"
+    out=$(lk line 2>&1)
+    check "and one waiting: $out" "[ \"\$out\" = 'cpu free | builds 1/1 +1 | gpu free' ]"
+    go h; wait
+    out=$(lk line 2>&1)
+    check "none left: $out" "[ \"\$out\" = 'cpu free | gpu free' ]"
+}
+
 case_slots_prio() { # a high build that waits for a slot goes before a medium one that asked first
     export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1 LOCK_BUILD_SLOTS=1
     LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
@@ -1178,7 +1194,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
     refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared gap gap_line gap_full
-    drain load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live
+    drain load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"
 R=$(mktemp -d)
 for c in $cases; do
