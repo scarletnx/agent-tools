@@ -1,7 +1,7 @@
 #!/bin/bash
 # lock.sh: one machine, several sessions and agents. Locks taken in a fixed order, so nobody deadlocks and no run
 # lands inside a timing measurement.
-#   lock.sh build   CMD...  shared CPU lock at nice 19: builds, ctest, recompiles, anything that tolerates company. With
+#   lock.sh build   CMD...  shared CPU lock at LOCK_NICE (0 unless set): builds, ctest, recompiles, anything that tolerates company. With
 #                           the CPUs split (below), the builds' lock instead, on the builds' CPUs: it waits for no
 #                           measurement and keeps none out. It does not start while a GPU request labelled
 #                           "$LOCK_WATCHED..." holds or waits (a person plays it), and starts by itself once none does
@@ -11,7 +11,7 @@
 #   lock.sh gpu     CMD...  the exclusive GPU lock, then the shared CPU lock: a game, an emulator, a Vulkan run
 #   lock.sh gpu-shared CMD... the GPU lock shared, then the shared CPU lock: a correctness test that times nothing (a
 #                           headless Vulkan check); several run at once, none beside a gpu or gpu-measure run. With
-#                           the CPUs split, the builds' lock in place of the CPU lock, on the builds' CPUs at nice 19
+#                           the CPUs split, the builds' lock in place of the CPU lock, on the builds' CPUs at LOCK_NICE
 #                           A gpu or gpu-shared request holds nothing while it waits for the GPU, and with the GPU
 #                           it waits GPU_CPU_WAIT seconds (default 10) for the CPU lock, else it gives the GPU back
 #                           and asks again: so it never keeps a measurement or a gpu-measure run out while it waits
@@ -131,7 +131,7 @@ load_ok() { busy=$(cpu_busy "$MC") && [ -n "$busy" ] && awk -v b="$busy" -v m="$
 
 # The CPUs split: with five agents at work the CPUs were never under
 # LOAD_MAX, and a measurement waited for hours. A measurement runs on CPUs of its own, the builds and the tests that time
-# nothing on the others at nice 19, at the same time. On a Ryzen 5 7500F (6 cores, 12 CPUs) that is cores 0 to 3 with
+# nothing on the others at LOCK_NICE, at the same time. On a Ryzen 5 7500F (6 cores, 12 CPUs) that is cores 0 to 3 with
 # their siblings (CPUs 0-3 and 6-9) for measurements and cores 4 and 5 (CPUs 4, 5, 10, 11) for the rest: no core shared.
 cpu_split() { # in MC and BC the measurement's and the builds' CPU lists, both empty for no split; a wrong value stops
     local v name l core c cores n mc= bc=
@@ -805,11 +805,18 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, 
     return "$rc"
 }
 
-nice19() { # in nice19 the command words that run a command at nice 19: nice -n adds to the niceness of this process, and
-    # a caller at -4 ran its builds at 15
-    local n
+nice19() { # in nice19 the command words that run a build at LOCK_NICE (0 when unset): nice -n adds to the niceness of
+    # this process, so the step is the difference, and a niceness below this process's cannot be asked without root
+    local n want=${LOCK_NICE-0}
+    [[ $want =~ ^[0-9]+$ ]] && [ "$want" -le 19 ] ||
+        { echo "lock.sh: LOCK_NICE='$want' is not a niceness from 0 to 19; unset, builds run at 0" >&2; exit 2; }
     n=$(nice) && [[ $n =~ ^-?[0-9]+$ ]] || { echo "lock.sh: nice gave '$n', not this process's niceness" >&2; exit 2; }
-    nice19=(nice -n $((19 - n)))
+    if [ "$want" -lt "$n" ]; then
+        echo "lock.sh: LOCK_NICE=$want is below this process's niceness $n, which only root can lower: the build runs at $n" >&2
+        nice19=(nice -n 0)
+    else
+        nice19=(nice -n $((want - n)))
+    fi
 }
 
 label() { # PID: the label its lock.sh registered, else its command line
@@ -1069,7 +1076,7 @@ status() {
     date +%H:%M:%S
     show "$CPU" CPU cpu
     show "$GPU" GPU gpu
-    [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice 19; measurements on CPUs $MC)" build
+    [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
     show_slots
     show_watched
     if [ -n "$BC" ]; then
@@ -1156,11 +1163,11 @@ case $mode in
         slot_take
         if [ -n "$BC" ]; then LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
         else LOCK_SLOT_FD=$slotfd flock -o -s "$CPU" "$BASH" "$0" _cmd "$@"; fi ;;
-    _cmd) # a build's command with no CPUs split, under the CPU lock, at nice 19: its slot's descriptor closed
+    _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
         slot_close
         nice19
         exec "${nice19[@]}" "$@" ;;
-    # The builds' lane once its lock is held, at nice 19: on the builds' CPUs while a measurement holds the CPU lock,
+    # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
     # else on every CPU it was given. A measurement that asks later lets it end on those CPUs: it waits for the
     # whole lane (the builds' lock exclusive), and moving the lane to the builds' CPUs only made that wait longer
     # (2026-11-20: five builds on 4 of 12 CPUs, the machine 58% idle, the measurement waiting for them)
