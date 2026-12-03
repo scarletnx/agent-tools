@@ -733,9 +733,10 @@ case_minutes() { # LOCK_PATIENCE and LOCK_RETRY take whole or decimal minutes; a
     check "decimal and zero minutes are taken (exit $rc)" "[ $rc = 0 ] && [ -e '$T/ran' ]"
 }
 
-case_split() { # with the CPUs split, no build runs beside a measurement: a measurement waits for a running build to
-    # end and a build waits for a measurement; with no measurement a build takes every CPU, at LOCK_NICE (0 unset); a game still keeps a
-    # measurement out; wrong CPU lists are refused, named
+case_split() { # with the CPUs split a measurement runs beside the builds (DraVee, 2026-12-03, T748): it does not wait
+    # for a running build, which it moves onto the builds' CPUs and gives every CPU back as it ends, and a build does not
+    # wait for it; with no measurement a build takes every CPU, at LOCK_NICE (0 unset); a game still keeps a measurement
+    # out; wrong CPU lists are refused, named
     export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
     taskset -p $$ | sed 's/.*mask: //' > "$T/own"
     lk build sh -c "taskset -p \$\$ | sed 's/.*mask: //' > '$T/faff'"
@@ -744,20 +745,25 @@ case_split() { # with the CPUs split, no build runs beside a measurement: a meas
     lk build sh -c "$(hold_until bm)" &
     wait_for "[ -e '$T/bm' ]"
     LOAD_MAX=1000 lk measure sh -c "$(stamp mm)" &
-    sleep 4; go bm; wait # longer than a measurement takes to get in (a second of load sampled), so one that did not wait shows
-    check "a measurement waits for the build that runs when it asks to end" "before bm.end mm"
-    lk build sh -c "$(hold_until bp); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bpaff'" &
+    wait_for "[ -s '$T/mm' ]"
+    go bm; wait
+    check "a measurement runs beside the build that runs when it asks" "before mm bm.end"
+    lk build sh -c "$(hold_until bp); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bpaff'; $(hold_until bq); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bqaff'" &
     wait_for "[ -e '$T/bp' ]"
-    LOAD_MAX=1000 lk measure sh -c "$(stamp mp)" &
-    sleep 3; go bp; wait # a measurement that drained the lane moved it to the builds' CPUs about once a second
-    check "a build running when a measurement asks keeps every CPU while the measurement waits for it: $(cat "$T/bpaff" 2>/dev/null), the caller $(cat "$T/own")" \
-        "[ -s '$T/bpaff' ] && cmp -s '$T/bpaff' '$T/own' && before bp.end mp"
+    LOAD_MAX=1000 lk measure sh -c "$(hold_until mp)" &
+    wait_for "[ -e '$T/mp' ]"
+    go bp; wait_for "[ -s '$T/bpaff' ]"
+    check "a build running when a measurement starts moves onto the builds' CPU: $(cat "$T/bpaff" 2>/dev/null)" \
+        "[ \"\$(cat '$T/bpaff')\" = 2 ]"
+    go mp; wait_for "[ -e '$T/mp.end' ]"; sleep 1; go bq; wait
+    check "and gets every CPU of the split back once the measurement ends: $(cat "$T/bqaff" 2>/dev/null)" \
+        "[ \"\$(cat '$T/bqaff')\" = 3 ]"
     LOAD_MAX=1000 lk measure sh -c "taskset -p \$\$ > '$T/maff'; $(hold_until m)" &
     wait_for "[ -e '$T/m' ]"
     lk build sh -c "ps -o ni= -p \$\$ > '$T/bni'; $(stamp b)" &
     seen status "Builds and tests \(CPUs 1, nice 0; measurements on CPUs 0\)"
-    sleep 1; go m; wait
-    check "a build waits for the measurement that holds the CPU lock to end" "before m.end b"
+    wait_for "[ -s '$T/b' ]"; go m; wait
+    check "a build runs beside the measurement that holds the CPU lock" "before b m.end"
     check "the build ran at nice 0 (LOCK_NICE unset): $(tr -d ' ' < "$T/bni" 2>/dev/null)" "[ \"\$(tr -d ' ' < '$T/bni')\" = 0 ]"
     check "the measurement ran on its CPU only: $(cat "$T/maff" 2>/dev/null)" "grep -q 'mask: 1\$' '$T/maff'"
     lk build sh -c "$(stamp ck)"; rc=$?
@@ -777,117 +783,23 @@ case_split() { # with the CPUs split, no build runs beside a measurement: a meas
         "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -q \"LOCK_MEASURE_CPUS='0' and LOCK_BUILD_CPUS='': both CPU lists, or both empty\" '$T/err'"
 }
 
-case_gap() { # with the CPUs split, a build that waited for measurements past LOCK_BUILD_GAP goes before the next
-    # measurement, which waits for it to end; measurements one after another kept builds out for 40 minutes (2026-11-20)
-    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
-    LOAD_MAX=1000 lk measure sh -c "$(hold_until m1)" &
-    wait_for "[ -e '$T/m1' ]"
-    lk build sh -c "$(stamp b)" &
-    wait_for "[ -n \"\$(find '$T/prio' -name '*.bwait')\" ]"
-    LOCK_BUILD_GAP=0.02 LOAD_MAX=1000 lk measure sh -c "$(stamp m2)" &
-    sleep 3; go m1; wait
-    check "a build that waited past the gap ran before the next measurement" "before b m2"
-    check "no build's wait mark is left behind" "[ -z \"\$(find '$T/prio' -name '*.bwait')\" ]"
-    LOCK_BUILD_GAP=x lk measure true 2> "$T/err"; rc=$?
-    check "LOCK_BUILD_GAP=x is refused (exit $rc), named: $(cat "$T/err")" \
-        "[ $rc = 2 ] && grep -q \"LOCK_BUILD_GAP='x' is not a number of minutes\" '$T/err'"
-}
 
-case_gap_line() { # with the CPUs split, a build's wait for measurements counts from the first one it waited for, through
-    # the slots' line: at a measurement's end the builds that gave way there to one that asked first dropped their mark,
-    # the next measurement started at once, and they wrote it anew, so none reached LOCK_BUILD_GAP (2026-11-27: builds
-    # waited over an hour behind back-to-back game A/Bs while one high build got in at each end)
-    local hi0 me0 f
-    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
-    LOAD_MAX=1000 lk measure sh -c "$(hold_until m1)" &
-    wait_for "[ -e '$T/m1' ]"
-    LOCK_PRIORITY=high LOCK_LABEL="the high build" lkl build sh -c "$(stamp hi)" &
-    LOCK_LABEL="the medium build" lkl build sh -c "$(stamp me)" &
-    wait_for "[ -n \"\$(bwait_of 'the high build')\" ] && [ -n \"\$(bwait_of 'the medium build')\" ]"
-    hi0=$(bwait_of 'the high build') me0=$(bwait_of 'the medium build')
-    # an urgent build that asked first, first in the slots' line: the two give way to it when the measurement ends
-    sleep 120 & f=$!
-    printf 'slot urgent %s waits %s -\n' "$(tick $f)" "$(date +%s%6N)" > "$T/prio/$f.slot"
-    wait_for "past $(( (hi0 > me0 ? hi0 : me0) * 1000000 )) 4000" # both waited past the next one's gap, 0.05 min
-    go m1
-    check "when the measurement ends both builds give way in the slots' line to the urgent one" \
-        "wait_for \"slot_is 'the high build' yields && slot_is 'the medium build' yields\""
-    LOCK_BUILD_GAP=0.05 LOAD_MAX=1000 lkl measure sh -c "$(stamp m2)" 2> "$T/m2err" &
-    wait_for "[ -e '$T/m2' ] || grep -qs 'lets in the builds' '$T/m2err'"
-    check "the next measurement, LOCK_BUILD_GAP=0.05 min, lets them in first and has not started: $(cat "$T/m2err")" \
-        "[ ! -e '$T/m2' ] && grep -q 'lets in the builds that waited for measurements over 0.05 min first' '$T/m2err'"
-    check "their marks keep the time each first waited for a measurement ($hi0, $me0): $(bwait_of 'the high build'), $(bwait_of 'the medium build')" \
-        "[ \"\$(bwait_of 'the high build')\" = '$hi0' ] && [ \"\$(bwait_of 'the medium build')\" = '$me0' ]"
-    kill "$f"; rm -f "$T/prio/$f.slot"
-    wait
-    check "with the urgent one gone both run before that measurement" "before hi m2 && before me m2"
-}
 
-case_gap_full() { # with the CPUs split, a build that waited for measurements past LOCK_BUILD_GAP and then waits while
-    # every build slot is held waits for builds: the next measurement does not stand aside for it, and it keeps its mark
-    local b0
-    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1 LOCK_BUILD_SLOTS=1
-    mkdir -p "$T/slots"
-    flock -x "$T/slots/1.lock" sh -c "$(hold_until s)" & # the only slot, held outside the builds' lane
-    wait_for "[ -e '$T/s' ]"
-    LOAD_MAX=1000 lk measure sh -c "$(hold_until m1)" &
-    wait_for "[ -e '$T/m1' ]"
-    LOCK_LABEL="the build" lkl build sh -c "$(stamp b)" &
-    wait_for "[ -n \"\$(bwait_of 'the build')\" ]"
-    b0=$(bwait_of 'the build')
-    wait_for "past $((b0 * 1000000)) 4000"
-    go m1
-    LOCK_BUILD_GAP=0.05 LOAD_MAX=1000 lkl measure sh -c "$(stamp m2)" 2> "$T/m2err" &
-    check "the next measurement runs while the build waits for the held slot" "wait_for \"[ -s '$T/m2' ]\" && [ ! -e '$T/b' ]"
-    check "it did not stand aside for that build: $(cat "$T/m2err")" "! grep -q 'lets in the builds' '$T/m2err'"
-    check "the build keeps the time it first waited for a measurement ($b0): $(bwait_of 'the build')" \
-        "[ \"\$(bwait_of 'the build')\" = '$b0' ]"
-    go s; wait
-    check "it runs once the slot is free, after that measurement" "before m2 b"
-}
 
-case_drain() { # with the CPUs split, a measurement that waits past LOCK_DRAIN for the builds' lane gives the CPU lock
-    # back: a build behind it runs beside the holder, and the measurement runs once that one ends; one sent TERM while it
-    # waits leaves no CPU lock held (every build once waited 12 minutes behind one game run)
-    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
-    lkl build sh -c "$(hold_until long)" &
-    wait_for "[ -e '$T/long' ]"
-    LOCK_DRAIN=0.02 LOAD_MAX=1000 lkl measure sh -c "$(stamp m)" 2> "$T/merr" &
-    wait_for "grep -q 'gives the CPU lock back' '$T/merr'"
-    lk build sh -c "$(stamp b)"; rc=$?
-    check "a build behind a measurement that waited past LOCK_DRAIN runs beside the holder (exit $rc)" \
-        "[ $rc = 0 ] && [ -s '$T/b' ] && [ ! -e '$T/long.end' ]"
-    check "the give-back names the holder and LOCK_DRAIN: $(grep -h 'gives the CPU' "$T/merr")" \
-        "grep -q 'still held by pid [0-9][0-9]* after LOCK_DRAIN=0.02 min' '$T/merr'"
-    go long; wait
-    check "the measurement ran once the holder that kept it out ended" "before long.end m"
-    lkl build sh -c "$(hold_until long2)" &
-    wait_for "[ -e '$T/long2' ]"
-    LOCK_DRAIN=5 LOAD_MAX=1000 timeout 60 bash "$L" measure sh -c "$(stamp m2)" 2> "$T/m2err" &
-    mp=$!
-    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ] && grep -q 'LOCK_DRAIN=5 min at most' '$T/m2err'"
-    # TERM to its lock.sh alone, so the flock that waits for the lane lives on: timeout would pass it to the whole group,
-    # that flock too, and a lock.sh hit twice left its marks behind 1 run in 8
-    pkill -TERM -P "$mp"; wait "$mp"
-    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 0 ]"
-    check "a measurement sent TERM while it waits for the builds' lane leaves no CPU lock held" \
-        "[ \$(inkernel cpu HOLDS WRITE) = 0 ] && [ ! -e '$T/m2' ]"
-    go long2; wait
-    LOCK_DRAIN=x lk measure true 2> "$T/err"; rc=$?
-    check "LOCK_DRAIN=x is refused (exit $rc), named: $(cat "$T/err")" \
-        "[ $rc = 2 ] && grep -q \"LOCK_DRAIN='x' is not a number of minutes\" '$T/err'"
-}
 
-case_load_wait() { # a measurement drains the builds' lane before it waits for the load, the load on its CPUs being
-    # theirs too, and gives the CPU lock back once LOCK_LOAD_WAIT passed with the CPUs still busy: held without a
-    # bound, every build waited behind it. LOAD_MAX=0 is never met
+case_load_wait() { # with the CPUs split a measurement waits for the load on its own CPUs only, never for the builds'
+    # lane, and says once that LOCK_DRAIN no longer acts; it gives the CPU lock back once LOCK_LOAD_WAIT passed with the
+    # CPUs still busy: held without a bound, every build waited behind it. LOAD_MAX=0 is never met
     local p rc
     export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
     lkl build sh -c "$(hold_until long)" &
     wait_for "[ -e '$T/long' ]"
     LOCK_DRAIN=5 LOCK_LOAD_WAIT=5 LOAD_MAX=0 bash "$L" measure touch "$T/ran" 2> "$T/derr" & p=$!
-    check "with the load never under LOAD_MAX it drains the builds' lane first" \
-        "wait_for \"grep -q 'waits for the builds and tests of the builds. lane' '$T/derr'\""
+    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ]"
+    lkl build sh -c "$(stamp beside)"
+    check "with the load never under LOAD_MAX a build still starts beside it" "[ -s '$T/beside' ]"
+    check "it never waits for the builds' lane, and says LOCK_DRAIN=5 no longer acts: $(grep -h LOCK_DRAIN "$T/derr" | head -n 1)" \
+        "! grep -q 'builds and tests of the builds. lane' '$T/derr' && grep -q 'LOCK_DRAIN=5 has no effect since 2026-12-03' '$T/derr'"
     kill "$p"; wait "$p"; go long; wait
     export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
     LOCK_LOAD_WAIT=0.02 LOAD_MAX=0 bash "$L" measure touch "$T/ran" 2> "$T/lerr" & p=$!
@@ -1214,8 +1126,8 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 
 cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
     linked refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
-    busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared gap gap_line gap_full
-    drain load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
+    busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared
+    load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"
 R=$(mktemp -d)
 for c in $cases; do
