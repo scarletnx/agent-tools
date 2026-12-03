@@ -862,9 +862,31 @@ short() { # PID: a label for the status bar, at most 18 characters: the declared
     echo "?"
 }
 
-line() { # one line for the status bar: who holds each lock, and how many wait
-    local f name holder kind waits out=""
+slot_counts() { # in sh and sw, the build slots held now (from the kernel) and the requests that wait or yield for one
+    local f p k l s state rest
+    sh=0 sw=0
+    while read -r k rest; do [ -z "$k" ] || sh=$((sh + 1)); done < <(slots_held)
+    for f in "$P"/*.slot; do
+        p=${f##*/}; p=${p%%.*}
+        read -r k l s state rest 2>/dev/null < "$f" || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        case $state in waits|yields) sw=$((sw + 1)) ;; esac
+    done
+}
+
+line() { # one line for the status bar: who holds each lock, and how many wait; the build slots between them while a
+    # build holds or waits for one, since the builds' lane takes no CPU lock with the CPUs split
+    local f name holder kind waits out="" sh sw
     for f in "$CPU:cpu" "$GPU:gpu"; do
+        if [ "$f" = "$GPU:gpu" ]; then
+            slots_given || exit 2
+            slot_counts
+            if [ $((sh + sw)) -gt 0 ]; then
+                out="$out builds $sh/$nslots"
+                [ "$sw" -gt 0 ] && out="$out +$sw"
+                out="$out |"
+            fi
+        fi
         name=${f##*:}; f=${f%:*}
         holder="" kind="" waits=0
         while read -r l; do
