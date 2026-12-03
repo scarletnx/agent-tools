@@ -1217,11 +1217,12 @@ case $mode in
             if [ -n "$BC" ]; then repin_lane "$BC"; fi
             load_wait; rc=$?
             [ "$rc" = 0 ] && break
+            # said before the lock goes, so a build that gets in at once finds the reason already written
+            [ "$rc" != 2 ] || echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
+                "LOCK_LOAD_WAIT=$loadwait_min min: it gives the CPU lock back and asks again" >&2
             exec 7>&-
             flock -u 8
             [ "$rc" = 2 ] || continue
-            echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for LOCK_LOAD_WAIT=$loadwait_min" \
-                "min: it gives the CPU lock back and asks again" >&2
             sleep 2 8>&- 9>&- # the builds that waited for it go first
         done
         # The GPU lock of a gpu-measure run on descriptor 9 of this process, as the CPU lock: a signal goes on to the
