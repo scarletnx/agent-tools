@@ -247,6 +247,27 @@ case_superblock() { # a lock file's key is the device of its file system's super
     kill "$p"; wait
 }
 
+case_linked() { # a lock file that links to another file system is keyed by that file system's device: cpu.lock and
+    # gpu.lock linked into the build disk were keyed by the lock folder's, so status and line said "free" under a
+    # holder and no build gave way to a measurement. findmnt here says 0:99 for the lock folder and 0:63 for the other
+    local p
+    mkdir -p "$T/bin" "$T/other"
+    : > "$T/other/measure.lock"; rm -f "$T/cpu.lock"; ln -s "$T/other/measure.lock" "$T/cpu.lock"
+    printf '#!/bin/sh\ncase "$*" in *"%s/other"*) echo " 0:63 " ;; *) echo " 0:99 " ;; esac\n' "$T" > "$T/bin/findmnt"
+    chmod +x "$T/bin/findmnt"
+    ( exec -a linkedholder sleep 60 ) & p=$!
+    wait_for "[ \"\$(tr '\\0' ' ' < /proc/$p/cmdline 2>/dev/null)\" = 'linkedholder 60 ' ]"
+    printf '1: FLOCK  ADVISORY  WRITE %s 00:3f:%s 0 EOF\n' "$p" "$(stat -L -c %i "$T/cpu.lock")" > "$T/locks"
+    out=$(PATH="$T/bin:$PATH" LOCK_PROC_LOCKS="$T/locks" lk line 2>&1)
+    check "a holder of a linked cpu.lock, on the device of the file it points to (0:63), is found: $out" \
+        "[ \"\$out\" = 'cpu linkedholder x | gpu free' ]"
+    printf '#!/bin/sh\ncase "$*" in *"%s/other"*) exit 1 ;; *) echo " 0:99 " ;; esac\n' "$T" > "$T/bin/findmnt"
+    out=$(PATH="$T/bin:$PATH" LOCK_PROC_LOCKS="$T/locks" lk line 2>&1); rc=$?
+    check "a findmnt that gives no device for the linked file stops the call (exit $rc), named: $out" \
+        "[ $rc = 2 ] && grep -q \"findmnt -no MAJ:MIN -T '$T/other/measure.lock' (where $T/cpu.lock points) gave ''\" <<<\"\$out\""
+    kill "$p"; wait
+}
+
 case_misread() { # a read of /proc/locks that misses a line hides no holder: the kernel gives it a page at a time, and a
     # lock that comes or goes moves the lines after it, so a held lock was missing from 1 read in 30230 beside a test
     # run (a measurement then saw its blocker gone and asked again too early). Here a fifo stands for /proc/locks, and
@@ -1192,7 +1213,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 }
 
 cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
-    refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
+    linked refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared gap gap_line gap_full
     drain load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"

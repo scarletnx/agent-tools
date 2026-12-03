@@ -82,12 +82,24 @@ lock_dev() { # in LDEV the device /proc/locks names the lock folder's file syste
 }
 
 key() { # FILE: the device and inode /proc/locks names a file of the lock folder by ("00:24:660878"), as the kernel
-    # prints them
-    printf '%02x:%02x:%s' $LDEV "$(stat -L -c %i "$1")"
+    # prints them. A lock file that is a link to another file system (cpu.lock and gpu.lock into the build disk here)
+    # is keyed by the device of the file it points to: keyed by the lock folder's, no holder of it was ever found, so
+    # status and line said "free", no build gave way to a measurement, and none saw a watched game
+    local f m dev=$LDEV
+    if [ -L "$1" ]; then
+        f=$(readlink -f -- "$1")
+        m=$(findmnt -no MAJ:MIN -T "$f" 2>/dev/null | tr -d ' ')
+        [[ $m =~ ^[0-9]+:[0-9]+$ ]] || { echo "lock.sh: findmnt -no MAJ:MIN -T '$f' (where $1 points) gave '$m'," \
+            "not the device of its file system" >&2; exit 2; }
+        dev="${m%:*} ${m#*:}"
+    fi
+    printf '%02x:%02x:%s' $dev "$(stat -L -c %i "$1")"
 }
 
 locks() { # FILE: its lines of /proc/locks, the holders and the waiters ("->")
-    locks_k "$(key "$1")"
+    local k
+    k=$(key "$1") || exit 2
+    locks_k "$k"
 }
 
 proc_locks() { # the lines of /proc/locks, read two times, each line once, its number made 0. The kernel gives at most
@@ -834,7 +846,7 @@ owner() { # PID FILE: PID while it lives. A lock taken on a descriptor (`exec 8>
     # fdinfo (the others that have FILE open only wait for it)
     local fd k l
     if [ -e "/proc/$1" ]; then echo "$1"; return; fi
-    k=$(key "$2")
+    k=$(key "$2") || exit 2
     for fd in $(find /proc/[0-9]*/fd -maxdepth 1 -lname "$(readlink -f "$2")" 2>/dev/null); do
         while read -r l; do
             case $l in "lock:"*" $1 $k "*) fd=${fd#/proc/}; echo "${fd%%/*}"; return ;; esac
@@ -1120,7 +1132,9 @@ status() {
 [ $# -ge 1 ] || usage
 mode=$1; shift
 lock_dev
-CPUK=$(key "$CPU") GPUK=$(key "$GPU") BUILDK=$(key "$BUILDL")
+CPUK=$(key "$CPU") || exit 2
+GPUK=$(key "$GPU") || exit 2
+BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
