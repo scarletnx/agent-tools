@@ -41,7 +41,7 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
 
 - `tools/agent-board.py show | lines | note queued|open|done --id ID ... | run --id ID ... -- CMD` every agent's job in one
   small window, so the person at the machine can tell whose window is on their screen and what each job needs. `show`
-  is a plain Tk text above the other windows in the top right corner, refreshed every 3 s, in three groups (running,
+  is a plain Tk text in an ordinary window the window manager places, refreshed every 3 s, in three groups (running,
   waiting to run, ran), each a table with a header row: Agent (`--owner` or `BOARD_OWNER`, else the start of the lock
   label when it is an agent's name, else "an agent (no name)"), What, Needs (the GPU alone or shared, the measurement
   CPUs, a build slot, the builds' CPUs, the screen, the person to play, and how long: `--needs`, `BOARD_NEEDS` or the
