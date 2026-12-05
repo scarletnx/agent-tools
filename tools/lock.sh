@@ -762,6 +762,16 @@ load_wait() { # with the CPU lock held (and the lane drained): 0 once the CPUs b
     return 1
 }
 
+run_mark() { # PID REQ: P/REQ.run, that request REQ's command runs as PID since now, for status: holding the locks is
+    # not running the command. REQ is the lock.sh that registered; a build's _lane or _cmd and a hold's _hold, under
+    # the flock it started, get it as LOCK_RUN_FOR
+    printf '%s %s\n' "$1" "${EPOCHREALTIME/[.,]/}" > "$P/$2.run.tmp" && mv -f "$P/$2.run.tmp" "$P/$2.run"
+}
+run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for the request that started their flock
+    [ -z "${LOCK_RUN_FOR:-}" ] || run_mark $$ "$LOCK_RUN_FOR"
+    unset LOCK_RUN_FOR
+}
+
 fwd_child= # the pid of the command run_fwd runs
 fwd() { [ -z "$fwd_child" ] || kill -"$1" "$fwd_child" 2>/dev/null; } # SIGNAL: passed on to the command
 run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, and returns its exit status once it has
@@ -777,8 +787,7 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, 
         exec "$@" 7>&- 8>&- 9>&-
     ) <&0 &
     fwd_child=$!
-    # P/PID.run: the command's pid and since when, for status: holding the locks is not yet running the command
-    printf '%s %s\n' "$fwd_child" "${EPOCHREALTIME/[.,]/}" > "$P/$$.run.tmp" && mv -f "$P/$$.run.tmp" "$P/$$.run"
+    run_mark "$fwd_child" $$
     while :; do
         wait "$fwd_child"; rc=$?
         kill -0 "$fwd_child" 2>/dev/null || break # a trap ended the wait, not the command
@@ -937,16 +946,15 @@ detail() { # PID: the wait of exclusive request PID on the CPU lock, from its ma
     printf '         it gets the lock as soon as the CPU lock is free\n'
 }
 
-runs() { # PID: under a holder, whether its command runs: the one run_fwd started (P/PID.run: its pid, since when), or
-    # the holder itself when no lock.sh registered under its pid (a build's flock runs the command in its own process);
-    # nothing while a lock.sh holds locks and has not started its command (a gpu-measure run waiting for quiet CPUs)
-    local c at
-    if read -r c at 2>/dev/null < "$P/$1.run"; then
-        printf '         its command runs since %s (%s), pid %s\n' "$(clock "$at")" \
-            "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$c"
-    elif [ ! -s "$WHO/$1" ]; then
-        printf '         its command runs, pid %s\n' "$1"
-    fi
+runs() { # PID: under a holder, whether its command runs, from the mark its request writes as the command starts
+    # (run_mark), read for the lock.sh that registered: PID or the parent that did (a build's flock, a fork of lock.sh
+    # holding its descriptor). Nothing while it holds locks and its command has not started (a gpu-measure run waiting
+    # for quiet CPUs)
+    local p=$1 c at
+    while [ -n "$p" ] && [ "$p" != 1 ] && [ ! -s "$WHO/$p" ]; do ppid_of "$p"; p=$pp; done
+    [ -n "$p" ] && [ "$p" != 1 ] && read -r c at 2>/dev/null < "$P/$p.run" || return 0
+    printf '         its command runs since %s (%s), pid %s\n' "$(clock "$at")" \
+        "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$c"
 }
 
 show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then who yields or defers, from the marks
@@ -1230,11 +1238,12 @@ case $mode in
             wpid=$(cat "$D/whole" 2>/dev/null)
             [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && flock -s "$CPU" true
         fi
-        if [ -n "$BC" ]; then LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
-        else LOCK_SLOT_FD=$slotfd flock -o -s "$CPU" "$BASH" "$0" _cmd "$@"; fi ;;
+        if [ -n "$BC" ]; then LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
+        else LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -s "$CPU" "$BASH" "$0" _cmd "$@"; fi ;;
     _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
         slot_close
         nice19
+        run_for
         exec "${nice19[@]}" "$@" ;;
     # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
     # else on every CPU it was given. A measurement that asks later lets it end on those CPUs: it waits for the
@@ -1244,14 +1253,16 @@ case $mode in
         slot_close
         cpu_holders
         nice19
+        run_for
         if [ "$hx" = 1 ]; then exec taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nice19[@]}" "$@"; fi ;;
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
     # line would leave root's zfs pull unguarded while the builds run
     hold)
-        if [ -n "$BC" ]; then flock -o -s "$BUILDL" "$BASH" "$0" _hold "$hpid" "$hsince"
-        else give_way cpu shared; flock -o -s "$CPU" "$BASH" "$0" _hold "$hpid" "$hsince"; fi ;;
+        if [ -n "$BC" ]; then LOCK_RUN_FOR=$$ flock -o -s "$BUILDL" "$BASH" "$0" _hold "$hpid" "$hsince"
+        else give_way cpu shared; LOCK_RUN_FOR=$$ flock -o -s "$CPU" "$BASH" "$0" _hold "$hpid" "$hsince"; fi ;;
     # The process held for is read from /proc, not signalled: it belongs to another user (root) as a rule
     _hold)
+        run_for
         echo held
         while started "$1"; [ "$since" = "$2" ]; do sleep 1; done ;;
     # The GPU half is a second lock.sh under the shared CPU lock, so that it gives way on the GPU lock as well
