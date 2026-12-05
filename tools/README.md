@@ -42,10 +42,11 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
 - `tools/agent-board.py show | lines | note queued|open|done --id ID ... | run --id ID ... -- CMD` every agent's job in one
   small window, so the person at the machine can tell whose window is on their screen and what each job needs. `show`
   is a plain Tk text in an ordinary window the window manager places, refreshed every 3 s, in three groups (running,
-  waiting to run, ran), each a table with a header row: Agent (`--owner` or `BOARD_OWNER`, else the start of the lock
-  label when it is an agent's name, else "an agent (no name)"), What, Needs (the GPU alone or shared, the measurement
-  CPUs, a build slot, the builds' CPUs, the screen, the person to play, and how long: `--needs`, `BOARD_NEEDS` or the
-  command's timeout), Since/for, Touch? (yours to play, no: script or timer, look, don't close). Running rows on the
+  waiting to run, ran), each a table with a header row: Since/for, Agent (`--owner` or `BOARD_OWNER`, else the start of the lock
+  label when it is an agent's name, else "an agent (no name)"), Needs in short words built from the lane and mode
+  lock.sh status prints (GPU alone, GPU shared, measure CPUs, CPUs shared, build slot, build CPUs, :0, you play, and
+  how long: `--needs`, `BOARD_NEEDS` or `<=N` from the command's timeout), Touch? (yours to play, no: script or timer,
+  look, don't close), and What last, the long one. Running rows on the
   GPU come first, in red; ran keeps the last 3 hours, 8 rows. Its rows are the runs runners note on the board
   (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`; `run` wraps the command between open and done) and
   every holder and waiter of `lock.sh status`, joined by label. `lines` prints the same tables. Gate test
