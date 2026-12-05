@@ -39,6 +39,17 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
 
 ## The machine
 
+- `tools/agent-board.py show | lines | note queued|open|done --id ID ... | run --id ID ... -- CMD` every agent's job in one
+  small window, so the person at the machine can tell whose window is on their screen and what each job needs. `show`
+  is a plain Tk text above the other windows in the top right corner, refreshed every 3 s, in three groups (running,
+  waiting to run, ran), each a table with a header row: Agent (`--owner` or `BOARD_OWNER`, else the start of the lock
+  label when it is an agent's name, else "an agent (no name)"), What, Needs (the GPU alone or shared, the measurement
+  CPUs, a build slot, the builds' CPUs, the screen, the person to play, and how long: `--needs`, `BOARD_NEEDS` or the
+  command's timeout), Since/for, Touch? (yours to play, no: script or timer, look, don't close). Running rows on the
+  GPU come first, in red; ran keeps the last 3 hours, 8 rows. Its rows are the runs runners note on the board
+  (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`; `run` wraps the command between open and done) and
+  every holder and waiter of `lock.sh status`, joined by label. `lines` prints the same tables. Gate test
+  `tools/test-agent-board.sh`.
 - `tools/lock.sh build|measure|gpu|gpu-shared|gpu-measure CMD...` runs CMD under the machine's locks, so builds, timed
   runs and GPU runs share one machine without landing in each other's numbers: builds share a lane (at most
   `LOCK_BUILD_SLOTS` at once, at nice 19 whatever the caller's), a measurement takes the CPUs exclusive (with the CPUs
