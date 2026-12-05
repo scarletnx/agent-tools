@@ -40,6 +40,9 @@
 # waits for the builds' lane to end; it moves the builds onto their CPUs and runs beside them.
 # LOCK_LOAD_WAIT (minutes, default 2): a measurement that holds the CPU lock and waits that long for the CPUs busy to fall under LOAD_MAX gives them back, so the builds behind it go on, and asks
 # again. The four take whole or decimal minutes; any other value stops the call.
+# LOCK_WHOLE=1 on a measure or gpu-measure: the measurement takes the whole machine, as before the split: the builds
+# that run when it asks end first, and none starts until it ends (DraVee, 2026-12-05: a price table, such as
+# tools/vkcost's, needs the CPU cold too). Unset or 0, it runs beside the builds; any other value stops the call.
 # LOCK_BUILD_SLOTS (a whole number from 1): how many builds run at once (with the CPUs split the gpu-shared tests too;
 # a hold takes none); the others wait, the higher level first, then the one that asked first. Unset, the number
 # lock.sh slots N wrote in the lock folder's build-slots, else 3. Any other value, in either, stops the call. A request
@@ -244,6 +247,11 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     drain=$us drain_min=$mins
     minutes LOCK_LOAD_WAIT 2 || return 2
     loadwait=$us loadwait_min=$mins
+    case ${LOCK_WHOLE-0} in
+        0|1) ;;
+        *) echo "lock.sh: LOCK_WHOLE='$LOCK_WHOLE' is not 1 or 0; unset, it is 0: a measurement runs beside the builds" >&2
+           return 2 ;;
+    esac
     slots_given
 }
 
@@ -1161,6 +1169,13 @@ case $mode in
         # the command holds the slot with this script, and _lane or _cmd closes it before the command runs
         watch_on=1
         slot_take
+        # a whole-machine measurement (LOCK_WHOLE=1) holds the CPU lock and waits for the builds' lock exclusive: a
+        # build that asks meanwhile waits for the CPU lock, so builds that keep coming never starve it
+        # (not a build inside a build: its outer one holds the builds' lock that the measurement waits for)
+        if [ -n "$BC" ] && ! in_slot; then
+            wpid=$(cat "$D/whole" 2>/dev/null)
+            [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && flock -s "$CPU" true
+        fi
         if [ -n "$BC" ]; then LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
         else LOCK_SLOT_FD=$slotfd flock -o -s "$CPU" "$BASH" "$0" _cmd "$@"; fi ;;
     _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
@@ -1221,15 +1236,21 @@ case $mode in
         # and waits only for its own CPUs to quieten (LOCK_LOAD_WAIT at most), and gives the builds every CPU back as
         # it ends. Holding the whole lane for a timed run kept 3/4 of the machine idle for half an hour at a time
         # (DraVee, 2026-12-03, T748)
+        whole=; [ -n "$BC" ] && [ "${LOCK_WHOLE-0}" = 1 ] && whole=1
         while :; do
             take_cpu
-            if [ -n "$BC" ]; then repin_lane "$BC"; fi
+            if [ -n "$whole" ]; then
+                # the whole machine: the builds that run end, and the mark keeps new ones waiting for the CPU lock
+                echo $$ > "$D/whole"
+                exec 6> "$BUILDL"; flock -x 6 7>&- 9>&-
+            elif [ -n "$BC" ]; then repin_lane "$BC"; fi
             load_wait; rc=$?
             [ "$rc" = 0 ] && break
             # said before the lock goes, so a build that gets in at once finds the reason already written
             [ "$rc" != 2 ] || echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
                 "LOCK_LOAD_WAIT=$loadwait_min min: it gives the CPU lock back and asks again" >&2
             exec 7>&-
+            [ -z "$whole" ] || { rm -f "$D/whole"; exec 6>&-; }
             flock -u 8
             [ "$rc" = 2 ] || continue
             sleep 2 8>&- 9>&- # the builds that waited for it go first
@@ -1239,6 +1260,7 @@ case $mode in
         if [ "$mode" = gpu-measure ]; then exec 9> "$GPU"; flock -x 9 7>&- 8>&-; fi
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
         run_fwd "${pin[@]}" "$@"; rc=$?
+        if [ -n "$whole" ]; then rm -f "$D/whole"; exec 6>&-; fi
         if [ -n "$BC" ]; then
             exec 9>&- 8>&- # the locks go first, so a measurement that waits takes the CPUs before the builds widen
             cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"
