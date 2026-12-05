@@ -1,67 +1,132 @@
 #!/bin/bash
 # Gate test of agent-board.py: the board's lines, its run wrapper, and the window's text (three groups, each a table
-# with its header row), from a board file and a lock.sh status of the test's own. No window opens. A second or two.
+# with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens. A few
+# seconds.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd); B=${AGENT_BOARD_PY:-$HERE/agent-board.py}; fails=0
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+tmp=$(mktemp -d); bg=()
+trap 'kill "${bg[@]}" 2>/dev/null; rm -rf "$tmp"' EXIT
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "     rc=$rc out: $out"; fails=$((fails + 1)); fi; }
-export AGENT_BOARD_FILE=$tmp/board.jsonl AGENT_BOARD_LOCK=$tmp/lock.sh PYTHONDONTWRITEBYTECODE=1
+export AGENT_BOARD_FILE=$tmp/board.jsonl AGENT_BOARD_LOCK=$tmp/lock.sh PYTHONDONTWRITEBYTECODE=1 AGENT_BOARD_HOSTS=
 unset BOARD_OWNER LOCK_WHO BOARD_NEEDS AGENT_BOARD_AGENTS
 printf 'cat "$(dirname "$0")/status" 2>/dev/null\n' > "$tmp/lock.sh"
-# pids no process has (above pid_max), so no real process's environment is read
-cat > "$tmp/status" <<'EOF'
+touch -d '-1 hour' "$tmp/lock.sh" # older than every process here: a holder's lock.sh says when its command runs
+# two processes that look like a lock.sh with lock.sh's own label (its command's words, cut at 100), and the command
+# one of them runs
+long="make -j8 $(printf 'target%02d ' $(seq 1 20))END"
+python3 -c 'import time; time.sleep(60)' /x/lock.sh build $long & bg+=($!); p1=$!
+python3 -c 'import time; time.sleep(60)' /x/lock.sh gpu runme ARG & bg+=($!); p2=$!
+python3 -c 'import time; time.sleep(60)' runme ARG FULL-CMD-MARK & bg+=($!); c2=$!
+for i in $(seq 1 50); do grep -q FULL-CMD-MARK "/proc/$c2/cmdline" 2>/dev/null && break; sleep 0.05; done
+h1=$(date -d '-130 sec' +%T)
+# pids 9000xxx: above pid_max, so no real process's environment is read; $$ is this shell, a holder that has not
+# started its command
+cat > "$tmp/status" <<EOS
 17:00:00
 CPU:
-  HOLDS  exclusive high   pid 9000101  xspe-flip-mode title b-1
-         holding since 16:58 (2 min)
+  HOLDS  exclusive high   pid 9000101  xspe-flip-mode title b-1 timeout 300
+         its command runs since $h1 (2 min), pid 9000111
+  HOLDS  exclusive high   pid $$  a248 title, timed
 GPU:
-  HOLDS  exclusive high   pid 9000101  xspe-flip-mode title b-1
-         holding since 16:58 (2 min)
+  HOLDS  exclusive high   pid 9000101  xspe-flip-mode title b-1 timeout 300
+         its command runs since $h1 (2 min), pid 9000111
+  HOLDS  shared    medium pid $p2  runme ARG
+         its command runs since $h1 (2 min), pid $c2
   waits  shared    high   pid 9000202  xspe-run: bf4 (ps3)
   waits  shared    medium pid 9000505  Aogo PS1: re1 title on :0
-         waits for 'xspe-flip-mode title b-1' (pid 9000101) to end, since 16:59 (1 min)
+         waits for 'xspe-flip-mode title b-1' (pid 9000101) to end, since 16:59:00 (1 min)
   waits  exclusive urgent pid 9000606  DraVee watches: xspe dg3 (ps3)
 Builds and tests (CPUs 4,5, nice 0):
   HOLDS  shared    medium pid 9000303  Afugo ps2 kit build timeout 600 ninja
-         holding since 16:59 (1 min)
+         its command runs, pid 9000303
+  waits  shared    low    pid $p1  ${long:0:100}
 Build slots (lock.sh slots 8): 1 held, 7 free, 0 waiting
   HOLDS  slot 1    medium pid 9000304  Afugo ps2 kit build timeout 600 ninja
-EOF
+         holding since 16:59:00 (1 min)
+EOS
 run() { out=$(python3 "$B" "$@" 2>&1); rc=$?; }
-row() { grep -E "^[* ] .{24}  $1" <<<"$out"; } # the row whose Agent cell (the second column) starts with $1
+row() { grep -E "^[* ] .{59}  $1" <<<"$out"; } # the row whose Agent cell (the seventh column) starts with $1
+T='[0-9]{2}:[0-9]{2}:[0-9]{2}'
 
 run lines
-check "three groups, each with its header row (Since/for first, What last), in order" '[ $rc -eq 0 ] && [ "$(grep -c "^  Since/for  *Agent  *Needs  *Touch?  *What$" <<<"$out")" = 3 ] && [ "$(grep -E "^(RUNNING|WAITING TO RUN|RAN)" <<<"$out" | cut -c1-7 | tr "\n" ,)" = "RUNNING,WAITING,RAN (th," ]'
-check "the time now first, to the second" 'grep -qE "^now [0-9]{2}:[0-9]{2}:[0-9]{2}$" <<<"$(sed -n 1p <<<"$out")"'
-check "running: the GPU's holder first, marked red (*), its since, short needs, touch, what" 'sed -n 4p <<<"$out" | grep -qE "^\* 16:58 \(2 min\) +an agent \(no name\) +measure CPUs, GPU alone +no: scripted/timed +xspe-flip-mode title b-1$"'
-check "a job in two lanes is one row; an agent from the start of its label; a timeout as <=10 min" 'row "Afugo" | grep -qE "^  16:59 \(1 min\) +Afugo +build CPUs, build slot, <=10 min +- +ps2 kit build timeout 600 ninja$" && [ "$(row Afugo | wc -l)" = 1 ]'
-check "waiting: a named label (Aogo PS1: ...) and the screen it will open on" 'row "Aogo PS1" | grep -qE "^  16:59 \(1 min\) +Aogo PS1 +GPU shared, :0 +- +re1 title on :0$"'
-check "waiting: a run the person plays: you play, yours to play" 'row "DraVee watches" | grep -qE "GPU alone, you play +yours to play +xspe dg3 \(ps3\)$"'
-check "a row with no name says so" 'grep -qE "^  waiting +an agent \(no name\) +GPU shared +- +xspe-run: bf4 \(ps3\)$" <<<"$out"'
+check "three groups, each with its header row (Since, For, Left, Priority, PID, Host first, What last), in order" '[ $rc -eq 0 ] && [ "$(grep -c "^  Since  *For  *Left  *Priority  *PID  *Host  *Agent  *Needs  *You  *What$" <<<"$out")" = 3 ] && [ "$(grep -E "^(RUNNING|WAITING TO RUN|RAN)" <<<"$out" | cut -c1-7 | tr "\n" ,)" = "RUNNING,WAITING,RAN (th," ]'
+check "the time now first, to the second" 'sed -n 1p <<<"$out" | grep -qE "^now $T$"'
+check "running: the GPU's holder first, red (*): since its command started, for, left of its timeout 300, priority, its command's pid, this PC" 'sed -n 4p <<<"$out" | grep -qE "^\* $h1 +2m1[0-2]s +2m(4[89]|50)s +high +9000111 +this PC +an agent \(no name\) +measure CPUs, GPU alone, <=5 min +hands off +xspe-flip-mode title b-1 timeout 300$"'
+check "a held lock whose command has not started waits, since its lock.sh began, with its pid" 'awk "/^WAITING/{f=1} /^RAN/{f=0} f" <<<"$out" | grep -qE "^  $T +[0-9hms]+ +- +high +$$ +this PC +an agent \(no name\) +measure CPUs +hands off +a248 title, timed$" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -q a248'
+check "a build whose lane holder is its command: running, one row, its pid; a timeout as <=10 min" 'row "Afugo" | grep -qE "^  - +- +- +medium +9000303 +this PC +Afugo +build CPUs, build slot, <=10 min +- +ps2 kit build timeout 600 ninja$" && [ "$(row Afugo | wc -l)" = 1 ]'
+check "waiting: a named label (Aogo PS1: ...) and the screen it will open on" 'row "Aogo PS1" | grep -qE " +medium +9000505 +this PC +Aogo PS1 +GPU shared, :0 +- +re1 title on :0$"'
+check "waiting: a run the person plays: you play, play it" 'row "DraVee watches" | grep -qE " urgent +9000606 +this PC +DraVee watches +GPU alone, you play +play it +xspe dg3 \(ps3\)$"'
+check "lock.sh's own label (cut at 100): the whole command line" 'grep -qE " low +$p1 +this PC .* make -j8 target01 .* target20 END$" <<<"$out"'
+check "lock.sh's own label on a running job: its command's own command line" 'grep -qE "^\* $h1 .* $c2 +this PC .* runme ARG FULL-CMD-MARK$" <<<"$out"'
+touch -d '+1 hour' "$tmp/lock.sh"; run lines; touch -d '-1 hour' "$tmp/lock.sh"
+check "a holder whose lock.sh is older than lock.sh: waiting, said so" 'grep -qE " $$ +this PC .* \[holds its locks; its lock.sh, older than .*lock.sh, does not say when its command runs\] a248 title, timed$" <<<"$out"'
+run lines
+check "a holder whose lock.sh is newer than lock.sh: no such word" '! grep -q "older than" <<<"$out"'
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
-check "a queued board run joins its lock job by label: one row, its needs, its touch" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  queued [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+s +AF52 +GPU shared, :0, ~2 min +no: script or timer +xspe-run: bf4 \(ps3\)$"'
-run run --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 -- sh -c 'python3 "$0" lines > "$1"; exit 7' "$B" "$tmp/during"
+check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'
+run run --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 -- sh -c 'for i in $(seq 1 100); do grep -q cmd_pid "$2" && break; sleep 0.05; done; python3 "$0" lines > "$1"; exit 7' "$B" "$tmp/during" "$AGENT_BOARD_FILE"
 check "run: the command's exit (7) comes back, and the board keeps it" '[ $rc -eq 7 ] && [ "$(jq -r "select(.id == \"a1\" and .event == \"done\") | .rc" "$AGENT_BOARD_FILE")" = 7 ]'
-check "while it ran: in the running group, red, first, on :0" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" "$tmp/during" | sed -n 3p | grep -qE "^\* on :0 [0-9]{2}:[0-9]{2}:[0-9]{2}, [0-9]+s +AF52 "'
+cpid=$(jq -r 'select(.id == "a1" and .event == "open" and .cmd_pid) | .cmd_pid' "$AGENT_BOARD_FILE")
+check "while it ran: running, red, first, its left of ~2 min, its command's pid ($cpid)" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" "$tmp/during" | sed -n 3p | grep -qE "^\* $T +[0-9]+s +(1m5[0-9]s|2m00s) +high +$cpid +this PC +AF52 "'
 run lines
-check "after: in the ran group, its exit said" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  done [0-9]{2}:[0-9]{2}:[0-9]{2}, exit 7 +AF52 "'
-python3 "$B" note queued --id a2 --what "xspe-run: re1 (ps1)" --pid 999999999 > /dev/null
+check "after: ran, For its length and Left when it ended, its exit said" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  $T +[0-9]+s +$T +high +$cpid +this PC +AF52 .* \[exit 7\] xspe-run: bf4 \(ps3\)$"'
+python3 "$B" note queued --id a2 --what "xspe-run: re1 (ps1)" --pid 9999999 > /dev/null
 BOARD_OWNER="Aogo PS1" BOARD_NEEDS="~30 s" python3 "$B" note queued --id a4 --what "Aogo PS1: a run of mine" --pid $$ > /dev/null
 run lines
-check "a runner gone with no done line: ran, said gone" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  gone [0-9:]{8} \(no done\) +an agent \(no name\) .* xspe-run: re1 \(ps1\)$"'
+check "a runner gone with no done line: ran, said gone" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  $T +- +- +- +9999999 +this PC +an agent \(no name\) .* \[gone, no done line\] xspe-run: re1 \(ps1\)$"'
 check "BOARD_OWNER and BOARD_NEEDS; a label that opens with its owner does not say it twice" 'grep -qE "Aogo PS1 +~30 s .* a run of mine$" <<<"$out" && ! grep -q "Aogo PS1: a run" <<<"$out"'
 ( python3 "$B" run --id a3 --what "a long one" -- sleep 30 & echo $! > "$tmp/pid"; wait ) &
 for i in $(seq 1 50); do [ -s "$tmp/pid" ] && jq -e 'select(.id == "a3" and .event == "open")' "$AGENT_BOARD_FILE" > /dev/null 2>&1 && break; sleep 0.1; done
-kill -TERM "$(cat "$tmp/pid")"; wait
+kill -TERM "$(cat "$tmp/pid")"; wait "$!"
 check "TERM goes to the command; the board keeps its exit (143)" '[ "$(jq -r "select(.id == \"a3\" and .event == \"done\") | .rc" "$AGENT_BOARD_FILE")" = 143 ]'
-# a live cell: the time since its start to the second, worked out when shown (the window does it every second)
+# the cells worked out when shown (the window does it every second), the limits read from a needs text, a time today
 out=$(python3 -c "
-import importlib.util, sys
+import importlib.util, time
 s = importlib.util.spec_from_file_location('ab', '$B'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
-print(m.cell(('live', 'on :0 ', 1000.0), 1092.4)); print(m.span(14), m.span(134), m.span(3725))
+print(m.cell(('for', 1000.0, None), 1092.4), m.cell(('for', 1000.0, 1014.0), 5000), m.cell(('left', 1100.0), 1092.4),
+      m.cell(('left', 1000.0), 1092.4).replace(' ', '_'), m.span(14), m.span(134), m.span(3725))
+print([m.limit_of(t) for t in ('<=10 min', '~90 s', 'up to 2 h', 'GPU shared, ~30 s', '2 GB', '')])
+now = time.time(); later = time.strftime('%H:%M:%S', time.localtime(now + 3600)); t = m.at_today(later, now)
+print(round((now - t) / 3600), m.clock(t) == later)
 " 2>&1); rc=$?
-check "a live cell at 92 s past its start: on :0 HH:MM:SS, 1m32s; durations 14s, 2m14s, 1h02m" '[ $rc -eq 0 ] && grep -qE "^on :0 [0-9]{2}:[0-9]{2}:[0-9]{2}, 1m32s$" <<<"$out" && grep -qx "14s 2m14s 1h02m" <<<"$out"'
+check "cells: for 1m32s, a run of 14s, 7s left, over 1m32s; spans 14s 2m14s 1h02m" '[ $rc -eq 0 ] && sed -n 1p <<<"$out" | grep -qx "1m32s 14s 7s over_1m32s 14s 2m14s 1h02m"'
+check "limits: <=10 min 600, ~90 s 90, up to 2 h 7200, the first time in a needs text, none in 2 GB or nothing" 'sed -n 2p <<<"$out" | grep -qxF "[600, 90, 7200, 30, None, None]"'
+check "a since an hour later than now is yesterday's (a job that began before midnight)" 'sed -n 3p <<<"$out" | grep -qx "23 True"'
+# the window's queue: lock.sh status only when machine-lock's records (who, prio, slots) changed, or a minute passed
+mkdir -p "$tmp/locks/who" "$tmp/locks/prio" "$tmp/locks/slots"
+printf 'echo call >> "%s/calls"; cat "%s/status"\n' "$tmp" "$tmp" > "$tmp/count.sh"
+out=$(CLAUDE_LOCK_DIR=$tmp/locks AGENT_BOARD_LOCK=$tmp/count.sh python3 -c "
+import importlib.util, os, time
+s = importlib.util.spec_from_file_location('ab', '$B'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+c = {}; t = time.time()
+m.queue(c, t); m.queue(c, t + 3)
+print(sum(1 for _ in open('$tmp/calls')))
+time.sleep(0.01); open('$tmp/locks/who/123', 'w').close()
+j = m.queue(c, t + 6); print(sum(1 for _ in open('$tmp/calls')), len(j))
+m.queue(c, t + 9); m.queue(c, t + 6 + m.QUEUE_MAX_AGE_S); print(sum(1 for _ in open('$tmp/calls')))
+" 2>&1); rc=$?
+check "the queue: one lock.sh status while nothing changes, another when a record changes, another after a minute" '[ $rc -eq 0 ] && [ "$(tr "\n" " " <<<"$out")" = "1 2 8 3 " ]'
+# the other machines: their ps over an ssh of the test's own; one answers nothing
+cat > "$tmp/ssh" <<'EOS'
+#!/bin/bash
+host=${@: -2:1}
+case $host in
+popola) printf '%s\n' '  100     1  3600 bash -c cd /root/aogo-x && bash /root/run.sh' '  101   100  3599 bash /root/run.sh' \
+    '  102   101  3598 timeout 7200 ctest --test-dir /root/aogo-x/build' '  103   102  3598 ctest --test-dir /root/aogo-x/build' \
+    '  200     1    50 sshd: root' ;;
+zero) printf '%s\n' '  300     1   120 bash /root/zero-run.sh' '  301   300   119 ninja -C /root/aogo-y/build' ;;
+*) echo "ssh: connect to host $host: No route to host" >&2; exit 255 ;;
+esac
+EOS
+chmod +x "$tmp/ssh"
+python3 "$B" note open --id r1 --host zero --pid 300 --owner AF52 --what "zero: #270 suite" --needs "<=1 h" > /dev/null
+python3 "$B" note open --id r2 --host popola --pid 999 --owner AF52 --what "popola: an old one" > /dev/null
+AGENT_BOARD_HOSTS="popola zero down" AGENT_BOARD_SSH=$tmp/ssh run lines
+check "a job of ours on popola no board run names: one row, its topmost process, Host popola, left of its child's timeout" '[ "$(grep -c "aogo-x" <<<"$out")" = 1 ] && grep -qE "^  $T +(59m59s|1h00m) +(1h00m|59m59s) +- +100 +popola +an agent \(no name\) +- +- +bash -c cd /root/aogo-x && bash /root/run.sh$" <<<"$out"'
+check "a run registered on zero: its board row, Host zero, its child left out" '[ "$(grep -c "zero" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +(59m59s|1h00m|59m5[0-9]s) +- +300 +zero +AF52 +<=1 h +- +zero: #270 suite$"'
+check "a registered run whose process is gone there: ran, gone" 'grep -qE "^  $T +- +- +- +999 +popola +AF52 .*\[gone, no done line\] popola: an old one$" <<<"$out"'
+check "a machine that answers nothing: said, with its name" 'grep -qx "down: ssh gave no answer, its jobs are not shown" <<<"$out"'
 rm "$tmp/lock.sh"; run lines
 check "a lock.sh that gives no status: said, the board still shown" '[ $rc -eq 0 ] && grep -q "status gave no answer" <<<"$out"'
 run note started --id x; check "an event that is not queued, open or done is refused with it" '[ $rc -eq 2 ] && grep -qF "started" <<<"$out"'
