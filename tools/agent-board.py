@@ -14,8 +14,8 @@ waiter of machine-lock (lock.sh status: builds, tests, GPU runs, measurements).
         the window's text: three groups, running, waiting to run and ran, each a table with a header row
         (Agent, What, Needs, Since/for, Touch?); a row on the GPU starts with "*" (red in the window)
     agent-board.py show
-        the window on DISPLAY: those tables, refreshed every 3 s, above the other windows in the top right corner;
-        refused with no DISPLAY
+        the window on DISPLAY: those tables, refreshed every 3 s, an ordinary window the window manager places (it
+        can be moved, raised or minimised); refused with no DISPLAY
 
 A row says which agent it is (--owner or BOARD_OWNER of its run or of its lock process, else the start of its lock
 label when that is an agent's name, else "an agent (no name)"), what it is, what it needs in plain words (the GPU
@@ -324,9 +324,7 @@ def show():
     import tkinter as tk
     root = tk.Tk()
     root.title('agent-board')
-    root.attributes('-topmost', True)
-    w, h = 1240, 420
-    root.geometry(f'{w}x{h}+{max(0, root.winfo_screenwidth() - w - 16)}+40')
+    root.geometry('1240x420')  # a size only: the window manager places it, and it stays an ordinary window
     box = tk.Text(root, font=('DejaVu Sans Mono', 9), wrap='none', bg='#1e1e24', fg='#e8e8ea', borderwidth=0)
     box.pack(fill='both', expand=True)
     box.tag_configure('head', foreground='#8ab4f8', font=('DejaVu Sans Mono', 9, 'bold'))
