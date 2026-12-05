@@ -39,23 +39,33 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
 
 ## The machine
 
-- `tools/agent-board.py show | lines | note queued|open|done --id ID ... | run --id ID ... -- CMD` every agent's job in one
-  small window, so the person at the machine can tell whose window is on their screen and what each job needs. `show`
-  is a plain Tk text in an ordinary window the window manager places, refreshed every 3 s, in three groups (running,
-  waiting to run, ran), each a table with a header row: Since/for, Agent (`--owner` or `BOARD_OWNER`, else the start of the lock
-  label when it is an agent's name, else "an agent (no name)"), Needs in short words built from the lane and mode
-  lock.sh status prints (GPU alone, GPU shared, measure CPUs, CPUs shared, build slot, build CPUs, :0, you play, and
-  how long: `--needs`, `BOARD_NEEDS` or `<=N` from the command's timeout), Touch? (yours to play, no: script or timer,
-  look, don't close), and What last, the long one. A clock at the top ticks HH:MM:SS each second on its own timer,
-  and a running board row's Since/for reads "on :0 17:40:41, 1m32s", re-counted each second, so a moment on the
-  screen can be named and found in the run's log. The clock is the machine's local time (the system clock through
-  localtime), the one the board lines and the runners' logs (`date '+%T'`) use; the elapsed time counts from the
-  runner's open line, written just before the command starts: on one PS3 run, open to done was 155.58 s against the
-  kit's own 154.53 s of real time (its clock starts after its image loads). Machine-lock rows keep lock.sh's minutes. Running rows on the
-  GPU come first, in red; ran keeps the last 3 hours, 8 rows. Its rows are the runs runners note on the board
-  (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`; `run` wraps the command between open and done) and
-  every holder and waiter of `lock.sh status`, joined by label. `lines` prints the same tables. Gate test
-  `tools/test-agent-board.sh`.
+- `tools/agent-board.py show | lines | note queued|open|done --id ID ... [--host H] | run --id ID ... -- CMD` every
+  agent's job in one small window, so the person at the machine can tell whose window is on their screen, what each
+  job needs and which machines are busy. `show` is a plain Tk text in an ordinary window, in three groups (running,
+  waiting to run, ran), each a table with a header row: Since (when it began), For (how long, ticking; in ran its whole
+  length), Left (a countdown to its end at the latest, from the command's own `timeout N` or the first time in
+  `--needs`/`BOARD_NEEDS`: `<=10 min`, `~90 s`, `up to 2 h`; in ran, when it ended), Priority (the lock's level), PID
+  (the command's once it runs, else its runner's or lock.sh's), Host (`this PC`, or the other machine), Agent
+  (`--owner` or `BOARD_OWNER`, else the start of the label when it is an agent's name, else "an agent (no name)"),
+  Needs in short words built from the lane and mode lock.sh status prints (GPU alone, GPU shared, measure CPUs, CPUs
+  shared, build slot, build CPUs, :0, you play, and the `--needs` text), You (play it, hands off, leave open, or `-`
+  with no window) and What last, never cut (lock.sh's own label, its command's words, shows as the whole command line
+  from /proc). Not read as limits: a `--timeout` option (ctest's is per test) and `--frames` (no fixed rate: a PS3
+  game's `--frames 3000` ran 68 s deterministic).
+  A clock at the top and every time tick each second on their own timer, to the second, so a moment on the screen can
+  be named ("at 1m32s it entered the game") and found in the run's log: the machine's local time (the system clock
+  through localtime), the one the board lines, lock.sh status and the runners' logs (`date '+%T'`) use. A board run's
+  For counts from its open line, written just before the command starts: on one PS3 run, open to done was 155.58 s
+  against the kit's own 154.53 s of real time (its clock starts after its image loads). A lock job runs once
+  `lock.sh status` says its command runs; holding its locks before that is waiting.
+  The board file is read every 3 s; `lock.sh status` only when machine-lock's records change (its `who`, `prio` and
+  `slots` folders) and at least every 60 s: its run every 3 s cost the window 3.6% of a core (108 ticks in 30 s,
+  children included). The other machines, `AGENT_BOARD_HOSTS` (default devola popola zero), every 60 s by their `ps`
+  over ssh (read only, BatchMode, 5 s to connect, one connection kept between polls): a process of one of our trees
+  (`/aogo-`) with no parent of one is a job, unless a run noted there with `--host` and its `--pid` covers it; a
+  machine that answers nothing is said under the tables. Its rows are the runs runners note on the board
+  (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`) and every holder and waiter of `lock.sh status`,
+  joined by label. `lines` prints the same tables. Gate test `tools/test-agent-board.sh`.
 - `tools/lock.sh build|measure|gpu|gpu-shared|gpu-measure CMD...` runs CMD under the machine's locks, so builds, timed
   runs and GPU runs share one machine without landing in each other's numbers: builds share a lane (at most
   `LOCK_BUILD_SLOTS` at once, at nice 19 whatever the caller's), a measurement takes the CPUs exclusive (with the CPUs
