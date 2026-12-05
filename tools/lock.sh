@@ -1049,7 +1049,7 @@ notice() { # MINUTES: post this caller's notice, named by LOCK_LABEL, for MINUTE
     mv -f "$f.tmp" "$f"
 }
 
-notices() { # each notice that stands, "<until HH:MM> <label>", but the one posted under SKIP; expired ones removed
+notices() { # each notice that stands, "<until HH:MM:SS> <label>", but the one posted under SKIP; expired ones removed
     local f e l now
     now=$(date +%s)
     for f in "$NOTES"/*; do
@@ -1058,7 +1058,7 @@ notices() { # each notice that stands, "<until HH:MM> <label>", but the one post
         read -r e l 2>/dev/null < "$f" || continue
         if [ "${e:-0}" -le "$now" ] 2>/dev/null; then rm -f "$f"; continue; fi
         [ "$l" = "${1:-}" ] && continue
-        printf '%s %s\n' "$(date -d "@$e" +%H:%M)" "$l"
+        printf '%s %s\n' "$(date -d "@$e" +%H:%M:%S)" "$l"  # to the second, as every time status prints
     done
 }
 
