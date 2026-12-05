@@ -875,7 +875,7 @@ case_split() { # with the CPUs split a measurement runs beside the builds (DraVe
     check "a measurement still waits for a game (gpu) to end" "before g.end m2"
     LOCK_MEASURE_CPUS=0-x lk build touch "$T/ran" 2> "$T/err"; rc=$?
     check "LOCK_MEASURE_CPUS=0-x is refused (exit $rc), named: $(cat "$T/err")" \
-        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qx \"lock.sh: LOCK_MEASURE_CPUS='0-x' is not a CPU list (such as 0-3,6-9); unset, the topology gives it\" '$T/err'"
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qx \"lock.sh: LOCK_MEASURE_CPUS='0-x' is not a CPU list (such as 0-3,6-9); unset, no split\" '$T/err'"
     LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS= lk build touch "$T/ran" 2> "$T/err"; rc=$?
     check "one CPU list set and the other empty is refused (exit $rc): $(cat "$T/err")" \
         "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -q \"LOCK_MEASURE_CPUS='0' and LOCK_BUILD_CPUS='': both CPU lists, or both empty\" '$T/err'"
@@ -948,18 +948,30 @@ case_nice() { # a build runs at LOCK_NICE (0 unset) whatever the caller's nicene
         "[ $rc = 2 ] && grep -q \"nice gave 'x'\" '$T/err'"
 }
 
-case_badcpus() { # with no CPU lists given, the topology's split leaves out the CPUs the lock folder's bad-cpus lists
+case_nosplit() { # no CPU lists and no LOCK_SPLIT: no split (DraVee 2026-12-05), whatever the topology; a build runs
+    # on every CPU the test has, and a LOCK_SPLIT other than topology stops the call, named
+    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS -u LOCK_SPLIT bash "$L" status > "$T/st" 2>&1
+    check "nosplit: status shows no builds' CPU list" "! grep -q 'Builds and tests (CPUs' '$T/st'"
+    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS -u LOCK_SPLIT timeout 30 bash "$L" build sh -c "taskset -cp \$\$ > '$T/aff'" 2> "$T/err"; rc=$?
+    check "nosplit: a build runs (exit $rc) on the test's CPUs: $(sed 's/.*: //' "$T/aff" 2>/dev/null) of $(taskset -cp $$ | sed 's/.*: //')" \
+        "[ $rc = 0 ] && [ \"\$(sed 's/.*: //' '$T/aff')\" = \"\$(taskset -cp $$ | sed 's/.*: //')\" ]"
+    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS LOCK_SPLIT=yes bash "$L" build touch "$T/ran" 2> "$T/err"; rc=$?
+    check "nosplit: LOCK_SPLIT=yes is refused (exit $rc), named: $(cat "$T/err")" \
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -q \"LOCK_SPLIT='yes' is not 'topology'\" '$T/err'"
+}
+
+case_badcpus() { # with LOCK_SPLIT=topology and no CPU lists, the topology's split leaves out the CPUs the lock folder's bad-cpus lists
     # (2026-11-26: a measurement the default put on the faulting core 2 died there); a wrong file stops the call, named
     local n
     n=$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -nu | grep -c .)
     if [ "$n" -lt 4 ]; then check "badcpus: under 4 cores no split, nothing to check" true; return; fi
     echo 0 > "$T/bad-cpus"
-    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS bash "$L" status > "$T/st" 2>&1
+    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS LOCK_SPLIT=topology bash "$L" status > "$T/st" 2>&1
     line=$(grep -o 'Builds and tests (CPUs [^;]*; measurements on CPUs [^)]*' "$T/st")
     check "the split names neither list with CPU 0, which bad-cpus lists: $line" \
         "[ -n \"\$line\" ] && ! grep -qE '(CPUs |,)0(,|;|$)' <<< \"\$line\""
     echo '2;8' > "$T/bad-cpus"
-    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS bash "$L" build true 2> "$T/err"; rc=$?
+    env -u LOCK_MEASURE_CPUS -u LOCK_BUILD_CPUS LOCK_SPLIT=topology bash "$L" build true 2> "$T/err"; rc=$?
     check "a bad-cpus that is no comma list stops the call (exit $rc), named: $(cat "$T/err")" \
         "[ $rc = 2 ] && grep -q \"bad-cpus holds '2;8', not a comma list\" '$T/err'"
     rm -f "$T/bad-cpus"
@@ -1222,7 +1234,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
     check "slots 3 mends it (exit $rc): $(cat "$T/out")" "[ $rc = 0 ] && grep -qF \"(was 'bad', which no call took)\" '$T/out' && lk build true"
 }
 
-cases="before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
+cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
