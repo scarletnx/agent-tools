@@ -38,7 +38,7 @@ GPU:
   waits  exclusive urgent pid 9000606  DraVee watches: xspe dg3 (ps3)
 Builds and tests (CPUs 4,5, nice 0):
   HOLDS  shared    medium pid 9000303  Afugo ps2 kit build timeout 600 ninja
-         its command runs, pid 9000303
+         its command runs since $h1 (2 min), pid 9000313
   waits  shared    low    pid $p1  ${long:0:100}
 Build slots (lock.sh slots 8): 1 held, 7 free, 0 waiting
   HOLDS  slot 1    medium pid 9000304  Afugo ps2 kit build timeout 600 ninja
@@ -53,7 +53,7 @@ check "three groups, each with its header row (Since, For, Left, Priority, PID, 
 check "the time now first, to the second" 'sed -n 1p <<<"$out" | grep -qE "^now $T$"'
 check "running: the GPU's holder first, red (*): since its command started, for, left of its timeout 300, priority, its command's pid, this PC" 'sed -n 4p <<<"$out" | grep -qE "^\* $h1 +2m1[0-2]s +2m(4[89]|50)s +high +9000111 +this PC +an agent \(no name\) +measure CPUs, GPU alone, <=5 min +hands off +xspe-flip-mode title b-1 timeout 300$"'
 check "a held lock whose command has not started waits, since its lock.sh began, with its pid" 'awk "/^WAITING/{f=1} /^RAN/{f=0} f" <<<"$out" | grep -qE "^  $T +[0-9hms]+ +- +high +$$ +this PC +an agent \(no name\) +measure CPUs +hands off +a248 title, timed$" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -q a248'
-check "a build whose lane holder is its command: running, one row, its pid; a timeout as <=10 min" 'row "Afugo" | grep -qE "^  - +- +- +medium +9000303 +this PC +Afugo +build CPUs, build slot, <=10 min +- +ps2 kit build timeout 600 ninja$" && [ "$(row Afugo | wc -l)" = 1 ]'
+check "a build whose command started: running, one row, its command's pid, left of its timeout 600" 'row "Afugo" | grep -qE "^  $h1 +2m1[0-2]s +7m(4[89]|50)s +medium +9000313 +this PC +Afugo +build CPUs, build slot, <=10 min +- +ps2 kit build timeout 600 ninja$" && [ "$(row Afugo | wc -l)" = 1 ]'
 check "waiting: a named label (Aogo PS1: ...) and the screen it will open on" 'row "Aogo PS1" | grep -qE " +medium +9000505 +this PC +Aogo PS1 +GPU shared, :0 +- +re1 title on :0$"'
 check "waiting: a run the person plays: you play, play it" 'row "DraVee watches" | grep -qE " urgent +9000606 +this PC +DraVee watches +GPU alone, you play +play it +xspe dg3 \(ps3\)$"'
 check "lock.sh's own label (cut at 100): the whole command line" 'grep -qE " low +$p1 +this PC .* make -j8 target01 .* target20 END$" <<<"$out"'

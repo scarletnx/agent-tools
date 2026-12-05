@@ -388,7 +388,11 @@ case_runs() { # status says under a holder whether its command runs: holding the
     go g; wait
     lk build sh -c "$(hold_until b)" &
     wait_for "[ -e '$T/b' ]"
-    check "a build: its lane's holder is its command, said with its pid" "seen status '^ +its command runs, pid [0-9]+\$'"
+    wait_for "out=\$(lk status 2>&1); grep -qE 'its command runs since' <<<\"\$out\""
+    c=$(grep -m1 -oE '^ +its command runs since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ s\), pid [0-9]+$' <<<"$out" | grep -oE '[0-9]+$')
+    cmd=$([ -n "$c" ] && tr '\0' ' ' < "/proc/$c/cmdline")
+    check "a build whose command started (its flock holds the lane): its command runs since HH:MM:SS, pid $c ($cmd)" \
+        "[[ \$cmd == 'sh -c touch '* ]]"
     go b; wait
 }
 

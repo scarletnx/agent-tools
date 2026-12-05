@@ -263,12 +263,11 @@ def lock_jobs(now=None):
             continue
         m = re.match(r'^\s+(HOLDS|waits|yields|defers)\s+(.*?)\s+(urgent|high|medium|low)\s+pid (\d+)\s+(.*)$', l)
         if not m:
-            r = re.match(r'^\s+its command runs(?: since (\d\d:\d\d:\d\d) \([^)]*\))?, pid (\d+)$', l)
+            r = re.match(r'^\s+its command runs since (\d\d:\d\d:\d\d) \([^)]*\), pid (\d+)$', l)
             if last is not None and r:  # its command runs: the job is running from then
                 last['state'] = 'running'
                 last['cmd_pid'] = last['cmd_pid'] or int(r.group(2))
-                if r.group(1) and last['since'] is None:
-                    last['since'] = at_today(r.group(1), now)
+                last['since'] = last['since'] or at_today(r.group(1), now)
             continue
         how, label = m.group(2).strip(), m.group(5).strip()
         j = jobs.setdefault(label, {'label': label, 'state': STATES[m.group(1)], 'level': m.group(3), 'needs': [],
@@ -300,8 +299,6 @@ def lock_jobs(now=None):
             j['since'] = min((t for t in map(proc_start, j['pids']) if t), default=None)
             # a holder whose lock.sh began before lock.sh last changed may run code that never says its command runs
             j['older'] = j.get('holds') and j['since'] is not None and j['since'] < lock_changed
-        elif j['since'] is None:  # a build's command runs in its lane's holder, the flock that started it
-            j['since'] = proc_start(j['cmd_pid'])
         if j['label'].startswith('DraVee watches'):
             j['needs'].append('you play')
         on = re.search(r'\bon (:\d+)', j['label'])
