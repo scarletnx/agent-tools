@@ -749,6 +749,36 @@ case_minutes() { # LOCK_PATIENCE and LOCK_RETRY take whole or decimal minutes; a
     check "decimal and zero minutes are taken (exit $rc)" "[ $rc = 0 ] && [ -e '$T/ran' ]"
 }
 
+case_split_whole() { # LOCK_WHOLE=1 (DraVee, 2026-12-05): a measurement that needs the whole machine waits for the build
+    # that runs when it asks, keeps the builds that ask meanwhile out until it ends, and leaves no mark; a build inside a
+    # build does not wait for it; any value but 1 or 0 is refused, named
+    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
+    lk build sh -c "$(hold_until bw)" &
+    wait_for "[ -e '$T/bw' ]"
+    LOCK_WHOLE=1 LOAD_MAX=1000 lk measure sh -c "$(stamp mw.start); $(hold_until mw)" &
+    wait_for "[ \$(inkernel build waits WRITE) = 1 ]"
+    check "a whole-machine measurement waits for the build that runs when it asks" "[ ! -e '$T/mw.start' ]"
+    lk build sh -c "$(stamp b2)" &
+    wait_for "[ \$(inkernel cpu waits READ) = 1 ]"
+    go bw; wait_for "[ -e '$T/mw' ]"
+    check "it starts once that build ends" "before bw.end mw.start"
+    check "a build that asks while it waits or runs waits for the CPU lock and does not start" \
+        "[ \$(inkernel cpu waits READ) = 1 ] && [ ! -e '$T/b2' ]"
+    go mw; wait
+    check "that build runs once the measurement ends" "before mw.end b2"
+    check "no whole-machine mark is left" "[ ! -e '$T/whole' ]"
+    lk build sh -c "$(hold_until bo); LOCK_LABEL=inner timeout 20 bash '$L' build sh -c \"$(stamp bi)\"" &
+    wait_for "[ -e '$T/bo' ]"
+    LOCK_WHOLE=1 LOAD_MAX=1000 lk measure sh -c "$(stamp mo)" &
+    wait_for "[ -s '$T/whole' ]"
+    go bo; wait
+    check "a build inside a build does not wait for a whole-machine measurement that waits for its outer one" \
+        "[ -s '$T/bi' ] && before bi mo"
+    LOCK_WHOLE=yes lk measure touch "$T/ran" 2> "$T/err"; rc=$?
+    check "LOCK_WHOLE=yes is refused (exit $rc) and its command does not run: $(cat "$T/err")" \
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qx \"lock.sh: LOCK_WHOLE='yes' is not 1 or 0; unset, it is 0: a measurement runs beside the builds\" '$T/err'"
+}
+
 case_split() { # with the CPUs split a measurement runs beside the builds (DraVee, 2026-12-03, T748): it does not wait
     # for a running build, which it moves onto the builds' CPUs and gives every CPU back as it ends, and a build does not
     # wait for it; with no measurement a build takes every CPU, at LOCK_NICE (0 unset); a game still keeps a measurement
@@ -1142,7 +1172,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 
 cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
-    busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared
+    busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"
 R=$(mktemp -d)
