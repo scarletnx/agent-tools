@@ -43,6 +43,9 @@
 # LOCK_WHOLE=1 on a measure or gpu-measure: the measurement takes the whole machine, as before the split: the builds
 # that run when it asks end first, and none starts until it ends (DraVee, 2026-12-05: a price table, such as
 # tools/vkcost's, needs the CPU cold too). Unset or 0, it runs beside the builds; any other value stops the call.
+# LOCK_DISK_FLOOR_GB (whole gigabytes, default 10; 0 off): build, gpu, gpu-shared, measure and gpu-measure refuse to start
+# (exit 3) while a file system LOCK_DISK_PATHS names (default the harness's CLAUDE_CODE_TMPDIR, else $HOME) has less
+# free, saying the path, its free space and the floor: a full disk stops every session's commands.
 # LOCK_BUILD_SLOTS (a whole number from 1): how many builds run at once (with the CPUs split the gpu-shared tests too;
 # a hold takes none); the others wait, the higher level first, then the one that asked first. Unset, the number
 # lock.sh slots N wrote in the lock folder's build-slots, else 3. Any other value, in either, stops the call. A request
@@ -1125,9 +1128,30 @@ wait_free() { # MINUTES: busy, again every 30 s, until it says nothing (0) or MI
     return 0
 }
 
+# A full disk stops every session's commands, not one job (2026-12-02: the disk the harness writes its command output
+# to filled overnight with kept outputs, and every agent's Bash stopped): a new job does not start while a file system
+# LOCK_DISK_PATHS names (the harness's CLAUDE_CODE_TMPDIR when unset, else $HOME) has under LOCK_DISK_FLOOR_GB free
+# (10 when unset; 0 turns it off). Says the free space, the floor and the path.
+disk_floor() {
+    local floor=${LOCK_DISK_FLOOR_GB-10} p free
+    case $floor in ''|*[!0-9]*) echo "lock.sh: LOCK_DISK_FLOOR_GB='$floor' is not whole gigabytes; unset, it is 10" >&2; return 2 ;; esac
+    [ "$floor" = 0 ] && return 0
+    for p in ${LOCK_DISK_PATHS:-${CLAUDE_CODE_TMPDIR:-$HOME}}; do
+        [ -e "$p" ] || { echo "lock.sh: LOCK_DISK_PATHS names $p, which is not there" >&2; return 2; }
+        free=$(df -P -k "$p" 2>/dev/null | awk 'NR == 2 { print int($4 / 1048576) }')
+        [ -n "$free" ] || { echo "lock.sh: df gave no free space for $p" >&2; return 2; }
+        if [ "$free" -lt "$floor" ]; then
+            echo "lock.sh: refused: $p has $free GB free, under the floor of $floor GB (LOCK_DISK_FLOOR_GB): a full disk" \
+                "stops every session's commands; free space first (outputs hashed and deleted, one reference kept)" >&2
+            return 3
+        fi
+    done
+}
+
 case $mode in
     build|gpu|gpu-shared|measure|gpu-measure)
         [ $# -ge 1 ] || usage
+        disk_floor || exit $?
         waits_given || exit 2
         level=$(choose_level "$@") || exit 2
         rank "$level"; mine=$r

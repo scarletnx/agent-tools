@@ -13,6 +13,8 @@ export LC_ALL=C
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
+# The disk floor only in its own case: the machine's free space is not the cases'
+export LOCK_DISK_FLOOR_GB=0
 L=${LOCK_SH:-$(dirname "$(readlink -f "$0")")/lock.sh}
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
@@ -174,6 +176,19 @@ case_yield() {
     go h; wait
     check "a build that asks after a waiting measurement runs after it" "before m b"
     check "no yield mark is left behind" "[ -z \"\$(find '$CLAUDE_LOCK_DIR/who' '$CLAUDE_LOCK_DIR/prio' -type f)\" ]"
+}
+
+case_disk() { # a new job waits for no lock and runs nothing while a watched file system is under the floor
+    local out rc
+    out=$(LOCK_DISK_FLOOR_GB=999999999 LOCK_DISK_PATHS=$T timeout 30 bash "$L" build sh -c "touch '$T/ran'" 2>&1); rc=$?
+    check "under the disk floor: refused (3), nothing run" "[ $rc = 3 ] && [ ! -e '$T/ran' ]"
+    check "the refusal names the path, its free space and the floor" "grep -q 'refused: $T has [0-9]* GB free, under the floor of 999999999 GB' <<< \"\$out\""
+    LOCK_DISK_FLOOR_GB=1 LOCK_DISK_PATHS=$T timeout 30 bash "$L" build sh -c "touch '$T/ran'"; rc=$?
+    check "over the floor: it runs" "[ $rc = 0 ] && [ -e '$T/ran' ]"
+    out=$(LOCK_DISK_FLOOR_GB=ten timeout 30 bash "$L" build true 2>&1); rc=$?
+    check "a floor that is no number: refused (2), the value named" "[ $rc = 2 ] && grep -q \"LOCK_DISK_FLOOR_GB='ten'\" <<< \"\$out\""
+    out=$(LOCK_DISK_FLOOR_GB=1 LOCK_DISK_PATHS=/no/such/fs timeout 30 bash "$L" build true 2>&1); rc=$?
+    check "a path that is not there: refused (2), named" "[ $rc = 2 ] && grep -q '/no/such/fs, which is not there' <<< \"\$out\""
 }
 
 case_misc() { # the exit status, an unknown mode, status and line with nobody there
@@ -1170,7 +1185,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
     check "slots 3 mends it (exit $rc): $(cat "$T/out")" "[ $rc = 0 ] && grep -qF \"(was 'bad', which no call took)\" '$T/out' && lk build true"
 }
 
-cases="before wait_free share gpu_basic yield misc leftover fd superblock comm misread
+cases="before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
