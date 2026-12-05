@@ -371,6 +371,27 @@ case_low_load() { # a low measurement that has the lock but waits for the load g
     check "the low measurement did not run (the load never fell under LOAD_MAX=0)" "[ ! -e '$T/ran' ]"
 }
 
+case_runs() { # status says under a holder whether its command runs: holding the locks is not yet running it
+    local out c cmd
+    LOAD_MAX=0 LOCK_LABEL="the quiet wait" bash "$L" measure touch "$T/ran" & p=$!
+    wait_for "out=\$(lk status 2>&1); grep -qE 'HOLDS +exclusive .*the quiet wait' <<<\"\$out\""
+    check "a measurement that holds the CPU lock while it waits for quiet CPUs: no 'its command runs' under it" \
+        "! grep -A1 'the quiet wait' <<<\"\$out\" | grep -q 'its command runs'"
+    kill "$p"; wait "$p"
+    LOCK_LABEL="the gpu one" lk gpu sh -c "$(hold_until g)" &
+    wait_for "[ -e '$T/g' ]"
+    wait_for "out=\$(lk status 2>&1); grep -qE 'its command runs since' <<<\"\$out\""
+    c=$(grep -m1 -oE '^ +its command runs since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ s\), pid [0-9]+$' <<<"$out" | grep -oE '[0-9]+$')
+    cmd=$([ -n "$c" ] && tr '\0' ' ' < "/proc/$c/cmdline")
+    check "a gpu run whose command started: its command runs since HH:MM:SS (N s), pid $c, that command ($cmd)" \
+        "[[ \$cmd == 'sh -c touch '* ]]"
+    go g; wait
+    lk build sh -c "$(hold_until b)" &
+    wait_for "[ -e '$T/b' ]"
+    check "a build: its lane's holder is its command, said with its pid" "seen status '^ +its command runs, pid [0-9]+\$'"
+    go b; wait
+}
+
 case_running() { # a holder is never preempted
     LOCK_PRIORITY=low LOAD_MAX=1000 lk measure sh -c "$(hold_until m)" &
     wait_for "[ -e '$T/m' ]"
@@ -600,10 +621,10 @@ case_notice() { # a notice stands until it expires or is taken back; busy counts
     LOCK_LABEL="live profiling" lk notice 30; rc=$?
     out=$(lk busy); b=$?
     check "a notice posted is said by busy until its time (exit $rc, busy $b: $out)" \
-        "[ $rc = 0 ] && [ $b = 0 ] && grep -qE '^notice until [0-9]{2}:[0-9]{2} live profiling\$' <<<\"\$out\""
+        "[ $rc = 0 ] && [ $b = 0 ] && grep -qE '^notice until [0-9]{2}:[0-9]{2}:[0-9]{2} live profiling\$' <<<\"\$out\""
     LOCK_LABEL="live profiling" lk busy > /dev/null; b=$?
     check "busy leaves out the caller's own notice (exit $b)" "[ $b = 1 ]"
-    check "status lists the notice" "lk status | grep -qE '^notices: [0-9]{2}:[0-9]{2} live profiling\$'"
+    check "status lists the notice" "lk status | grep -qE '^notices: [0-9]{2}:[0-9]{2}:[0-9]{2} live profiling\$'"
     LOCK_LABEL="live profiling" lk notice 0
     lk busy > /dev/null; b=$?
     check "a notice taken back is gone (busy $b)" "[ $b = 1 ] && [ -z \"\$(ls '$T/notices')\" ]"
@@ -658,9 +679,9 @@ case_patience() { # an exclusive wait that shared holders keep out past LOCK_PAT
     check "the build that gave way runs then, while the holder still holds" "wait_for \"[ -s '$T/b0' ]\" && [ ! -e '$T/h.end' ]"
     check "status lists it once, as deferring, with when it deferred and the LOCK_PATIENCE given, who keeps it out since when, and when it asks again with the LOCK_RETRY given" \
         "seen_all status '^  defers +exclusive +medium +pid [0-9]+ +the timing\$' \
-            '^ +waiting since [0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\), deferred at [0-9]{2}:[0-9]{2} \(LOCK_PATIENCE=$pmin min\): shared requests no longer give way to it\$' \
-            '^ +kept out by pid [0-9]+ \(the long holder\), holding since [0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\)\$' \
-            '^ +asks again at [0-9]{2}:[0-9]{2} \(LOCK_RETRY=30 min\) if they have let go by then, else once they do\$' \
+            '^ +waiting since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\), deferred at [0-9]{2}:[0-9]{2}:[0-9]{2} \(LOCK_PATIENCE=$pmin min\): shared requests no longer give way to it\$' \
+            '^ +kept out by pid [0-9]+ \(the long holder\), holding since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\)\$' \
+            '^ +asks again at [0-9]{2}:[0-9]{2}:[0-9]{2} \(LOCK_RETRY=30 min\) if they have let go by then, else once they do\$' \
             '^ +it gets the lock as soon as the CPU lock is free\$' && ! lk status | grep -q 'waits .*the timing'"
     check "busy says the measurement defers" "seen busy '^measure defers: the timing\$'"
     LOCK_LABEL="the new build" lk build sh -c "$(stamp b1)"; rc=$?
@@ -953,9 +974,9 @@ case_slots() { # with LOCK_BUILD_SLOTS=2 a third build waits until one of two en
     check "status says 2 held, 0 free, 1 waiting, names each holder since when and the build that waits, its level and since when" \
         "seen_all status '^Build slots \(LOCK_BUILD_SLOTS=2\): 2 held, 0 free, 1 waiting\$' \
             '^  HOLDS +slot [12] +medium +pid [0-9]+ +first holder\$' '^  HOLDS +slot [12] +medium +pid [0-9]+ +second holder\$' \
-            '^ +holding since [0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\)\$' \
+            '^ +holding since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\)\$' \
             '^  waits +slot +medium +pid [0-9]+ +the third build\$' \
-            '^ +waiting since [0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\), 1st in line\$'"
+            '^ +waiting since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\), 1st in line\$'"
     check "busy says nothing for builds that hold or wait for a slot" "! lk busy > /dev/null"
     go a
     check "the third build runs once one of the two ends, the other still holding" "wait_for \"[ -s '$T/c' ]\" && [ ! -e '$T/b.end' ]"
@@ -1198,7 +1219,7 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
 }
 
 cases="before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
-    linked urgent_reserved refuse low_measure low_load running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
+    linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split"

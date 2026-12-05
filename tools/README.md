@@ -63,7 +63,8 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
   then waits for the load to fall `LOCK_LOAD_WAIT` minutes at most (2 by default) before it gives the locks back and asks
   again, a game takes the GPU exclusive, and tests that
   time nothing share the GPU (`gpu-shared`). `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
-  `lock.sh status`, `line` and `watch` show who holds and waits. The locks are flock on files under `CLAUDE_LOCK_DIR`
+  `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
+  its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from
   util-linux): a run that dies lets go of them as its descriptors close, and TERM, INT and HUP to lock.sh go on to the
   command. No build starts

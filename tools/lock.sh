@@ -16,7 +16,8 @@
 #                           it waits GPU_CPU_WAIT seconds (default 10) for the CPU lock, else it gives the GPU back
 #                           and asks again: so it never keeps a measurement or a gpu-measure run out while it waits
 #   lock.sh gpu-measure CMD... exclusive CPU lock, then the exclusive GPU lock: a timed GPU run
-#   lock.sh status          who holds, waits and yields for each lock, with the level and label each declared
+#   lock.sh status          who holds, waits and yields for each lock, with the level and label each declared, and
+#                           under a holder whether its command runs yet (times to the second)
 #   lock.sh line            the same in one short line, for the status bar ("cpu timing x +2 | gpu free")
 #   lock.sh watch           status every 2 s (for a terminal left open)
 #   lock.sh notice MINUTES  posts, under LOCK_LABEL, that timing work or a game is coming for MINUTES (0 takes it back)
@@ -321,7 +322,7 @@ started() { # PID: in since, when it started (clock ticks after boot), empty onc
 }
 
 register() { # the command: the label and level of this request, for status and the others; removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp"' EXIT
     started $$; since0=$since
     printf '%s\n' "$level" > "$P/$$"
     printf '%s\n' "${LOCK_LABEL:-$*}" | cut -c1-100 > "$WHO/$$"
@@ -776,10 +777,13 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, 
         exec "$@" 7>&- 8>&- 9>&-
     ) <&0 &
     fwd_child=$!
+    # P/PID.run: the command's pid and since when, for status: holding the locks is not yet running the command
+    printf '%s %s\n' "$fwd_child" "${EPOCHREALTIME/[.,]/}" > "$P/$$.run.tmp" && mv -f "$P/$$.run.tmp" "$P/$$.run"
     while :; do
         wait "$fwd_child"; rc=$?
         kill -0 "$fwd_child" 2>/dev/null || break # a trap ended the wait, not the command
     done
+    rm -f "$P/$$.run"
     trap - TERM INT HUP
     fwd_child=
     return "$rc"
@@ -883,7 +887,7 @@ line() { # one line for the status bar: who holds each lock, and how many wait; 
     printf '%s\n' "${out# }" | sed 's/ |$//'
 }
 
-clock() { printf '%(%H:%M)T' $(($1 / 1000000)); } # US: the time of day of an epoch in microseconds
+clock() { printf '%(%H:%M:%S)T' $(($1 / 1000000)); } # US: the time of day of an epoch in microseconds, to the second
 
 span() { # SECONDS: how long, as "45 s", "12 min" or "2 h 05 min"
     if [ "$1" -lt 60 ]; then echo "$1 s"
@@ -933,6 +937,18 @@ detail() { # PID: the wait of exclusive request PID on the CPU lock, from its ma
     printf '         it gets the lock as soon as the CPU lock is free\n'
 }
 
+runs() { # PID: under a holder, whether its command runs: the one run_fwd started (P/PID.run: its pid, since when), or
+    # the holder itself when no lock.sh registered under its pid (a build's flock runs the command in its own process);
+    # nothing while a lock.sh holds locks and has not started its command (a gpu-measure run waiting for quiet CPUs)
+    local c at
+    if read -r c at 2>/dev/null < "$P/$1.run"; then
+        printf '         its command runs since %s (%s), pid %s\n' "$(clock "$at")" \
+            "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$c"
+    elif [ ! -s "$WHO/$1" ]; then
+        printf '         its command runs, pid %s\n' "$1"
+    fi
+}
+
 show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then who yields or defers, from the marks
     local file=$1 lock=$3 f p kind l s state rest
     echo "$2:"
@@ -944,6 +960,7 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         level_of "$p"
         [ "$state" = waits ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue # listed below, as it defers
         printf '  %-6s %-9s %-6s pid %-8s %s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")"
+        [ "$state" = HOLDS ] && runs "$p"
         [ "$state$lock" = waitscpu ] && [ -n "$rq" ] && detail "$rq"
     done
     for f in "$P"/*."$lock"; do
@@ -993,6 +1010,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         else p=$(owner "$2" "$SLOTS/$sl.lock"); level_of "$p"; l=$lv at=; fi # its lock.sh is gone, its flock holds it
         printf '  %-6s %-9s %-6s pid %-8s %s\n' HOLDS "slot $sl" "$l" "$p" "$(label "$p")"
         [ -z "$at" ] || printf '         holding since %s (%s)\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))"
+        runs "$p"
     done
     [ "${#waiting[@]}" -gt 0 ] || return 0
     while read -r r s p l at; do
