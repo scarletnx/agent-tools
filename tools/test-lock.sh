@@ -189,6 +189,18 @@ case_disk() { # a new job waits for no lock and runs nothing while a watched fil
     check "a floor that is no number: refused (2), the value named" "[ $rc = 2 ] && grep -q \"LOCK_DISK_FLOOR_GB='ten'\" <<< \"\$out\""
     out=$(LOCK_DISK_FLOOR_GB=1 LOCK_DISK_PATHS=/no/such/fs timeout 30 bash "$L" build true 2>&1); rc=$?
     check "a path that is not there: refused (2), named" "[ $rc = 2 ] && grep -q '/no/such/fs, which is not there' <<< \"\$out\""
+    # unset paths: the harness's CLAUDE_CODE_TMPDIR and the BUILD_AREA of the nearest .claude/skills.env (the build disk)
+    mkdir -p "$T/proj/.claude" "$T/proj/sub" "$T/tmpdir"
+    echo "BUILD_AREA=/no/such/build/area" > "$T/proj/.claude/skills.env"
+    out=$(cd "$T/proj/sub" && env -u LOCK_DISK_PATHS LOCK_DISK_FLOOR_GB=1 CLAUDE_CODE_TMPDIR=$T/tmpdir timeout 30 bash "$L" build true 2>&1); rc=$?
+    check "unset paths take the skills.env's BUILD_AREA beside CLAUDE_CODE_TMPDIR (a missing one named)" "[ $rc = 2 ] && grep -q '/no/such/build/area, which is not there' <<< \"\$out\""
+    out=$(cd "$T/proj/sub" && env -u LOCK_DISK_PATHS LOCK_DISK_FLOOR_GB=999999999 CLAUDE_CODE_TMPDIR=$T/tmpdir timeout 30 bash "$L" build true 2>&1); rc=$?
+    check "unset paths: CLAUDE_CODE_TMPDIR is checked first, refused under the floor" "[ $rc = 3 ] && grep -q 'refused: $T/tmpdir has' <<< \"\$out\""
+    echo "BUILD_AREA=$T/proj" > "$T/proj/.claude/skills.env"
+    out=$(cd "$T/proj/sub" && env -u LOCK_DISK_PATHS -u LOCK_DISK_FLOOR_GB CLAUDE_CODE_TMPDIR=$T/tmpdir timeout 30 bash "$L" build true 2>&1); rc=$?
+    free=$(df -P -k "$T" | awk 'NR == 2 { print int($4 / 1048576) }')
+    if [ "$free" -ge 20 ]; then check "the floor unset is 20 GB: over it, it runs" "[ $rc = 0 ]"
+    else check "the floor unset is 20 GB: under it ($free GB), refused naming 20" "[ $rc = 3 ] && grep -q 'floor of 20 GB' <<< \"\$out\""; fi
 }
 
 case_misc() { # the exit status, an unknown mode, status and line with nobody there
