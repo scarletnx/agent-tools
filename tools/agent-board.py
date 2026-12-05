@@ -12,15 +12,16 @@ waiter of machine-lock (lock.sh status: builds, tests, GPU runs, measurements).
         go to CMD
     agent-board.py lines
         the window's text: three groups, running, waiting to run and ran, each a table with a header row
-        (Agent, What, Needs, Since/for, Touch?); a row on the GPU starts with "*" (red in the window)
+        (Since/for, Agent, Needs, Touch?, What: the long one last); a row on the GPU starts with "*" (red in the window)
     agent-board.py show
         the window on DISPLAY: those tables, refreshed every 3 s, an ordinary window the window manager places (it
         can be moved, raised or minimised); refused with no DISPLAY
 
 A row says which agent it is (--owner or BOARD_OWNER of its run or of its lock process, else the start of its lock
-label when that is an agent's name, else "an agent (no name)"), what it is, what it needs in plain words (the GPU
-alone or shared, the measurement CPUs, a build slot, the builds' CPUs, the person's screen, the person to play, and how
-long when known: --needs or BOARD_NEEDS, or the command's own timeout), since when, and for a board run whether the
+label when that is an agent's name, else "an agent (no name)"), what it is, what it needs in short words (GPU
+alone, GPU shared, measure CPUs, CPUs shared, build slot, build CPUs, the screen it opens on such as :0, you play, and
+how long when known: --needs or BOARD_NEEDS, or <=N from the command's own timeout: short words this tool builds from
+the lane and mode lock.sh status prints), since when, and for a board run whether the
 person's presses ruin it: his (a run the person plays), hands-off (a script or a timer drives it), check (an agent's
 look: closing the window loses it). Running rows on the GPU come first, in red; the ran group keeps the last 3 hours,
 newest first, 8 rows at most. The agents' names a label may start with are AGENT_BOARD_AGENTS (a comma list).
@@ -44,7 +45,7 @@ RAN_KEPT_S = 3 * 3600  # the ran group: the last 3 hours
 RAN_ROWS = 8           # at most this many ran rows
 KEEP_S = 12 * 3600     # older lines go when the file is rewritten
 TRIM_BYTES = 1 << 20   # the file is rewritten past this size
-COLUMNS = (('Agent', 20), ('What', 46), ('Needs', 44), ('Since/for', 24), ('Touch?', 30))
+COLUMNS = (('Since/for', 24), ('Agent', 20), ('Needs', 36), ('Touch?', 20), ('What', 100))  # What last: the long one
 STATES = {'HOLDS': 'running', 'waits': 'waiting', 'yields': 'yielding', 'defers': 'deferred'}
 
 
@@ -201,26 +202,26 @@ def lock_jobs():
             j['owner'] = j['owner'] or proc_env(m.group(4), 'BOARD_OWNER')
             j['text'] = j['text'] or proc_env(m.group(4), 'BOARD_NEEDS')
         if section == 'GPU':
-            need = 'the GPU alone' if how.startswith('exclusive') else 'the GPU shared'
+            need = 'GPU alone' if how.startswith('exclusive') else 'GPU shared'
         elif section == 'CPU':
-            need = 'the measurement CPUs' if how.startswith('exclusive') else 'the CPUs shared'
+            need = 'measure CPUs' if how.startswith('exclusive') else 'CPUs shared'
         elif section.startswith('Build slots'):
-            need = 'a build slot'
+            need = 'build slot'
         else:
-            need = "the builds' CPUs"
+            need = 'build CPUs'
         if need not in j['needs']:
             j['needs'].append(need)
         if m.group(1) == 'HOLDS':
             j['state'] = 'running'
     for j in jobs.values():
         if j['label'].startswith('DraVee watches'):
-            j['needs'].append('the person to play')
+            j['needs'].append('you play')
         on = re.search(r'\bon (:\d+)', j['label'])
         if on:
-            j['needs'].append(f'the screen {on.group(1)}')
+            j['needs'].append(on.group(1))
         t = re.search(r'(?:^|[\s;&|(])timeout (?:-k \S+ )?(\d+)\b', j['label'])  # the command's own, not a --timeout
         if t and not j['text']:
-            j['text'] = 'up to ' + span(int(t.group(1)))
+            j['text'] = '<=' + span(int(t.group(1)))
     return jobs
 
 
@@ -258,10 +259,10 @@ def rows(now=None):
         j = jobs.pop(r.get('what', ''), None)
         needs = list(j['needs']) if j else []
         d = r.get('display') or ''
-        if r.get('kind') == 'his' and 'the person to play' not in needs:
-            needs.append('the person to play')
-        if re.fullmatch(r':\d+', d) and f'the screen {d}' not in needs:
-            needs.append(f'the screen {d}')
+        if r.get('kind') == 'his' and 'you play' not in needs:
+            needs.append('you play')
+        if re.fullmatch(r':\d+', d) and d not in needs:
+            needs.append(d)
         text = r.get('needs') or (j or {}).get('text', '')
         who, what = agent_of(r.get('owner', ''), r.get('what') or r['id'])
         mins = span(now - r['since'])
@@ -273,25 +274,25 @@ def rows(now=None):
             g, since = 'ran', f"gone {clock(r['since'])}, no done line"
         else:
             g, since = 'ran', f"done {clock(r['since'])}, exit {r.get('rc', '?')}"
-        red = g == 'running' and (any(n.startswith('the GPU') for n in needs) or bool(re.fullmatch(r':\d+', d)))
+        red = g == 'running' and (any(n.startswith('GPU') for n in needs) or bool(re.fullmatch(r':\d+', d)))
         groups[g].append({'red': red, 'at': r['since'],
-                          'cells': [who, what, ', '.join(needs + ([text] if text else [])) or '-', since,
-                                    KINDS.get(r.get('kind'), KINDS['check'])]})
+                          'cells': [since, who, ', '.join(needs + ([text] if text else [])) or '-',
+                                    KINDS.get(r.get('kind'), KINDS['check']), what]})
     for j in jobs.values():
         who, what = agent_of(j['owner'], j['label'])
         g = 'running' if j['state'] == 'running' else 'waiting to run'
-        red = g == 'running' and any(n.startswith('the GPU') for n in j['needs'])
+        red = g == 'running' and any(n.startswith('GPU') for n in j['needs'])
         since = j['since'] or j['state']
         if g == 'waiting to run' and j['state'] != 'waiting':
             since = f"{j['state']}, {since}"
         if j['label'].startswith('DraVee watches'):
             touch = KINDS['his']
-        elif 'scripted' in j['label'] or 'the measurement CPUs' in j['needs'] or 'the GPU alone' in j['needs']:
-            touch = 'no: scripted or timed'
+        elif 'scripted' in j['label'] or 'measure CPUs' in j['needs'] or 'GPU alone' in j['needs']:
+            touch = 'no: scripted/timed'
         else:
             touch = '-'
         groups[g].append({'red': red, 'at': 0,
-                          'cells': [who, what, ', '.join(j['needs'] + ([j['text']] if j['text'] else [])), since, touch]})
+                          'cells': [since, who, ', '.join(j['needs'] + ([j['text']] if j['text'] else [])), touch, what]})
     groups['running'].sort(key=lambda x: not x['red'])  # the GPU's first; the rest in the order found
     groups['ran'] = sorted(groups['ran'], key=lambda x: -x['at'])[:RAN_ROWS]
     return groups, note_
