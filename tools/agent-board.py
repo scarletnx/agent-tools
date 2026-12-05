@@ -9,7 +9,7 @@ machines.
         one line on the board (a JSON line in $AGENT_BOARD_FILE, default $XDG_STATE_HOME/agent-board/board.jsonl,
         ~/.local/state when XDG_STATE_HOME is unset); --host: a run on another machine, PID its process there
     agent-board.py run --id ID [the same options] -- CMD...
-        CMD between an open line, written just before it starts (and again with its pid once it has), and a done line;
+        CMD between an open line (timed just before it starts, with its pid) and a done line;
         its exit status is on the board and is the run's own; TERM, INT and HUP go to CMD
     agent-board.py lines
         the window's text: the time now (HH:MM:SS), then three groups, running, waiting to run and ran, each a table
@@ -131,14 +131,13 @@ def note(event, opts, t=None):
 
 
 def run(opts, cmd):
-    t = time.time()
-    note('open', opts, t)  # just before the command starts: its time on the board is the command's own
+    t = time.time()  # just before the command starts: its time on the board is the command's own
     try:
         child = subprocess.Popen(cmd)
     except OSError as err:
         note('done', dict(opts, rc=127))
         die(f'{cmd[0]} did not start: {err}', 127)
-    note('open', dict(opts, cmd_pid=child.pid), t)  # the same open, with the command's pid
+    note('open', dict(opts, cmd_pid=child.pid), t)  # one open line a run, with the command's pid
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda n, f: child.send_signal(n))
     rc = child.wait()
@@ -442,7 +441,9 @@ def rows(now=None, cache=None, polls=None):
     # cells: Since, For, Left, Priority, Agent, Needs, You, What; the times as live cells ('at', T), ('for', START,
     # END or None) and ('left', END), worked out each time they are shown (cell())
     for r in board:
-        j = jobs.pop(r.get('what', ''), None) if not r.get('host') else None
+        what0 = r.get('what', '')
+        # lock.sh keeps a label's first 100 characters
+        j = (jobs.pop(what0, None) or jobs.pop(what0[:100], None)) if not r.get('host') else None
         needs = list(j['needs']) if j else []
         d = r.get('display') or ''
         window = bool(re.fullmatch(r':\d+', d))
