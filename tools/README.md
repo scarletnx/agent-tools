@@ -46,7 +46,12 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
   label when it is an agent's name, else "an agent (no name)"), Needs in short words built from the lane and mode
   lock.sh status prints (GPU alone, GPU shared, measure CPUs, CPUs shared, build slot, build CPUs, :0, you play, and
   how long: `--needs`, `BOARD_NEEDS` or `<=N` from the command's timeout), Touch? (yours to play, no: script or timer,
-  look, don't close), and What last, the long one. Running rows on the
+  look, don't close), and What last, the long one. A clock at the top ticks HH:MM:SS each second on its own timer,
+  and a running board row's Since/for reads "on :0 17:40:41, 1m32s", re-counted each second, so a moment on the
+  screen can be named and found in the run's log. The clock is the machine's local time (the system clock through
+  localtime), the one the board lines and the runners' logs (`date '+%T'`) use; the elapsed time counts from the
+  runner's open line, written just before the command starts: on one PS3 run, open to done was 155.58 s against the
+  kit's own 154.53 s of real time (its clock starts after its image loads). Machine-lock rows keep lock.sh's minutes. Running rows on the
   GPU come first, in red; ran keeps the last 3 hours, 8 rows. Its rows are the runs runners note on the board
   (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`; `run` wraps the command between open and done) and
   every holder and waiter of `lock.sh status`, joined by label. `lines` prints the same tables. Gate test

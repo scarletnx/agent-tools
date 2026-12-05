@@ -11,10 +11,11 @@ waiter of machine-lock (lock.sh status: builds, tests, GPU runs, measurements).
         CMD between an open and a done line; its exit status is on the board and is the run's own; TERM, INT and HUP
         go to CMD
     agent-board.py lines
-        the window's text: three groups, running, waiting to run and ran, each a table with a header row
+        the window's text: the time now (HH:MM:SS), then three groups, running, waiting to run and ran, each a table with a header row
         (Since/for, Agent, Needs, Touch?, What: the long one last); a row on the GPU starts with "*" (red in the window)
     agent-board.py show
-        the window on DISPLAY: those tables, refreshed every 3 s, an ordinary window the window manager places (it
+        the window on DISPLAY: a clock at its top, HH:MM:SS, ticking each second on its own timer, then those
+        tables, refreshed every 3 s, an ordinary window the window manager places (it
         can be moved, raised or minimised); refused with no DISPLAY
 
 A row says which agent it is (--owner or BOARD_OWNER of its run or of its lock process, else the start of its lock
@@ -167,8 +168,9 @@ def proc_env(pid, key):
 
 
 def span(seconds):
+    """a duration to the second: 14s, 2m14s, 1h02m"""
     s = int(seconds)
-    return f'{s} s' if s < 120 else f'{s // 60} min' if s < 7200 else f'{s // 3600} h'
+    return f'{s}s' if s < 60 else f'{s // 60}m{s % 60:02d}s' if s < 3600 else f'{s // 3600}h{s % 3600 // 60:02d}m'
 
 
 def lock_jobs():
@@ -221,7 +223,8 @@ def lock_jobs():
             j['needs'].append(on.group(1))
         t = re.search(r'(?:^|[\s;&|(])timeout (?:-k \S+ )?(\d+)\b', j['label'])  # the command's own, not a --timeout
         if t and not j['text']:
-            j['text'] = '<=' + span(int(t.group(1)))
+            n = int(t.group(1))
+            j['text'] = '<=' + (f'{n // 60} min' if n % 60 == 0 and n >= 60 else span(n))
     return jobs
 
 
@@ -244,7 +247,8 @@ def agent_of(owner, label):
 
 
 def clock(t):
-    return time.strftime('%H:%M', time.localtime(t))
+    """the machine's local time to the second, as the board lines and the runners' logs (date '+%T') write it"""
+    return time.strftime('%H:%M:%S', time.localtime(t))
 
 
 def rows(now=None):
@@ -265,13 +269,13 @@ def rows(now=None):
             needs.append(d)
         text = r.get('needs') or (j or {}).get('text', '')
         who, what = agent_of(r.get('owner', ''), r.get('what') or r['id'])
-        mins = span(now - r['since'])
+        # a live cell, ('live', PREFIX, START): PREFIX, START's time and how long since START, worked out when shown
         if r['state'] == 'open':
-            g, since = 'running', f"{clock(r['since'])} ({mins})" + (f' on {d}' if re.fullmatch(r':\d+', d) else '')
+            g, since = 'running', ('live', f'on {d} ' if re.fullmatch(r':\d+', d) else '', r['since'])
         elif r['state'] == 'queued':
-            g, since = 'waiting to run', f"{clock(r['since'])} ({mins})"
+            g, since = 'waiting to run', ('live', 'queued ', r['since'])
         elif r['state'] == 'gone':
-            g, since = 'ran', f"gone {clock(r['since'])}, no done line"
+            g, since = 'ran', f"gone {clock(r['since'])} (no done)"  # its runner ended with no done line
         else:
             g, since = 'ran', f"done {clock(r['since'])}, exit {r.get('rc', '?')}"
         red = g == 'running' and (any(n.startswith('GPU') for n in needs) or bool(re.fullmatch(r':\d+', d)))
@@ -302,8 +306,18 @@ def fit(text, width):
     return text if len(text) <= width else text[:width - 3] + '...'
 
 
-def table_lines(groups):
+def cell(c, now):
+    """a row's cell as shown at NOW: a live one ('live', PREFIX, START) is "PREFIX HH:MM:SS, 1m32s", the time since
+    START to the second (an open on :0: since its runner's open line, written just before the command starts)"""
+    if isinstance(c, tuple):
+        _, prefix, start = c
+        return f'{prefix}{clock(start)}, {span(max(0, now - start))}'
+    return c
+
+
+def table_lines(groups, now=None):
     """(tag, text) lines: per group a heading, a header row and its rows; tag head, header, red, ran or row"""
+    now = now or time.time()
     heads = {'running': 'RUNNING (red: on the GPU or on the screen now)', 'waiting to run': 'WAITING TO RUN',
              'ran': f'RAN (the last {RAN_KEPT_S // 3600} h, newest first)'}
     out = []
@@ -313,7 +327,7 @@ def table_lines(groups):
         if not groups[g]:
             out.append(('ran', '  (none)'))
         for r in groups[g]:
-            line = '  '.join(fit(c, w).ljust(w) for c, (_, w) in zip(r['cells'], COLUMNS)).rstrip()
+            line = '  '.join(fit(cell(c, now), w).ljust(w) for c, (_, w) in zip(r['cells'], COLUMNS)).rstrip()
             out.append(('red' if r['red'] else 'ran' if g == 'ran' else 'row', ('* ' if r['red'] else '  ') + line))
         out.append(('row', ''))
     return out
@@ -326,25 +340,38 @@ def show():
     root = tk.Tk()
     root.title('agent-board')
     root.geometry('1240x420')  # a size only: the window manager places it, and it stays an ordinary window
+    # the clock: the machine's local time, ticking on each second's boundary (its own timer, so it never drifts
+    # behind the 3 s refresh), for reading off when something happened on the screen
+    now = tk.Label(root, font=('DejaVu Sans Mono', 14, 'bold'), bg='#1e1e24', fg='#e8e8ea', anchor='w', padx=6)
+    now.pack(fill='x')
     box = tk.Text(root, font=('DejaVu Sans Mono', 9), wrap='none', bg='#1e1e24', fg='#e8e8ea', borderwidth=0)
     box.pack(fill='both', expand=True)
+
     box.tag_configure('head', foreground='#8ab4f8', font=('DejaVu Sans Mono', 9, 'bold'))
     box.tag_configure('header', foreground='#b0b4ba', font=('DejaVu Sans Mono', 9, 'bold'))
     box.tag_configure('red', foreground='#ff5a5a')
     box.tag_configure('ran', foreground='#6b6f76')
     box.tag_configure('row', foreground='#e8e8ea')
+    data = {}
 
-    def refresh():
-        groups, note_ = rows()
-        box.configure(state='normal')
-        box.delete('1.0', 'end')
-        for tag, text in table_lines(groups):
-            box.insert('end', text + '\n', tag)
-        if note_:
-            box.insert('end', note_ + '\n', 'red')
-        box.configure(state='disabled')
-        root.after(3000, refresh)
-    refresh()
+    def reload():  # the board and lock.sh status every 3 s
+        data['groups'], data['note'] = rows()
+        root.after(3000, reload)
+
+    def tick():  # the clock and the live cells every second, on each second's boundary, so neither drifts
+        t = time.time()
+        now.configure(text=clock(t))
+        if 'groups' in data:
+            box.configure(state='normal')
+            box.delete('1.0', 'end')
+            for tag, text in table_lines(data['groups'], t):
+                box.insert('end', text + '\n', tag)
+            if data['note']:
+                box.insert('end', data['note'] + '\n', 'red')
+            box.configure(state='disabled')
+        root.after(max(1, int((1 - (t % 1)) * 1000) + 5), tick)  # the next second's boundary, a hair past it
+    reload()
+    tick()
     root.mainloop()
 
 
@@ -362,8 +389,10 @@ def main(argv):
         opts, cmd = parse(argv[1:], need_cmd=True)
         return run(opts, cmd)
     if argv[0] == 'lines':
-        groups, note_ = rows()
-        for _, text in table_lines(groups):
+        t = time.time()
+        print('now ' + clock(t))
+        groups, note_ = rows(t)
+        for _, text in table_lines(groups, t):
             print(text)
         if note_:
             print(note_)
