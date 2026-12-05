@@ -62,12 +62,18 @@ touch -d '+1 hour' "$tmp/lock.sh"; run lines; touch -d '-1 hour' "$tmp/lock.sh"
 check "a holder whose lock.sh is older than lock.sh: waiting, said so" 'grep -qE " $$ +this PC .* \[holds its locks; its lock.sh, older than .*lock.sh, does not say when its command runs\] a248 title, timed$" <<<"$out"'
 run lines
 check "a holder whose lock.sh is newer than lock.sh: no such word" '! grep -q "older than" <<<"$out"'
+lab="Aogo PS1: xspe-run: $(printf 'x%.0s' $(seq 1 90)) (ps1)"
+printf '  waits  shared    medium pid 9000808  %s\n' "${lab:0:100}" >> "$tmp/status"
+python3 "$B" note queued --id long1 --what "$lab" --pid $$ > /dev/null; run lines
+check "a label over 100 characters joins its lock job by the 100 lock.sh keeps: one row, its priority and pid" '[ "$(grep -c "xxxxxxxxxx" <<<"$out")" = 1 ] && grep -qE " medium +$$ +this PC +Aogo PS1 +.* xspe-run: x{90} \(ps1\)$" <<<"$out"'
+run note done --id long1 --rc 0
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
 check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'
 run run --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 -- sh -c 'for i in $(seq 1 100); do grep -q cmd_pid "$2" && break; sleep 0.05; done; python3 "$0" lines > "$1"; exit 7' "$B" "$tmp/during" "$AGENT_BOARD_FILE"
 check "run: the command's exit (7) comes back, and the board keeps it" '[ $rc -eq 7 ] && [ "$(jq -r "select(.id == \"a1\" and .event == \"done\") | .rc" "$AGENT_BOARD_FILE")" = 7 ]'
 cpid=$(jq -r 'select(.id == "a1" and .event == "open" and .cmd_pid) | .cmd_pid' "$AGENT_BOARD_FILE")
+check "run: one open line, with its command's pid ($cpid), between queued and done" '[ "$(jq -r "select(.id == \"a1\") | .event" "$AGENT_BOARD_FILE" | tr "\n" ,)" = "queued,open,done," ] && [ -n "$cpid" ]'
 check "while it ran: running, red, first, its left of ~2 min, its command's pid ($cpid)" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" "$tmp/during" | sed -n 3p | grep -qE "^\* $T +[0-9]+s +(1m5[0-9]s|2m00s) +high +$cpid +this PC +AF52 "'
 run lines
 check "after: ran, For its length and Left when it ended, its exit said" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  $T +[0-9]+s +$T +high +$cpid +this PC +AF52 .* \[exit 7\] xspe-run: bf4 \(ps3\)$"'
@@ -106,7 +112,7 @@ time.sleep(0.01); open('$tmp/locks/who/123', 'w').close()
 j = m.queue(c, t + 6); print(sum(1 for _ in open('$tmp/calls')), len(j))
 m.queue(c, t + 9); m.queue(c, t + 6 + m.QUEUE_MAX_AGE_S); print(sum(1 for _ in open('$tmp/calls')))
 " 2>&1); rc=$?
-check "the queue: one lock.sh status while nothing changes, another when a record changes, another after a minute" '[ $rc -eq 0 ] && [ "$(tr "\n" " " <<<"$out")" = "1 2 8 3 " ]'
+check "the queue: one lock.sh status while nothing changes, another when a record changes, another after a minute" '[ $rc -eq 0 ] && [ "$(tr "\n" " " <<<"$out")" = "1 2 9 3 " ]'
 # the other machines: their ps over an ssh of the test's own; one answers nothing
 cat > "$tmp/ssh" <<'EOS'
 #!/bin/bash
