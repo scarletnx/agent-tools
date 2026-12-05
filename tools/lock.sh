@@ -53,10 +53,10 @@
 # lock.sh slots N wrote in the lock folder's build-slots, else 3. Any other value, in either, stops the call. A request
 # inside one that holds a slot (a lock.sh build its command runs) takes none
 # LOCK_MEASURE_CPUS and LOCK_BUILD_CPUS (CPU lists, such as 0-3,6-9): the CPUs a measurement runs on and those the
-# builds, holds and gpu-shared tests run on, at the same time. Unset, the topology gives them (every core but the last
-# two to measurements, from 4 cores up, each with its siblings, and none of the CPUs the lock folder's bad-cpus file
-# lists); both set empty, no split: builds take the CPU lock
-# shared and give way to measurements, as before. Split, taskset must be on PATH.
+# builds, holds and gpu-shared tests run on, at the same time. Unset, no split (DraVee, 2026-12-05): builds take the CPU
+# lock shared on every CPU and give way to measurements, as before the split. LOCK_SPLIT=topology splits by the topology
+# (every core but the last two to measurements, from 4 cores up, each with its siblings, and none of the CPUs the lock
+# folder's bad-cpus file lists); any other LOCK_SPLIT stops the call. Split, taskset must be on PATH.
 # LOCK_WATCHED is the label prefix of a game a person plays, which no build starts beside (default "a person watches").
 # LOCK_LABEL names what a command is in status (default: its command line). CLAUDE_LOCK_DIR moves the locks
 # (default ~/.local/state/claude-locks). LOCK_PROC_LOCKS reads a file in place of /proc/locks (the gate test's). The
@@ -156,13 +156,21 @@ cpu_split() { # in MC and BC the measurement's and the builds' CPU lists, both e
         for name in LOCK_MEASURE_CPUS LOCK_BUILD_CPUS; do
             v=${!name:-}
             [[ $v =~ ^([0-9]+(-[0-9]+)?(,[0-9]+(-[0-9]+)?)*)?$ ]] && continue
-            echo "lock.sh: $name='$v' is not a CPU list (such as 0-3,6-9); unset, the topology gives it" >&2
+            echo "lock.sh: $name='$v' is not a CPU list (such as 0-3,6-9); unset, no split" >&2
             return 2
         done
         if { [ -z "$MC" ] && [ -n "$BC" ]; } || { [ -n "$MC" ] && [ -z "$BC" ]; }; then
             echo "lock.sh: LOCK_MEASURE_CPUS='$MC' and LOCK_BUILD_CPUS='$BC': both CPU lists, or both empty for no split" >&2
             return 2
         fi
+    elif [ -z "${LOCK_SPLIT:-}" ]; then
+        # no split unless asked (DraVee, 2026-12-05, a measurement beside four builds pinned to 4 CPUs of 12, the machine
+        # at 35%: "eu nao quero esse negocio de alocacao em threads nao sei pq temos isso"): builds take every CPU and
+        # a measurement takes the CPU lock exclusive, after the builds that run
+        MC= BC=
+    elif [ "$LOCK_SPLIT" != topology ]; then
+        echo "lock.sh: LOCK_SPLIT='$LOCK_SPLIT' is not 'topology' (the split from the CPU topology); unset, no split" >&2
+        return 2
     else
         # every core but the last two to measurements, from 4 cores up; a core's CPUs are its siblings. A CPU the lock
         # folder's bad-cpus file lists (a comma list) is in neither: a core that faults kills what runs on it (2026-11-24,
