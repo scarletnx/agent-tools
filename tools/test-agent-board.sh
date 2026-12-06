@@ -1,13 +1,57 @@
 #!/bin/bash
-# Gate test of agent-board.py: the board's lines, its run wrapper, and the window's text (three groups, each a table
-# with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens. A few
-# seconds.
+# Gate test of agent-board (C + X11): the board's lines, its run wrapper, and the window's text (three groups, each
+# a table with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens.
 set -u
-HERE=$(cd "$(dirname "$0")" && pwd); B=${AGENT_BOARD_PY:-$HERE/agent-board.py}; fails=0
+HERE=$(cd "$(dirname "$0")" && pwd)
+B=${AGENT_BOARD_BIN:-$HERE/agent-board}
+if [ ! -x "$B" ] && [ -f "$HERE/Makefile" ]; then
+    make -C "$HERE" agent-board >/dev/null || exit 1
+fi
+fails=0
 tmp=$(mktemp -d); bg=()
 trap 'kill "${bg[@]}" 2>/dev/null; rm -rf "$tmp"' EXIT
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "     rc=$rc out: $out"; fails=$((fails + 1)); fi; }
-export AGENT_BOARD_FILE=$tmp/board.jsonl AGENT_BOARD_LOCK=$tmp/lock.sh PYTHONDONTWRITEBYTECODE=1 AGENT_BOARD_HOSTS=
+
+# JSONL query helper (uses jq when installed, else python3)
+jsonl_field() {
+    local file=$1 id=$2 event=$3 field=$4
+    if command -v jq >/dev/null 2>&1; then
+        jq -r "select(.id == \"$id\" and .event == \"$event\" and .$field != null) | .$field" "$file" | tail -n1
+    else
+        python3 -c '
+import json, sys
+f, i, ev, fld = sys.argv[1:5]
+val = ""
+for l in open(f):
+    try: o = json.loads(l)
+    except ValueError: continue
+    if o.get("id") == i and o.get("event") == ev and fld in o:
+        val = str(o[fld])
+print(val)
+' "$file" "$id" "$event" "$field"
+    fi
+}
+
+jsonl_events() {
+    local file=$1 id=$2
+    if command -v jq >/dev/null 2>&1; then
+        jq -r "select(.id == \"$id\") | .event" "$file" | tr "\n" ,
+    else
+        python3 -c '
+import json, sys
+f, i = sys.argv[1:3]
+evs = []
+for l in open(f):
+    try: o = json.loads(l)
+    except ValueError: continue
+    if o.get("id") == i and "event" in o:
+        evs.append(str(o["event"]))
+print(",".join(evs) + ("," if evs else ""), end="")
+' "$file" "$id"
+    fi
+}
+
+export AGENT_BOARD_FILE=$tmp/board.jsonl AGENT_BOARD_LOCK=$tmp/lock.sh AGENT_BOARD_HOSTS=
 unset BOARD_OWNER LOCK_WHO BOARD_NEEDS AGENT_BOARD_AGENTS
 printf 'cat "$(dirname "$0")/status" 2>/dev/null\n' > "$tmp/lock.sh"
 touch -d '-1 hour' "$tmp/lock.sh" # older than every process here: a holder's lock.sh says when its command runs
@@ -44,7 +88,7 @@ Build slots (lock.sh slots 8): 1 held, 7 free, 0 waiting
   HOLDS  slot 1    medium pid 9000304  Afugo ps2 kit build timeout 600 ninja
          holding since 16:59:00 (1 min)
 EOS
-run() { out=$(python3 "$B" "$@" 2>&1); rc=$?; }
+run() { out=$("$B" "$@" 2>&1); rc=$?; }
 row() { grep -E "^[* ] .{59}  $1" <<<"$out"; } # the row whose Agent cell (the seventh column) starts with $1
 T='[0-9]{2}:[0-9]{2}:[0-9]{2}'
 
@@ -64,54 +108,37 @@ run lines
 check "a holder whose lock.sh is newer than lock.sh: no such word" '! grep -q "older than" <<<"$out"'
 lab="Aogo PS1: xspe-run: $(printf 'x%.0s' $(seq 1 90)) (ps1)"
 printf '  waits  shared    medium pid 9000808  %s\n' "${lab:0:100}" >> "$tmp/status"
-python3 "$B" note queued --id long1 --what "$lab" --pid $$ > /dev/null; run lines
+"$B" note queued --id long1 --what "$lab" --pid $$ > /dev/null; run lines
 check "a label over 100 characters joins its lock job by the 100 lock.sh keeps: one row, its priority and pid" '[ "$(grep -c "xxxxxxxxxx" <<<"$out")" = 1 ] && grep -qE " medium +$$ +this PC +Aogo PS1 +.* xspe-run: x{90} \(ps1\)$" <<<"$out"'
 run note done --id long1 --rc 0
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
 check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'
-run run --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 -- sh -c 'for i in $(seq 1 100); do grep -q cmd_pid "$2" && break; sleep 0.05; done; python3 "$0" lines > "$1"; exit 7' "$B" "$tmp/during" "$AGENT_BOARD_FILE"
-check "run: the command's exit (7) comes back, and the board keeps it" '[ $rc -eq 7 ] && [ "$(jq -r "select(.id == \"a1\" and .event == \"done\") | .rc" "$AGENT_BOARD_FILE")" = 7 ]'
-cpid=$(jq -r 'select(.id == "a1" and .event == "open" and .cmd_pid) | .cmd_pid' "$AGENT_BOARD_FILE")
-check "run: one open line, with its command's pid ($cpid), between queued and done" '[ "$(jq -r "select(.id == \"a1\") | .event" "$AGENT_BOARD_FILE" | tr "\n" ,)" = "queued,open,done," ] && [ -n "$cpid" ]'
+run run --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 -- sh -c 'for i in $(seq 1 100); do grep -q cmd_pid "$2" && break; sleep 0.05; done; "$0" lines > "$1"; exit 7' "$B" "$tmp/during" "$AGENT_BOARD_FILE"
+check "run: the command's exit (7) comes back, and the board keeps it" '[ $rc -eq 7 ] && [ "$(jsonl_field "$AGENT_BOARD_FILE" a1 done rc)" = 7 ]'
+cpid=$(jsonl_field "$AGENT_BOARD_FILE" a1 open cmd_pid)
+check "run: one open line, with its command's pid ($cpid), between queued and done" '[ "$(jsonl_events "$AGENT_BOARD_FILE" a1)" = "queued,open,done," ] && [ -n "$cpid" ]'
 check "while it ran: running, red, first, its left of ~2 min, its command's pid ($cpid)" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" "$tmp/during" | sed -n 3p | grep -qE "^\* $T +[0-9]+s +(1m5[0-9]s|2m00s) +high +$cpid +this PC +AF52 "'
 run lines
 check "after: ran, For its length and Left when it ended, its exit said" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  $T +[0-9]+s +$T +high +$cpid +this PC +AF52 .* \[exit 7\] xspe-run: bf4 \(ps3\)$"'
-python3 "$B" note queued --id a2 --what "xspe-run: re1 (ps1)" --pid 9999999 > /dev/null
-BOARD_OWNER="Aogo PS1" BOARD_NEEDS="~30 s" python3 "$B" note queued --id a4 --what "Aogo PS1: a run of mine" --pid $$ > /dev/null
+"$B" note queued --id a2 --what "xspe-run: re1 (ps1)" --pid 9999999 > /dev/null
+BOARD_OWNER="Aogo PS1" BOARD_NEEDS="~30 s" "$B" note queued --id a4 --what "Aogo PS1: a run of mine" --pid $$ > /dev/null
 run lines
 check "a runner gone with no done line: ran, said gone" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qE "^  $T +- +- +- +9999999 +this PC +an agent \(no name\) .* \[gone, no done line\] xspe-run: re1 \(ps1\)$"'
 check "BOARD_OWNER and BOARD_NEEDS; a label that opens with its owner does not say it twice" 'grep -qE "Aogo PS1 +~30 s .* a run of mine$" <<<"$out" && ! grep -q "Aogo PS1: a run" <<<"$out"'
-( python3 "$B" run --id a3 --what "a long one" -- sleep 30 & echo $! > "$tmp/pid"; wait ) &
-for i in $(seq 1 50); do [ -s "$tmp/pid" ] && jq -e 'select(.id == "a3" and .event == "open")' "$AGENT_BOARD_FILE" > /dev/null 2>&1 && break; sleep 0.1; done
+( "$B" run --id a3 --what "a long one" -- sleep 30 & echo $! > "$tmp/pid"; wait ) &
+for i in $(seq 1 50); do [ -s "$tmp/pid" ] && [ -n "$(jsonl_field "$AGENT_BOARD_FILE" a3 open cmd_pid)" ] && break; sleep 0.1; done
 kill -TERM "$(cat "$tmp/pid")"; wait "$!"
-check "TERM goes to the command; the board keeps its exit (143)" '[ "$(jq -r "select(.id == \"a3\" and .event == \"done\") | .rc" "$AGENT_BOARD_FILE")" = 143 ]'
+check "TERM goes to the command; the board keeps its exit (143)" '[ "$(jsonl_field "$AGENT_BOARD_FILE" a3 done rc)" = 143 ]'
 # the cells worked out when shown (the window does it every second), the limits read from a needs text, a time today
-out=$(python3 -c "
-import importlib.util, time
-s = importlib.util.spec_from_file_location('ab', '$B'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
-print(m.cell(('for', 1000.0, None), 1092.4), m.cell(('for', 1000.0, 1014.0), 5000), m.cell(('left', 1100.0), 1092.4),
-      m.cell(('left', 1000.0), 1092.4).replace(' ', '_'), m.span(14), m.span(134), m.span(3725))
-print([m.limit_of(t) for t in ('<=10 min', '~90 s', 'up to 2 h', 'GPU shared, ~30 s', '2 GB', '')])
-now = time.time(); later = time.strftime('%H:%M:%S', time.localtime(now + 3600)); t = m.at_today(later, now)
-print(round((now - t) / 3600), m.clock(t) == later)
-" 2>&1); rc=$?
+out=$("$B" selftest cells 2>&1); rc=$?
 check "cells: for 1m32s, a run of 14s, 7s left, over 1m32s; spans 14s 2m14s 1h02m" '[ $rc -eq 0 ] && sed -n 1p <<<"$out" | grep -qx "1m32s 14s 7s over_1m32s 14s 2m14s 1h02m"'
 check "limits: <=10 min 600, ~90 s 90, up to 2 h 7200, the first time in a needs text, none in 2 GB or nothing" 'sed -n 2p <<<"$out" | grep -qxF "[600, 90, 7200, 30, None, None]"'
 check "a since an hour later than now is yesterday's (a job that began before midnight)" 'sed -n 3p <<<"$out" | grep -qx "23 True"'
 # the window's queue: lock.sh status only when machine-lock's records (who, prio, slots) changed, or a minute passed
 mkdir -p "$tmp/locks/who" "$tmp/locks/prio" "$tmp/locks/slots"
 printf 'echo call >> "%s/calls"; cat "%s/status"\n' "$tmp" "$tmp" > "$tmp/count.sh"
-out=$(CLAUDE_LOCK_DIR=$tmp/locks AGENT_BOARD_LOCK=$tmp/count.sh python3 -c "
-import importlib.util, os, time
-s = importlib.util.spec_from_file_location('ab', '$B'); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
-c = {}; t = time.time()
-m.queue(c, t); m.queue(c, t + 3)
-print(sum(1 for _ in open('$tmp/calls')))
-time.sleep(0.01); open('$tmp/locks/who/123', 'w').close()
-j = m.queue(c, t + 6); print(sum(1 for _ in open('$tmp/calls')), len(j))
-m.queue(c, t + 9); m.queue(c, t + 6 + m.QUEUE_MAX_AGE_S); print(sum(1 for _ in open('$tmp/calls')))
-" 2>&1); rc=$?
+out=$(CLAUDE_LOCK_DIR=$tmp/locks AGENT_BOARD_LOCK=$tmp/count.sh "$B" selftest queue "$tmp/calls" "$tmp/locks/who/123" 2>&1); rc=$?
 check "the queue: one lock.sh status while nothing changes, another when a record changes, another after a minute" '[ $rc -eq 0 ] && [ "$(tr "\n" " " <<<"$out")" = "1 2 9 3 " ]'
 # the other machines: their ps over an ssh of the test's own; one answers nothing
 cat > "$tmp/ssh" <<'EOS'
@@ -126,8 +153,8 @@ zero) printf '%s\n' '  300     1   120 bash /root/zero-run.sh' '  301   300   11
 esac
 EOS
 chmod +x "$tmp/ssh"
-python3 "$B" note open --id r1 --host zero --pid 300 --owner AF52 --what "zero: #270 suite" --needs "<=1 h" > /dev/null
-python3 "$B" note open --id r2 --host popola --pid 999 --owner AF52 --what "popola: an old one" > /dev/null
+"$B" note open --id r1 --host zero --pid 300 --owner AF52 --what "zero: #270 suite" --needs "<=1 h" > /dev/null
+"$B" note open --id r2 --host popola --pid 999 --owner AF52 --what "popola: an old one" > /dev/null
 AGENT_BOARD_HOSTS="popola zero down" AGENT_BOARD_SSH=$tmp/ssh run lines
 check "a job of ours on popola no board run names: one row, its topmost process, Host popola, left of its child's timeout" '[ "$(grep -c "aogo-x" <<<"$out")" = 1 ] && grep -qE "^  $T +(59m59s|1h00m) +(1h00m|59m59s) +- +100 +popola +an agent \(no name\) +- +- +bash -c cd /root/aogo-x && bash /root/run.sh$" <<<"$out"'
 check "a run registered on zero: its board row, Host zero, its child left out" '[ "$(grep -c "zero" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +(59m59s|1h00m|59m5[0-9]s) +- +300 +zero +AF52 +<=1 h +- +zero: #270 suite$"'
@@ -138,6 +165,6 @@ check "a lock.sh that gives no status: said, the board still shown" '[ $rc -eq 0
 run note started --id x; check "an event that is not queued, open or done is refused with it" '[ $rc -eq 2 ] && grep -qF "started" <<<"$out"'
 run note open --what y; check "no --id is refused" '[ $rc -eq 2 ] && grep -q -- "--id is needed" <<<"$out"'
 run note open --id x --kind maybe; check "a kind that is not his, hands-off or check is refused with it" '[ $rc -eq 2 ] && grep -qF "maybe" <<<"$out"'
-out=$(env -u DISPLAY python3 "$B" show 2>&1); rc=$?
+out=$(env -u DISPLAY -u WAYLAND_DISPLAY "$B" show 2>&1); rc=$?
 check "show with no display is refused, no window" '[ $rc -eq 2 ] && grep -q "show needs a display" <<<"$out"'
 [ $fails -eq 0 ] && echo "agent-board: passed" || { echo "agent-board: $fails failed"; exit 1; }
