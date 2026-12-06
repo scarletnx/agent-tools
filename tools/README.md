@@ -39,9 +39,11 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
 
 ## The machine
 
-- `tools/agent-board.py show | lines | note queued|open|done --id ID ... [--host H] | run --id ID ... -- CMD` every
+- `tools/agent-board show | lines | note queued|open|done --id ID ... [--host H] | run --id ID ... -- CMD` (C11 over Xlib;
+  `make -C tools` builds it, `NO_X11=1` without the window, as the CI does; the window's icon is
+  `tools/icons/wimsy-aogo.svg`, CC-BY-NC-SA-4.0, drawn in when rsvg-convert, magick and xxd are on PATH) every
   agent's job in one small window, so the person at the machine can tell whose window is on their screen, what each
-  job needs and which machines are busy. `show` is a plain Tk text in an ordinary window, in three groups (running,
+  job needs and which machines are busy. `show` is a plain Xlib window, in three groups (running,
   waiting to run, ran), each a table with a header row: Since (when it began), For (how long, ticking; in ran its whole
   length), Left (a countdown to its end at the latest, from the command's own `timeout N` or the first time in
   `--needs`/`BOARD_NEEDS`: `<=10 min`, `~90 s`, `up to 2 h`; in ran, when it ended), Priority (the lock's level), PID
