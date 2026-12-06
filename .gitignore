@@ -1,2 +1,4 @@
 __pycache__/
 *.pyc
+tools/agent-board
+tools/agent-board-icon.h

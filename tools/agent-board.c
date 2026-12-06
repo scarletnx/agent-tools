@@ -39,6 +39,7 @@
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
+#include <X11/Xatom.h>
 #ifdef AGENT_BOARD_USE_XSHM
 #include <X11/extensions/XShm.h>
 #endif
@@ -3155,6 +3156,24 @@ static void draw_ui_line(FrameBuf *fb, Window win, GC gc, const UiLine *line,
     fb_put(fb, win, gc, 0, clip_y0, win_w, clip_y1 - clip_y0);
 }
 
+#if !defined(AGENT_BOARD_NO_X11) && defined(AGENT_BOARD_ICON)
+#include "agent-board-icon.h" /* agent_board_icon_rgba: icons/wimsy-aogo.svg at 64x64, RGBA */
+#define ICON_SIDE 64
+static void set_window_icon(Display *dpy, Window win) {
+    /* _NET_WM_ICON is width, height, then ARGB pixels, one per CARDINAL (a long in Xlib's 32-bit format) */
+    unsigned long *d = malloc((2 + ICON_SIDE * ICON_SIDE) * sizeof *d);
+    if (!d) die(1, "the window icon's %d bytes could not be allocated", (2 + ICON_SIDE * ICON_SIDE) * (int)sizeof *d);
+    d[0] = ICON_SIDE; d[1] = ICON_SIDE;
+    for (int i = 0; i < ICON_SIDE * ICON_SIDE; i++) {
+        const unsigned char *p = agent_board_icon_rgba + 4 * i;
+        d[2 + i] = ((unsigned long)p[3] << 24) | ((unsigned long)p[0] << 16) | ((unsigned long)p[1] << 8) | p[2];
+    }
+    XChangeProperty(dpy, win, XInternAtom(dpy, "_NET_WM_ICON", False), XA_CARDINAL, 32, PropModeReplace,
+                    (unsigned char *)d, 2 + ICON_SIDE * ICON_SIDE);
+    free(d);
+}
+#endif
+
 static int cmd_show(void) {
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) die(2, "show needs a display: DISPLAY is unset");
@@ -3181,6 +3200,9 @@ static int cmd_show(void) {
     XStoreName(dpy, win, "agent-board");
     XClassHint chint = { .res_name = "agent-board", .res_class = "agent-board" };
     XSetClassHint(dpy, win, &chint);
+#ifdef AGENT_BOARD_ICON
+    set_window_icon(dpy, win);
+#endif
 
     Atom wm_delete = XInternAtom(dpy, "WM_DELETE_WINDOW", False);
     XSetWMProtocols(dpy, win, &wm_delete, 1);
@@ -3432,7 +3454,7 @@ static int cmd_show(void) {
 /* ---- Internal selftest (used by tools/test-agent-board.sh) ---- */
 
 static int cmd_selftest(int argc, char **argv) {
-    if (argc < 1) die(2, "selftest needs cells or queue");
+    if (argc < 1) die(2, "selftest needs cells, queue or icon");
     if (!strcmp(argv[0], "cells")) {
         char b1[64], b2[64], b3[64], b4[64], s1[64], s2[64], s3[64];
         Cell c1 = cell_for(1000.0, false, 0.0);
@@ -3507,6 +3529,16 @@ static int cmd_selftest(int argc, char **argv) {
         }
         printf("%zu\n", n3);
         lock_jobs_free(&cache.jobs);
+        return 0;
+    }
+    if (!strcmp(argv[0], "icon")) {
+#if !defined(AGENT_BOARD_NO_X11) && defined(AGENT_BOARD_ICON)
+        unsigned opaque = 0;
+        for (int i = 0; i < ICON_SIDE * ICON_SIDE; i++) opaque += agent_board_icon_rgba[4 * i + 3] == 255;
+        printf("%dx%d, %u opaque pixels\n", ICON_SIDE, ICON_SIDE, opaque);
+#else
+        printf("none\n");
+#endif
         return 0;
     }
     die(2, "unknown selftest '%s'", argv[0]);

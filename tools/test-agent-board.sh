@@ -167,4 +167,10 @@ run note open --what y; check "no --id is refused" '[ $rc -eq 2 ] && grep -q -- 
 run note open --id x --kind maybe; check "a kind that is not his, hands-off or check is refused with it" '[ $rc -eq 2 ] && grep -qF "maybe" <<<"$out"'
 out=$(env -u DISPLAY -u WAYLAND_DISPLAY "$B" show 2>&1); rc=$?
 check "show with no display is refused, no window" '[ $rc -eq 2 ] && grep -q "show needs a display" <<<"$out"'
+out=$("$B" selftest icon 2>&1); rc=$?
+if ldd "$B" 2>/dev/null | grep -q libX11; then
+    check "with Xlib the window's icon is the 64x64 Aogo Wimsy, mostly opaque: $out" '[ $rc -eq 0 ] && [[ $out =~ ^64x64,\ ([0-9]+)\ opaque\ pixels$ ]] && [ "${BASH_REMATCH[1]}" -gt 500 ]'
+else
+    check "built without Xlib (NO_X11): no icon, said: $out" '[ $rc -eq 0 ] && [ "$out" = none ]'
+fi
 [ $fails -eq 0 ] && echo "agent-board: passed" || { echo "agent-board: $fails failed"; exit 1; }
