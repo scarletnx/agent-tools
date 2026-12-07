@@ -63,10 +63,10 @@
 # exit status is the command's. A TERM, INT or HUP to a measure, gpu, gpu-shared or gpu-measure lock.sh whose command
 # runs goes on to the command, and the locks stay held until it ends.
 set -u
-D=${CLAUDE_LOCK_DIR:-$HOME/.local/state/claude-locks}
+LOCKDIR=${CLAUDE_LOCK_DIR:-$HOME/.local/state/claude-locks}
 PROC_LOCKS=${LOCK_PROC_LOCKS:-/proc/locks} # the gate test gives a file of its own
-CPU=$D/cpu.lock GPU=$D/gpu.lock BUILDL=$D/build.lock WHO=$D/who P=$D/prio PRIOS=$D/priorities NOTES=$D/notices
-SLOTS=$D/slots SLOTN=$D/build-slots
+CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCKDIR/who P=$LOCKDIR/prio PRIOS=$LOCKDIR/priorities NOTES=$LOCKDIR/notices
+SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots
 LEVELS="urgent, high, medium, low"
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
 [ -e "$CPU" ] || : > "$CPU"
@@ -79,8 +79,8 @@ lock_dev() { # in LDEV the device /proc/locks names the lock folder's file syste
     # the call. It is the superblock's, which findmnt reads from mountinfo; stat's st_dev is not: btrfs gives each
     # subvolume a device of its own (stat 0:58, /proc/locks 0:35 on one machine), so no lock in a folder there was found
     local m
-    m=$(findmnt -no MAJ:MIN -T "$D" 2>/dev/null | tr -d ' ')
-    [[ $m =~ ^[0-9]+:[0-9]+$ ]] || { echo "lock.sh: findmnt -no MAJ:MIN -T '$D' gave '$m', not the device of its file system" \
+    m=$(findmnt -no MAJ:MIN -T "$LOCKDIR" 2>/dev/null | tr -d ' ')
+    [[ $m =~ ^[0-9]+:[0-9]+$ ]] || { echo "lock.sh: findmnt -no MAJ:MIN -T '$LOCKDIR' gave '$m', not the device of its file system" \
         "(findmnt is util-linux)" >&2; exit 2; }
     LDEV="${m%:*} ${m#*:}"
 }
@@ -176,9 +176,9 @@ cpu_split() { # in MC and BC the measurement's and the builds' CPU lists, both e
         # folder's bad-cpus file lists (a comma list) is in neither: a core that faults kills what runs on it (2026-11-24,
         # core 2; on 2026-11-26 a measurement the default had put on it died there)
         local bad=
-        if [ -s "$D/bad-cpus" ]; then
-            bad=$(tr -d ' \n' < "$D/bad-cpus")
-            [[ $bad =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "lock.sh: $D/bad-cpus holds '$bad', not a comma list of CPUs (such as 2,8)" >&2; return 2; }
+        if [ -s "$LOCKDIR/bad-cpus" ]; then
+            bad=$(tr -d ' \n' < "$LOCKDIR/bad-cpus")
+            [[ $bad =~ ^[0-9]+(,[0-9]+)*$ ]] || { echo "lock.sh: $LOCKDIR/bad-cpus holds '$bad', not a comma list of CPUs (such as 2,8)" >&2; return 2; }
         fi
         cores=$(lscpu -p=CPU,CORE 2>/dev/null | awk -F, '!/^#/ { print $2 }' | sort -nu)
         n=$(printf '%s\n' "$cores" | grep -c .)
@@ -309,7 +309,7 @@ slots_set() { # [N]: says the count in effect and where it comes from; with N, w
         echo "lock.sh: slots takes a whole number from 1 to 999999, not '$1': it stays $was" >&2
         return 2
     fi
-    mkdir -p "$D" && printf '%s\n' "$1" > "$SLOTN.$$" && mv -f "$SLOTN.$$" "$SLOTN" || return 2
+    mkdir -p "$LOCKDIR" && printf '%s\n' "$1" > "$SLOTN.$$" && mv -f "$SLOTN.$$" "$SLOTN" || return 2
     echo "lock.sh: build slots $1 (was $was); the requests that wait take it within a second"
     [ -z "${LOCK_BUILD_SLOTS+set}" ] ||
         echo "lock.sh: LOCK_BUILD_SLOTS='$LOCK_BUILD_SLOTS' in this shell still sets this shell's requests, not $1" >&2
@@ -1243,7 +1243,7 @@ case $mode in
         # build that asks meanwhile waits for the CPU lock, so builds that keep coming never starve it
         # (not a build inside a build: its outer one holds the builds' lock that the measurement waits for)
         if [ -n "$BC" ] && ! in_slot; then
-            wpid=$(cat "$D/whole" 2>/dev/null)
+            wpid=$(cat "$LOCKDIR/whole" 2>/dev/null)
             [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && flock -s "$CPU" true
         fi
         if [ -n "$BC" ]; then LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
@@ -1314,7 +1314,7 @@ case $mode in
             take_cpu
             if [ -n "$whole" ]; then
                 # the whole machine: the builds that run end, and the mark keeps new ones waiting for the CPU lock
-                echo $$ > "$D/whole"
+                echo $$ > "$LOCKDIR/whole"
                 exec 6> "$BUILDL"; flock -x 6 7>&- 9>&-
             elif [ -n "$BC" ]; then repin_lane "$BC"; fi
             load_wait; rc=$?
@@ -1323,7 +1323,7 @@ case $mode in
             [ "$rc" != 2 ] || echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
                 "LOCK_LOAD_WAIT=$loadwait_min min: it gives the CPU lock back and asks again" >&2
             exec 7>&-
-            [ -z "$whole" ] || { rm -f "$D/whole"; exec 6>&-; }
+            [ -z "$whole" ] || { rm -f "$LOCKDIR/whole"; exec 6>&-; }
             flock -u 8
             [ "$rc" = 2 ] || continue
             sleep 2 8>&- 9>&- # the builds that waited for it go first
@@ -1333,7 +1333,7 @@ case $mode in
         if [ "$mode" = gpu-measure ]; then exec 9> "$GPU"; flock -x 9 7>&- 8>&-; fi
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
         run_fwd "${pin[@]}" "$@"; rc=$?
-        if [ -n "$whole" ]; then rm -f "$D/whole"; exec 6>&-; fi
+        if [ -n "$whole" ]; then rm -f "$LOCKDIR/whole"; exec 6>&-; fi
         if [ -n "$BC" ]; then
             exec 9>&- 8>&- # the locks go first, so a measurement that waits takes the CPUs before the builds widen
             cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"
