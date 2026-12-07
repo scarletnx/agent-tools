@@ -210,6 +210,8 @@ case_misc() { # the exit status, an unknown mode, status and line with nobody th
     check "the command sees the lock it runs under (MACHINE_LOCK_MODE=build)" "[ '$m' = build ]"
     m=$(MACHINE_LOCK_MODE=gpu timeout 30 bash "$L" build sh -c 'echo "$MACHINE_LOCK_MODE"')
     check "an outer lock's mode is kept (gpu)" "[ '$m' = gpu ]"
+    m=$(D=/caller/folder timeout 30 bash "$L" build sh -c 'echo "$D"')
+    check "the command keeps the caller's D (/caller/folder), not the lock folder" "[ '$m' = /caller/folder ]"
     lk nope >/dev/null 2>&1; rc=$?
     check "an unknown mode is refused (2)" "[ $rc = 2 ]"
     check "no label is left behind" "wait_for nomarks"
