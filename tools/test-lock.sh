@@ -679,7 +679,7 @@ case_patience() { # an exclusive wait that shared holders keep out past LOCK_PAT
     wait_for "[ -e '$T/h' ]"
     LC_ALL=$loc LOCK_PATIENCE=$pmin LOCK_RETRY=30 LOCK_LABEL="the timing" LOAD_MAX=1000 lkl measure sh -c "$(stamp m)" &
     wait_for "is_state 'the timing' asks"
-    LOCK_LABEL="the early build" lk build sh -c "$(stamp b0)" &
+    LOCK_LABEL="the early build" lkl build sh -c "$(stamp b0)" & # it lives through the patience
     check "a build gives way to it while its LOCK_PATIENCE=$pmin min lasts" \
         "wait_for \"is_state 'the early build' yields\" && is_state 'the timing' asks && [ ! -e '$T/b0' ]"
     check "it defers once its LOCK_PATIENCE runs out (LC_ALL=$loc)" "defers_by 'the timing'"
@@ -717,7 +717,7 @@ case_retry() { # a deferring wait asks again LOCK_RETRY after it deferred, and o
         "[ $rc = 0 ] && [ -s '$T/b2' ] && [ ! -e '$T/h.end' ] && is_state 'the timing' defers && [ \"\$(xfield 7)\" = '$first' ]"
     go h
     check "once the blocker is gone it asks again" "wait_for \"is_state 'the timing' asks\" && [ \"\$(xfield 6)\" -gt '$first' ]"
-    LOCK_LABEL="the late build" lk build sh -c "$(stamp b3)" &
+    LOCK_LABEL="the late build" lkl build sh -c "$(stamp b3)" & # it lives through the patience
     check "a new build gives way to it again" "wait_for \"is_state 'the late build' yields\" && [ ! -e '$T/b3' ]"
     check "with the later build still holding, it defers again when its new LOCK_PATIENCE runs out" \
         "defers_by 'the timing' && [ \"\$(xfield 7)\" -gt '$first' ]"
