@@ -48,6 +48,12 @@
 #                           each in its place, so that an urgent request gets their slot; the same command then runs again
 # LOCK_PRIORITY=urgent|high|medium|low orders the requests that wait. Unset, the file priorities in the lock folder
 # gives it, by lines "<label prefix> <level>" (the longest prefix the label starts with wins), else it is medium.
+# LOCK_STAGE=final (DraVee, 2026-12-08, after a last check before Ready waited 51 min 5th in line): the request is the
+# last check before its PR goes Ready, and it ranks urgent while it waits, as a speed-up does, but never sends a holder
+# back to the queue (preemption stays the coordinator-build's and a speed-up's). Unset or empty, it keeps its level;
+# any other value stops the call.
+# LOCK_AGE_STEP (minutes, default 45, 0 off): a request that waits rises one level for every LOCK_AGE_STEP it has waited
+# since it started (low to medium to high), never to urgent; status shows "(aged from LEVEL)".
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
 #                           builds never wait for a measurement, and without the split they give way as before
 # LOCK_PATIENCE (minutes, default 15): an exclusive request on the CPU lock that shared holders still keep out that long
@@ -238,15 +244,42 @@ sped() { # PID: does request PID carry the speed-up mark
     read -r s rest 2>/dev/null < "$P/$1.speedup" || return 1
     started "$1"; [ "$since" = "$s" ]
 }
+why_tag() { # PID: in tg, " (WHY)" when request PID carries a why mark of its own (LOCK_STAGE, an age), else empty
+    local s w
+    tg=
+    read -r s w 2>/dev/null < "$P/$1.why" || return 0
+    started "$1"; [ "$since" = "$s" ] && [ -n "$w" ] && tg=" ($w)"
+    return 0
+}
 prank() { # PID LEVEL: in r the rank of request PID, urgent while it carries the speed-up mark, else LEVEL's. A request
     # of the lock.sh from before the mark never raises itself, so the others raise it
     if sped "$1"; then r=4; else rank "$2"; fi
 }
-look() { # at each turn of a wait: this request's level again, urgent while it carries the speed-up mark and its own
-    # otherwise, written where the others read it (P/PID now, its marks as they are next written); lvchg=1 on a change
-    local lv=$level0
-    lvchg=
-    [ -e "$P/$$.speedup" ] && sped $$ && lv=urgent
+look() { # at each turn of a wait: this request's level again, urgent while it carries the speed-up mark or LOCK_STAGE
+    # is final, its own raised a level for each LOCK_AGE_STEP waited (to high at most) otherwise, written where the
+    # others read it (P/PID now, its marks as they are next written), and why in P/PID.why for status; lvchg=1 on a
+    # change. nopre=1 while only the stage makes it urgent: that one sends no holder back
+    local lv=$level0 why= r0 n
+    lvchg= nopre=
+    if [ -e "$P/$$.speedup" ] && sped $$; then lv=urgent
+    elif [ -n "$stage_final" ]; then lv=urgent why=final nopre=1
+    elif [ "${age:-0}" -gt 0 ] && [ -n "$asked0" ]; then
+        rank "$level0"; r0=$r
+        if [ "$r0" -lt 3 ]; then
+            n=$((r0 + (${EPOCHREALTIME/[.,]/} - asked0) / age)); [ "$n" -le 3 ] || n=3
+            if [ "$n" -gt "$r0" ]; then
+                case $n in 2) lv=medium ;; 3) lv=high ;; esac
+                why="aged from $level0"
+            fi
+        fi
+    fi
+    # run_mark takes an age back once the command runs (both marks), so a request waiting again (requeued) writes them anew
+    if [ -z "$inner" ] && { [ "$why" != "$lwhy" ] || { [ -n "$why" ] && [ ! -e "$P/$$.why" ]; }; }; then
+        if [ -n "$why" ]; then printf '%s %s\n' "$since0" "$why" > "$P/$$.why.tmp" && mv -f "$P/$$.why.tmp" "$P/$$.why"
+        else rm -f "$P/$$.why"; fi
+        lwhy=$why
+        [ "$lv" = "$level" ] && printf '%s\n' "$level" > "$P/$$.lvl.tmp" && mv -f "$P/$$.lvl.tmp" "$P/$$"
+    fi
     [ "$lv" = "$level" ] && return 0
     level=$lv lvchg=1; rank "$level"; mine=$r
     printf '%s\n' "$level" > "$P/$$.lvl.tmp" && mv -f "$P/$$.lvl.tmp" "$P/$$"
@@ -321,6 +354,15 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     minutes LOCK_LOAD_WAIT 2 || return 2
     loadwait=$us loadwait_min=$mins
     preempt_given || return 2
+    case ${LOCK_STAGE-} in
+        '') stage_final= ;;
+        final) stage_final=1 ;;
+        *) echo "lock.sh: LOCK_STAGE='$LOCK_STAGE' is not a stage; the one stage is final (the last check before a PR goes" \
+               "Ready: urgent in line, sending no holder back); unset or empty, the request keeps its level" >&2
+           return 2 ;;
+    esac
+    minutes LOCK_AGE_STEP 45 || return 2
+    age=$us age_min=$mins
     case ${LOCK_WHOLE-0} in
         0|1) ;;
         *) echo "lock.sh: LOCK_WHOLE='$LOCK_WHOLE' is not 1 or 0; unset, it is 0: a measurement runs beside the builds" >&2
@@ -439,13 +481,14 @@ outer_of() { # PID: the pid of the request PID runs inside (its nearest ancestor
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp"' EXIT
     local can=$1; shift
-    started $$; since0=$since level0=$level
+    started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
     printf '%s\n' "$level" > "$P/$$"
     printf '%s %s\n' "$since0" "$can" > "$P/$$.can"
     printf '%s\n' "${LOCK_LABEL:-$*}" | cut -c1-100 > "$WHO/$$"
+    look
 }
 
 level_of() { # PID: in lv, the level of the request PID belongs to (its nearest ancestor with a label), and in rq that
@@ -887,7 +930,7 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
         else
             smark waits "$slot_at"
             # an urgent build first in line with no slot for LOCK_PREEMPT_AFTER sends a holder back to the queue
-            if [ "$mine" = 4 ] && [ "$preempt" -gt 0 ] && [ -z "$end" ]; then
+            if [ "$mine" = 4 ] && [ -z "$nopre" ] && [ "$preempt" -gt 0 ] && [ -z "$end" ]; then
                 [ -n "$pwait" ] || pwait=$slot_at
                 if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then preempt_one; pwait=${EPOCHREALTIME/[.,]/}; fi
             fi
@@ -1018,8 +1061,15 @@ load_wait() { # with the CPU lock held (and the lane drained): 0 once the CPUs b
 
 run_mark() { # PID REQ: P/REQ.run, that request REQ's command runs as PID since now, for status: holding the locks is
     # not running the command. REQ is the lock.sh that registered; a build's _lane or _cmd and a hold's _hold, under
-    # the flock it started, get it as LOCK_RUN_FOR
-    printf '%s %s\n' "$1" "${EPOCHREALTIME/[.,]/}" > "$P/$2.run.tmp" && mv -f "$P/$2.run.tmp" "$P/$2.run"
+    # the flock it started, get it as LOCK_RUN_FOR. An age (LOCK_AGE_STEP) is for waiting: once the command runs, REQ
+    # is at the level it asked with again (P/REQ), its why mark gone
+    local s w
+    printf '%s %s\n' "$1" "${EPOCHREALTIME/[.,]/}" > "$P/$2.run.tmp" && mv -f "$P/$2.run.tmp" "$P/$2.run" || return 1
+    read -r s w 2>/dev/null < "$P/$2.why" && [[ $w == "aged from "* ]] || return 0
+    started "$2"; [ "$since" = "$s" ] || return 0
+    printf '%s\n' "${w#aged from }" > "$P/$2.lvl.tmp.$$" && mv -f "$P/$2.lvl.tmp.$$" "$P/$2"
+    rm -f "$P/$2.why"
+    return 0
 }
 run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for the request that started their flock;
     # 1, said, when it cannot be written (a build's request reads it to know that its command ran)
@@ -1295,6 +1345,7 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         level_of "$p"
         [ "$state" = waits ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue # listed below, as it defers
         tg=; if [ -n "$rq" ] && sped "$rq"; then lv=urgent tg=" (speed-up)"; fi
+        [ -n "$tg" ] || [ -z "$rq" ] || why_tag "$rq"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")" "$tg"
         [ "$state" = HOLDS ] && runs "$p"
         [ "$state$lock" = waitscpu ] && [ -n "$rq" ] && detail "$rq"
@@ -1305,6 +1356,7 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         p=${f##*/}; p=${p%%.*}
         started "$p"; [ "$since" = "$s" ] || continue
         tg=; if sped "$p"; then l=urgent tg=" (speed-up)"; fi
+        [ -n "$tg" ] || why_tag "$p"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$l" "$p" "$(label "$p")" "$tg"
         [ "$lock" = cpu ] && detail "$p"
     done
@@ -1346,6 +1398,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         if [ -n "${by[$sl]:-}" ]; then set -- ${by[$sl]}; p=$1 l=$2 at=$3
         else p=$(owner "$2" "$SLOTS/$sl.lock"); level_of "$p"; l=$lv at=; fi # its lock.sh is gone, its flock holds it
         tg=; if sped "$p"; then l=urgent tg=" (speed-up)"; fi
+        [ -n "$tg" ] || why_tag "$p"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' HOLDS "slot $sl" "$l" "$p" "$(label "$p")" "$tg"
         [ -z "$at" ] || printf '         holding since %s (%s)\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))"
         runs "$p"
@@ -1354,6 +1407,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
     while read -r r s p l at; do
         i=$((i + 1)); state=yields; [ "$i" = 1 ] && state=waits
         tg=; sped "$p" && tg=" (speed-up)"
+        [ -n "$tg" ] || why_tag "$p"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" slot "$l" "$p" "$(label "$p")" "$tg"
         printf '         waiting since %s (%s), %s in line\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))" "$(nth "$i")"
     done < <(printf '%s\n' "${waiting[@]}" | sort -k1,1nr -k2,2n -k3,3n)
@@ -1483,6 +1537,7 @@ show_paused() { # the paused requests (lock.sh pause), from their marks: what ea
         n=$((n + 1))
         read -r lv 2>/dev/null < "$P/$p" || lv=medium
         tg=; if sped "$p"; then lv=urgent tg=" (speed-up)"; fi
+        [ -n "$tg" ] || why_tag "$p"
         gpu_mode "$p"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' paused "${gm:-?}" "$lv" "$p" "$(label "$p")" "$tg"
         printf '         paused since %s (%s) by %s\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))" "$by"
@@ -2034,6 +2089,7 @@ GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
+stage_final= age=0 age_min= asked0= lwhy= nopre=
 notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
