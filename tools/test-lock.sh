@@ -1961,6 +1961,19 @@ case_preempt() { # an urgent build with no slot for LOCK_PREEMPT_AFTER sends one
     touch "$T/o.go"; wait
 }
 
+case_option() { # an option after the mode (an agent wrote "lock.sh build --why ..."): refused at once, naming it, with
+    # nothing queued, instead of reaching nice once its turn came
+    local out rc
+    out=$(lk build --why x true 2>&1); rc=$?
+    check "option: build --why is refused, the option named (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -q \"lock.sh: build '--why': no option goes after the mode\" <<< \"\$out\""
+    out=$(lk gpu-shared -n true 2>&1); rc=$?
+    check "option: gpu-shared -n is refused too (exit $rc): $out" "[ $rc = 2 ] && grep -q \"gpu-shared '-n'\" <<< \"\$out\""
+    check "option: nothing was left in the line" "! lk status | grep -q 'waits'"
+    out=$(lk build sh -c 'echo ran' 2>&1); rc=$?
+    check "option: a command that takes options after its own name still runs (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = ran ]"
+}
+
 case_stage() { # LOCK_STAGE=final (DraVee, 2026-12-08): the last check before Ready ranks urgent while it waits, ahead of a
     # high build that asked first, status tags it "(final)", it sends no holder back past LOCK_PREEMPT_AFTER (a
     # speed-up would), and any other value is refused with it
@@ -2032,7 +2045,7 @@ cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd supe
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age"
+    requeue slots_auto elastic preempt stage age option"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

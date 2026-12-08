@@ -2149,6 +2149,10 @@ disk_floor() {
 case $mode in
     build|gpu|gpu-shared|measure|gpu-measure)
         [ $# -ge 1 ] || usage
+        # the command comes right after the mode: an option there would reach nice as its own and end the job only
+        # once its turn came
+        case $1 in -*) echo "lock.sh: $mode '$1': no option goes after the mode, the command comes first (a label is" \
+            "LOCK_LABEL, a level LOCK_PRIORITY, a stage LOCK_STAGE)" >&2; exit 2 ;; esac
         disk_floor || exit $?
         waits_given || exit 2
         level=$(choose_level "$@") || exit 2
