@@ -6,7 +6,8 @@
 # exclusive wait that shared holders keep out past LOCK_PATIENCE stops holding the builds back, and at most
 # LOCK_BUILD_SLOTS builds run at once, the others waiting by level, a count lock.sh slots changes while they wait, and a
 # build that has not started waits while a GPU request labelled "$LOCK_WATCHED..." ("a person watches" by default) holds or waits. No network, about
-# 13 s. LOCK_SH=FILE runs the cases against another lock.sh (a mutant, a slowed copy).
+# 13 s. LOCK_SH=FILE runs the cases against another lock.sh (a mutant, a slowed copy), LOCK_TEST_CASES="NAME..." only
+# those cases. speedup marks requests urgent, and pause and resume stop and restart waiting ones in their place.
 set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
@@ -816,8 +817,10 @@ case_split_whole() { # LOCK_WHOLE=1 (DraVee, 2026-12-05): a measurement that nee
     wait_for "[ \$(inkernel cpu waits READ) = 1 ]"
     go bw; wait_for "[ -e '$T/mw' ]"
     check "it starts once that build ends" "before bw.end mw.start"
+    # inkernel is read again until it says 1: a read of /proc/locks can miss a line, and a request asks the kernel a
+    # second at a time (so that a pause finds it out of the queue)
     check "a build that asks while it waits or runs waits for the CPU lock and does not start" \
-        "[ \$(inkernel cpu waits READ) = 1 ] && [ ! -e '$T/b2' ]"
+        "wait_for \"[ \\\$(inkernel cpu waits READ) = 1 ]\" && [ ! -e '$T/b2' ]"
     go mw; wait
     check "that build runs once the measurement ends" "before mw.end b2"
     check "no whole-machine mark is left" "[ ! -e '$T/whole' ]"
@@ -1236,11 +1239,338 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
     check "slots 3 mends it (exit $rc): $(cat "$T/out")" "[ $rc = 0 ] && grep -qF \"(was 'bad', which no call took)\" '$T/out' && lk build true"
 }
 
+# speedup, pause and resume (DraVee, 2026-12-07): marks in the lock folder that a waiting request reads at each turn
+pid_of() { # LABEL: the pid of the request in T that registered LABEL
+    local f l
+    for f in "$T"/who/*; do
+        read -r l 2>/dev/null < "$f" && [ "$l" = "$1" ] && { echo "${f##*/}"; return 0; }
+    done
+    return 1
+}
+start_of() { sed 's/.*) //' "/proc/$1/stat" | awk '{ print $20 }'; } # PID: when it started, in ticks, as lock.sh reads it
+fake_old() { # LABEL: a request as the lock.sh from before pause leaves it while it waits for a build slot (its label, its
+    # level, a slot mark, no P/PID.can), for a process that stands for it and reads as "lock.sh build"; its pid in fp
+    mkdir -p "$T/who" "$T/prio"
+    cat > "$T/old-lock.sh" <<'EOF'
+trap 'kill $c; exit 0' TERM
+sleep 60 & c=$!
+wait $c
+EOF
+    bash "$T/old-lock.sh" build & fp=$!
+    wait_for "[ -r /proc/$fp/stat ]"
+    printf '%s\n' "$1" > "$T/who/$fp"; echo medium > "$T/prio/$fp"
+    printf 'slot medium %s waits %s -\n' "$(start_of $fp)" "$(date +%s%6N)" > "$T/prio/$fp.slot"
+}
+gpu_state() { # LABEL: the state in its GPU mark of the request in T that registered LABEL
+    local p k lv s st rest
+    p=$(pid_of "$1") && read -r k lv s st rest 2>/dev/null < "$T/prio/$p.gpu" && echo "$st"
+}
+aff() { # LABEL: the CPU mask of the command of the request in T that registered LABEL, from its run mark
+    local p c rest
+    p=$(pid_of "$1") && read -r c rest 2>/dev/null < "$T/prio/$p.run" && taskset -p "$c" | sed 's/.*mask: //'
+}
+
+case_speedup() { # speedup TEXT ranks the requests whose label contains it urgent until each ends, waiting ones included,
+    # from their next look: a medium build in the slots' line goes before a high one that asked first; status says so;
+    # --clear gives it its own level back; no TEXT, or one that matches nothing, is refused with the labels
+    local out rc re
+    export LOCK_BUILD_SLOTS=1
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_PRIORITY=high LOCK_LABEL="the high build" lk build sh -c "$(stamp hi)" &
+    wait_for "in_line 'the high build'"
+    LOCK_LABEL="the sped build" lk build sh -c "$(stamp sp)" 2> "$T/sp.err" &
+    wait_for "in_line 'the sped build'"
+    out=$(LOCK_LABEL=coordinator lk speedup sped build 2>&1); rc=$?
+    re="^lock.sh: speedup: pid [0-9]+ \(build, waits\) 'the sped build' ranks urgent until it ends$"
+    check "speedup: the build whose label holds 'sped build' is marked (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    seen_all status '^  waits +slot +urgent +pid [0-9]+ +the sped build \(speed-up\)$' \
+        '^  yields +slot +high +pid [0-9]+ +the high build$' \
+        "^speed-up \(urgent until each ends; lock.sh speedup --clear TEXT takes it back\): 'the sped build' \(pid [0-9]+, since [0-9:]{8} by coordinator\)$"
+    rc=$?
+    check "speedup: status lists it urgent and 1st in line, the high one behind it, and the speed-up line" "[ $rc = 0 ]"
+    check "speedup: its level file says urgent, where the others and the lock.sh from before read it" \
+        "[ \"\$(cat '$T/prio/$(pid_of 'the sped build')')\" = urgent ]"
+    out=$(lk speedup sped build 2>&1); rc=$?
+    check "speedup again: said, the mark kept (exit $rc): $out" "[ $rc = 0 ] && grep -q 'ranks urgent already, until it ends' <<< \"\$out\""
+    go h; wait
+    check "speedup: the sped build ran before the high one that asked first" "before sp hi"
+    check "speedup: the waiting build printed nothing of it" "[ ! -s '$T/sp.err' ]"
+
+    LOCK_LABEL="the second holder" lk build sh -c "$(hold_until h2)" &
+    wait_for "[ -e '$T/h2' ]"
+    LOCK_PRIORITY=high LOCK_LABEL="the high two" lk build sh -c "$(stamp hi2)" &
+    wait_for "in_line 'the high two'"
+    LOCK_LABEL="the cleared build" lk build sh -c "$(stamp cl)" &
+    wait_for "in_line 'the cleared build'"
+    lk speedup cleared > /dev/null
+    seen_all status '^  waits +slot +urgent +pid [0-9]+ +the cleared build \(speed-up\)$' > /dev/null
+    out=$(lk speedup --clear cleared 2>&1); rc=$?
+    re="^lock.sh: speedup --clear: pid [0-9]+ \(build, waits\) 'the cleared build' ranks at its own level again from its next look$"
+    check "speedup --clear: said (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    seen_all status '^  waits +slot +high +pid [0-9]+ +the high two$' '^  yields +slot +medium +pid [0-9]+ +the cleared build$'
+    rc=$?
+    check "speedup --clear: medium again, behind the high one, and no speed-up line" "[ $rc = 0 ] && ! lk status | grep -q '^speed-up'"
+    go h2; wait
+    check "speedup --clear: the high one ran first" "before hi2 cl"
+
+    out=$(lk speedup 2>&1); rc=$?
+    check "speedup with no TEXT is refused (exit $rc): $out" \
+        "[ $rc = 2 ] && [ \"\$out\" = 'lock.sh: speedup takes the text of a label: the requests whose label contains it rank urgent until each ends' ]"
+    LOCK_LABEL="the lone holder" lk build sh -c "$(hold_until lone)" &
+    wait_for "[ -e '$T/lone' ]"
+    out=$(lk speedup no such label 2>&1); rc=$?
+    re="^lock.sh: speedup 'no such label' matches no request's label; the requests: 'the lone holder' \(pid [0-9]+, holds\)$"
+    check "speedup of a TEXT that matches nothing is refused, naming it and the requests (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qE \"\$re\" <<< \"\$out\""
+    out=$(lk speedup --clear lone 2>&1); rc=$?
+    check "speedup --clear of a request with no mark is refused, naming the marked ones (exit $rc): $out" \
+        "[ $rc = 2 ] && [ \"\$out\" = \"lock.sh: speedup --clear 'lone' matches no request with the speed-up mark; marked: none\" ]"
+    go lone; wait
+}
+
+case_speedup_old() { # a request of the lock.sh from before speedup never raises itself, so the others raise it: a high
+    # build in the slots' line gives way to it once it is marked
+    local out rc
+    export LOCK_BUILD_SLOTS=1
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    fake_old "the old waiter"
+    LOCK_PRIORITY=high LOCK_LABEL="the high build" lk build sh -c "$(stamp hi)" &
+    wait_for "in_line 'the high build'"
+    out=$(lk speedup old waiter 2>&1); rc=$?
+    check "speedup marks the old request and says it does not raise itself (exit $rc): $out" \
+        "[ $rc = 0 ] && grep -qF \"pid $fp was started by the lock.sh from before speedup: the others rank it urgent, while it still gives way as medium itself\" <<< \"\$out\""
+    go h
+    wait_for "[ -s '$T/h.end' ]" && sleep 2.5 # two turns of the high build's wait
+    check "the high build gives way to the old request, urgent in its eyes" "[ ! -e '$T/hi' ]"
+    seen_all status '^  waits +slot +urgent +pid [0-9]+ +the old waiter \(speed-up\)$' '^  yields +slot +high +pid [0-9]+ +the high build$'
+    rc=$?
+    check "status lists the old request urgent, 1st in line" "[ $rc = 0 ]"
+    kill "$fp"; wait "$fp" 2> /dev/null
+    wait_for "[ -s '$T/hi' ]"; rc=$?
+    check "once it is gone the high build runs" "[ $rc = 0 ]"
+    wait
+    # a speed-up mark left for a process that started at another time (its pid taken since) raises nobody
+    LOCK_LABEL="the third holder" lk build sh -c "$(hold_until h3)" &
+    wait_for "[ -e '$T/h3' ]"
+    fake_old "the stale one"
+    printf '1 0 someone\n' > "$T/prio/$fp.speedup"
+    LOCK_PRIORITY=high LOCK_LABEL="the high three" lk build sh -c "$(stamp hi3)" &
+    wait_for "in_line 'the high three'"
+    go h3
+    wait_for "[ -s '$T/hi3' ]"; rc=$?
+    check "a speed-up mark left for a pid taken since raises nobody: the high build goes before the old request" "[ $rc = 0 ]"
+    kill "$fp"; wait "$fp" 2> /dev/null
+    wait
+    lk status > /dev/null # it removes what the old requests left
+}
+
+case_pause() { # pause TEXT: a waiting build takes no slot, holds nothing and prints nothing while paused, the next in line
+    # goes in its stead, and once resumed it goes on in its place, before one that asked after it
+    local out rc re
+    export LOCK_BUILD_SLOTS=1
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_LABEL="the paused build" lk build sh -c "$(stamp p1)" 2> "$T/p1.err" &
+    wait_for "in_line 'the paused build'"
+    LOCK_LABEL="the second build" lk build sh -c "$(hold_until s2)" &
+    wait_for "in_line 'the second build'"
+    wait_for "ws=\$(lk status | grep -A1 ' the paused build\$' | sed -n 's/^ *waiting since \([0-9:]*\) .*/\1/p'); [ -n \"\$ws\" ]"
+    sleep 1.1 # the clock of status moves past the time it asked
+    out=$(LOCK_LABEL=coordinator lk pause paused build 2>&1); rc=$?
+    re="^lock.sh: paused: pid [0-9]+ \(build, medium\) 'the paused build': it keeps its place and takes no lock until lock.sh resume$"
+    check "pause: the waiting build is paused (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    seen_all status '^Paused \(lock.sh resume \[TEXT\] lets them go on, each in its place\):$' \
+        '^  paused +build +medium +pid [0-9]+ +the paused build$' '^         paused since [0-9:]{8} \([0-9]+ s\) by coordinator$' \
+        '^  waits +slot +medium +pid [0-9]+ +the second build$'
+    rc=$?
+    check "pause: status lists it paused, since when and by whom, and the second build 1st in line" \
+        "[ $rc = 0 ] && slot_is 'the paused build' paused"
+    LOCK_LABEL="the late build" lk build sh -c "$(stamp l3)" &
+    wait_for "in_line 'the late build'"
+    go h
+    wait_for "[ -e '$T/s2' ]"; rc=$?
+    check "pause: the second build takes the slot, the paused one does not" "[ $rc = 0 ] && [ ! -e '$T/p1' ]"
+    out=$(lk resume paused 2>&1); rc=$?
+    re="^lock.sh: resumed: pid [0-9]+ 'the paused build', paused since [0-9:]{8} by coordinator: it goes on in its place within a second$"
+    check "resume: said with since when and by whom (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    seen_all status '^  waits +slot +medium +pid [0-9]+ +the paused build$' '^  yields +slot +medium +pid [0-9]+ +the late build$'
+    rc=$?
+    check "resume: back in line, 1st, before the build that asked after it" "[ $rc = 0 ] && ! lk status | grep -q '^Paused'"
+    check "resume: waiting since the time it first asked, $ws" "lk status | grep -A1 ' the paused build\$' | grep -q \"waiting since \$ws \""
+    go s2; wait
+    check "resume: it ran before the late build" "before p1 l3"
+    check "pause: the paused build printed nothing" "[ ! -s '$T/p1.err' ]"
+}
+
+case_pause_default() { # pause with no TEXT: every waiting request but the urgent ones (the coordinator-build and a speed-up
+    # mark); resume with no TEXT: every paused one; nothing to resume is said
+    local out rc re1 re2 re3
+    export LOCK_BUILD_SLOTS=1
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build x" lk build sh -c "$(stamp u)" &
+    wait_for "in_line 'coordinator-build x'"
+    LOCK_LABEL="a sped one" lk build sh -c "$(stamp s)" &
+    wait_for "in_line 'a sped one'"
+    lk speedup sped one > /dev/null
+    LOCK_LABEL="a medium one" lk build sh -c "$(stamp m)" &
+    wait_for "in_line 'a medium one'"
+    out=$(lk pause 2>&1); rc=$?
+    re1="^lock.sh: paused: pid [0-9]+ \(build, medium\) 'a medium one': it keeps its place"
+    re2="^lock.sh: pause: pid [0-9]+ \(build, urgent\) 'coordinator-build x' goes on: with no TEXT an urgent request \(a speed-up mark included\) and the watched game are left to run$"
+    re3="^lock.sh: pause: pid [0-9]+ \(build, urgent\) 'a sped one' goes on: "
+    check "pause, no TEXT: the medium one paused, the coordinator-build and the sped one left, the holder untouched (exit $rc): $out" \
+        "[ $rc = 0 ] && grep -qE \"\$re1\" <<< \"\$out\" && grep -qE \"\$re2\" <<< \"\$out\" && grep -qE \"\$re3\" <<< \"\$out\" && ! grep -q 'the holder' <<< \"\$out\""
+    wait_for "slot_is 'a medium one' paused"; rc=$?
+    check "pause, no TEXT: only the medium one is paused" "[ $rc = 0 ] && in_line 'coordinator-build x' && in_line 'a sped one'"
+    out=$(lk resume 2>&1); rc=$?
+    re1="^lock.sh: resumed: pid [0-9]+ 'a medium one', paused since "
+    check "resume, no TEXT: the medium one goes on (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re1\" <<< \"\$out\""
+    out=$(lk resume 2>&1); rc=$?
+    check "resume with none paused: said (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = 'lock.sh: resume: no request is paused' ]"
+    go h; wait
+    check "all three ran" "[ -s '$T/u' ] && [ -s '$T/s' ] && [ -s '$T/m' ]"
+}
+
+case_pause_refuse() { # pause and resume refuse a TEXT that matches nothing, naming it and the labels waiting or paused; a
+    # holder is never paused; a request of the lock.sh from before pause cannot be, said
+    local out rc re
+    mkdir -p "$T/who" "$T/prio"
+    out=$(lk pause 2>&1); rc=$?
+    check "pause with nothing waiting: said (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = 'lock.sh: pause: no request was paused; waiting: none' ]"
+    out=$(lk pause no such 2>&1); rc=$?
+    check "pause 'no such' with nothing there is refused (exit $rc): $out" \
+        "[ $rc = 2 ] && [ \"\$out\" = \"lock.sh: pause 'no such' matches no waiting request's label; waiting: none\" ]"
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    fake_old "the old waiter"
+    out=$(lk pause holder 2>&1); rc=$?
+    re="^lock.sh: pause 'holder' matches no waiting request's label \(it matches requests that hold, which are never paused: 'the holder' \(pid [0-9]+\)\); waiting: 'the old waiter' \(pid $fp\)$"
+    check "pause of a holder is refused, naming it and the labels waiting (exit $rc): $out" "[ $rc = 2 ] && grep -qE \"\$re\" <<< \"\$out\""
+    out=$(lk pause old waiter 2>&1); rc=$?
+    check "pause of a request from the lock.sh before pause is refused (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"pid $fp (build, medium) 'the old waiter' was started by the lock.sh from before pause: it cannot be paused, and takes the lock in its turn\" <<< \"\$out\" && [ ! -e '$T/prio/$fp.pause' ]"
+    out=$(lk resume no such 2>&1); rc=$?
+    check "resume 'no such' is refused, naming the paused labels (exit $rc): $out" \
+        "[ $rc = 2 ] && [ \"\$out\" = \"lock.sh: resume 'no such' matches no paused request's label; paused: none\" ]"
+    kill "$fp"; wait "$fp" 2> /dev/null
+    go h; wait
+    lk status > /dev/null # it removes what the old request left
+}
+
+case_pause_measure() { # a paused measurement leaves the kernel's queue and its mark: the builds no longer give way to it;
+    # resumed, they do again, and it runs before a build that asked after it
+    local out rc
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until b1)" &
+    wait_for "[ -e '$T/b1' ]"
+    LOAD_MAX=1000 LOCK_LABEL="the timing" lk measure sh -c "$(stamp m)" 2> "$T/m.err" &
+    wait_for "[ \$(inkernel cpu waits WRITE) = 1 ]"
+    out=$(lk pause the timing 2>&1); rc=$?
+    check "pause: the measurement is paused (exit $rc): $out" "[ $rc = 0 ] && grep -qF \"(measure, medium) 'the timing': it keeps its place\" <<< \"\$out\""
+    wait_for "[ \$(inkernel cpu waits WRITE) = 0 ] && [ -z \"\$(state_of 'the timing')\" ]"; rc=$?
+    check "pause: it leaves the kernel's queue and its mark" "[ $rc = 0 ]"
+    lk build sh -c "$(stamp b2)"; rc=$?
+    check "pause: a build runs at once beside the holder, giving no way to the paused measurement (exit $rc)" "[ $rc = 0 ] && [ -s '$T/b2' ]"
+    lk resume the timing > /dev/null
+    wait_for "[ \$(inkernel cpu waits WRITE) = 1 ]"; rc=$?
+    check "resume: it asks the kernel again" "[ $rc = 0 ]"
+    LOCK_LABEL="the late build" lk build sh -c "$(stamp b3)" &
+    wait_for "is_state 'the late build' yields"; rc=$?
+    check "resume: a build that asks now gives way to it again" "[ $rc = 0 ] && [ ! -e '$T/b3' ]"
+    go b1; wait
+    check "resume: the measurement ran before that build" "before m b3"
+    check "pause: the paused measurement printed nothing" "[ ! -s '$T/m.err' ]"
+}
+
+case_pause_blocked() { # a build that holds its slot and waits in the kernel's queue behind a measurement that runs: paused,
+    # it leaves the queue and gives its slot back, does not start when the measurement ends, and does once resumed
+    local rc
+    export LOCK_BUILD_SLOTS=1
+    LOAD_MAX=1000 LOCK_LABEL="the timing" lk measure sh -c "$(hold_until m)" &
+    wait_for "[ -e '$T/m' ]"
+    LOCK_LABEL="the blocked build" lk build sh -c "$(stamp b)" &
+    wait_for "[ \$(inkernel cpu waits READ) = 1 ] && slot_is 'the blocked build' holds"; rc=$?
+    check "the build holds its slot and waits in the kernel's queue" "[ $rc = 0 ]"
+    lk pause blocked > /dev/null
+    wait_for "[ \$(inkernel cpu waits READ) = 0 ] && slot_is 'the blocked build' paused"; rc=$?
+    check "paused: it leaves the kernel's queue, its slot given back" \
+        "[ $rc = 0 ] && seen status '^Build slots \(LOCK_BUILD_SLOTS=1\): 0 held, 1 free, 0 waiting$'"
+    go m
+    wait_for "[ -s '$T/m.end' ]" && sleep 2.5 # two turns of its wait
+    check "paused: it did not start when the measurement ended" "[ ! -e '$T/b' ]"
+    lk resume blocked > /dev/null
+    wait_for "[ -s '$T/b' ]"; rc=$?
+    check "resumed: it runs" "[ $rc = 0 ]"
+    wait
+}
+
+case_pause_gpu() { # a gpu run that waits in the kernel's queue for the GPU: paused, it leaves it and does not take the GPU
+    # once free, while with no TEXT the watched game is left to run; resumed, it runs
+    local out rc re1 re2
+    LOCK_LABEL="agent game" lk gpu sh -c "$(hold_until g)" &
+    wait_for "[ -e '$T/g' ]"
+    LOCK_LABEL="the paused game" lk gpu sh -c "$(stamp g2)" &
+    wait_for "[ \$(inkernel gpu waits WRITE) = 1 ]"
+    LOCK_LABEL="a person watches: his game" lk gpu sh -c "$(stamp w)" &
+    wait_for "[ -n \"\$(gpu_state 'a person watches: his game')\" ]"
+    out=$(lk pause 2>&1); rc=$?
+    re1="^lock.sh: paused: pid [0-9]+ \(gpu, medium\) 'the paused game': "
+    re2="^lock.sh: pause: pid [0-9]+ \(gpu, urgent\) 'a person watches: his game' goes on: "
+    check "pause, no TEXT: the gpu run paused, the watched game left (exit $rc): $out" \
+        "[ $rc = 0 ] && grep -qE \"\$re1\" <<< \"\$out\" && grep -qE \"\$re2\" <<< \"\$out\""
+    wait_for "[ -z \"\$(gpu_state 'the paused game')\" ]"; rc=$?
+    check "paused: its GPU mark is gone" "[ $rc = 0 ]"
+    go g
+    wait_for "[ -s '$T/w' ]" && sleep 2.5 # two turns of its wait
+    check "the watched game ran; the paused one did not take the GPU" "[ ! -e '$T/g2' ] && [ \$(inkernel gpu HOLDS WRITE) = 0 ]"
+    lk resume > /dev/null
+    wait_for "[ -s '$T/g2' ]"; rc=$?
+    check "resumed: it runs" "[ $rc = 0 ]"
+    wait
+}
+
+case_pause_split() { # with the CPUs split, a measurement paused while it waits for quiet CPUs gives the CPU lock back and
+    # the builds' lane every CPU of the split
+    local rc
+    export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
+    LOCK_LABEL="the lane build" lk build sh -c "$(hold_until bp)" &
+    wait_for "[ -e '$T/bp' ]"
+    LOAD_MAX=0 LOCK_LABEL="the quiet wait" lk measure true &
+    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ] && [ \"\$(aff 'the lane build')\" = 2 ]"; rc=$?
+    check "the measurement holds the CPU lock, waiting for quiet CPUs; the build moved onto the builds' CPU" "[ $rc = 0 ]"
+    lk pause quiet wait > /dev/null
+    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 0 ] && [ \"\$(aff 'the lane build')\" = 3 ]"; rc=$?
+    check "paused: it gives the CPU lock back, and the build every CPU of the split: $(aff 'the lane build')" "[ $rc = 0 ]"
+    kill "$(pid_of 'the quiet wait')"
+    go bp; wait 2> /dev/null # the measurement's lk ends on the TERM it was sent
+}
+
+case_pause_inner() { # a request inside another that runs is part of that one's work: pause leaves it, said
+    local out rc re
+    LOCK_LABEL="agent game" lk gpu sh -c "$(hold_until g)" &
+    wait_for "[ -e '$T/g' ]"
+    LOCK_LABEL="the outer build" lk build env LOCK_LABEL="the inner game" bash "$L" gpu sh -c "$(stamp i)" &
+    wait_for "[ -n \"\$(gpu_state 'the inner game')\" ]"
+    out=$(lk pause 2>&1); rc=$?
+    re="^lock.sh: pause: pid [0-9]+ \(gpu, medium\) 'the inner game' runs inside request pid [0-9]+ \('the outer build'\), whose command runs: not paused$"
+    check "pause, no TEXT: the request inside a running build is left, said (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    out=$(lk pause inner game 2>&1); rc=$?
+    re="^lock.sh: pause: pid [0-9]+ \(gpu, medium\) 'the inner game' runs inside request pid [0-9]+ \('the outer build'\), whose command runs: never paused$"
+    check "pause by its label is refused (exit $rc): $out" "[ $rc = 1 ] && grep -qE \"\$re\" <<< \"\$out\" && ! ls '$T'/prio/*.pause > /dev/null 2>&1"
+    go g; wait
+    check "it ran once the GPU was free" "[ -s '$T/i' ]"
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
-    watched watched_split"
+    watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
+    pause_split pause_inner"
+cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
+for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
 for c in $cases; do
     (

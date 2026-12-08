@@ -29,6 +29,15 @@
 #                           on stderr). An agent waits through this, never longer than its prompt cache lives (an hour)
 #   lock.sh slots [N]       how many builds run at once, and where that comes from; with N, sets it for every request
 #                           from then on, those that already wait included (they read it again each second)
+#   lock.sh speedup TEXT... the requests whose label contains TEXT (its words joined by spaces), waiting or running, rank
+#                           urgent until each ends, from their next look at the queue (within a second): the third way
+#                           to urgent, beside the coordinator-build and the watched game. speedup --clear TEXT... takes
+#                           the mark back
+#   lock.sh pause [TEXT...] the waiting requests whose label contains TEXT stop taking a lock: they hold nothing, keep the
+#                           time they asked (their place) and print nothing; with no TEXT, every waiting request but the
+#                           urgent ones (a speed-up mark included) and the watched game. Never a holder, a hold, or a
+#                           request inside another
+#   lock.sh resume [TEXT...] the paused requests whose label contains TEXT go on in their place; with no TEXT, all of them
 # LOCK_PRIORITY=urgent|high|medium|low orders the requests that wait. Unset, the file priorities in the lock folder
 # gives it, by lines "<label prefix> <level>" (the longest prefix the label starts with wins), else it is medium.
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
@@ -204,6 +213,42 @@ rank() { # LEVEL: its order in r, urgent 4 to low 1. A request from before level
     case $1 in urgent) r=4 ;; high) r=3 ;; low) r=1 ;; *) r=2 ;; esac
 }
 
+# Speed-up and pause (DraVee, 2026-12-07: "Qualquer coisa que faca o tempo de build ou teste diminuir e pra ser urgente
+# ... seria bom um comando na fila pra fazer o rerun ou pause do waiting sem precisar chamar cada agente e sem sair
+# alertando eles"): marks in the lock folder, P/PID.speedup and P/PID.pause, "<the request's start> <when, us> <who>",
+# which a request reads at every turn of its wait. A mark holds for the request it was left for, never for a pid
+# taken since; the request's exit takes it, and status drops one whose request is gone.
+sped() { # PID: does request PID carry the speed-up mark
+    local s rest
+    read -r s rest 2>/dev/null < "$P/$1.speedup" || return 1
+    started "$1"; [ "$since" = "$s" ]
+}
+prank() { # PID LEVEL: in r the rank of request PID, urgent while it carries the speed-up mark, else LEVEL's. A request
+    # of the lock.sh from before the mark never raises itself, so the others raise it
+    if sped "$1"; then r=4; else rank "$2"; fi
+}
+look() { # at each turn of a wait: this request's level again, urgent while it carries the speed-up mark and its own
+    # otherwise, written where the others read it (P/PID now, its marks as they are next written); lvchg=1 on a change
+    local lv=$level0
+    lvchg=
+    [ -e "$P/$$.speedup" ] && sped $$ && lv=urgent
+    [ "$lv" = "$level" ] && return 0
+    level=$lv lvchg=1; rank "$level"; mine=$r
+    printf '%s\n' "$level" > "$P/$$.lvl.tmp" && mv -f "$P/$$.lvl.tmp" "$P/$$"
+}
+paused() { # is this request paused (lock.sh pause); one inside another request never is
+    local s rest
+    [ -z "$inner" ] && read -r s rest 2>/dev/null < "$P/$$.pause" && [ "$s" = "$since0" ]
+}
+pause_wait() { # while paused, holding nothing: no mark on a lock, so no request gives way to it (the lock.sh from before
+    # this included), and its slot mark says paused with the time it first asked for a slot, so it goes on in its place
+    # once resumed. Nothing is printed: its agent goes on waiting as it did
+    rm -f "$P/$$.cpu" "$P/$$.gpu"; marked=
+    [ -z "$slot_at" ] || smark paused "$slot_at"
+    while paused; do sleep 1 7>&- 8>&- 9>&-; look; done
+    rm -f "$P/$$.slot"; smarked=
+}
+
 priorities() { # MODE LABEL: "level" prints the level the priorities file gives LABEL (medium when no line matches),
     # "list" its lines. A line without a known level stops both, with exit 2.
     awk -v mode="$1" -v label="$2" -v file="$PRIOS" -v levels="$LEVELS" -v q="'" '
@@ -329,10 +374,24 @@ started() { # PID: in since, when it started (clock ticks after boot), empty onc
     set -- ${s##*) }; since=${20:-}
 }
 
-register() { # the command: the label and level of this request, for status and the others; removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp"' EXIT
-    started $$; since0=$since
+outer_of() { # PID: the pid of the request PID runs inside (its nearest ancestor that registered), empty for none
+    local p
+    ppid_of "$1"; p=$pp
+    while [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ]; do
+        [ -s "$WHO/$p" ] && { echo "$p"; return 0; }
+        ppid_of "$p"; p=$pp
+    done
+}
+
+register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
+    # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
+    # removed when it ends
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp"' EXIT
+    local can=$1; shift
+    started $$; since0=$since level0=$level
+    inner=$(outer_of $$)
     printf '%s\n' "$level" > "$P/$$"
+    printf '%s %s\n' "$since0" "$can" > "$P/$$.can"
     printf '%s\n' "${LOCK_LABEL:-$*}" | cut -c1-100 > "$WHO/$$"
 }
 
@@ -378,7 +437,7 @@ outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (c
         read -r k l s state rest 2>/dev/null < "$f" || continue
         started "$p"; [ "$since" = "$s" ] || continue
         [ "$kind$state" = shareddefers ] && continue
-        rank "$l"; gives_way "$kind" "$k" "$r" "$s" "$p" "$state" && return 0
+        prank "$p" "$l"; gives_way "$kind" "$k" "$r" "$s" "$p" "$state" && return 0
     done
     if [ "$lock" = cpu ]; then
         fk=$CPUK
@@ -397,7 +456,8 @@ outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (c
         [ "$kind$k" = sharedshared ] && continue
         level_of "$6"
         [ "$kind" = shared ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue
-        rank "$lv"; gives_way "$kind" "$k" "$r" && return 0
+        if [ -n "$rq" ]; then prank "$rq" "$lv"; else rank "$lv"; fi
+        gives_way "$kind" "$k" "$r" && return 0
     done < <(locks_k "$fk")
     return 1
 }
@@ -407,10 +467,17 @@ mark() { # LOCK KIND STATE: this request waits for LOCK as KIND, yielding or ask
 }
 
 give_way() { # LOCK KIND: wait, marked as yielding, while a request this one gives way to waits for LOCK; then mark
-    # it as asking the kernel
+    # it as asking the kernel. 1, its mark gone, once this request is paused
+    look
+    if paused; then rm -f "$P/$$.$1"; return 1; fi
     if outranked "$1" "$2"; then
         mark "$1" "$2" yields
-        while outranked "$1" "$2"; do sleep 1 8>&- 9>&-; done
+        while outranked "$1" "$2"; do
+            sleep 1 8>&- 9>&-
+            look
+            if paused; then rm -f "$P/$$.$1"; return 1; fi
+            [ -z "$lvchg" ] || mark "$1" "$2" yields
+        done
     fi
     mark "$1" "$2" asks
 }
@@ -461,19 +528,32 @@ blocked() { # does a holder that kept this request out when it deferred (blocker
 # turn on the GPU kept a measurement and a ctest A/B out for over an hour. Now it waits for the GPU holding nothing and takes the CPU lock after it, for a
 # bounded time: a gpu-measure run takes the CPU lock first, so a gpu request that held the GPU and waited for the CPU
 # without a bound would deadlock with it; giving the GPU back after GPU_CPU_WAIT seconds lets that one through.
-gpu_take() { # KIND: the GPU lock on descriptor 9 as KIND (exclusive or shared), giving way by level
+gpu_take() { # KIND: the GPU lock on descriptor 9 as KIND (exclusive or shared), giving way by level; 1, holding
+    # nothing, once this request is paused
     exec 9> "$GPU"
     if [ "$1" = exclusive ]; then
         while :; do
-            give_way gpu exclusive
-            flock -x 9
+            give_way gpu exclusive || return 1
+            kernel_wait gpu exclusive -x 9 || return 1
             rm -f "$P/$$.gpu"
+            look
+            if paused; then flock -u 9; return 1; fi
             outranked gpu exclusive || return 0 # not started yet: one of a higher level that waits goes first
             flock -u 9
         done
     fi
-    give_way gpu shared
-    flock -s 9
+    give_way gpu shared || return 1
+    kernel_wait gpu shared -s 9
+}
+
+kernel_wait() { # LOCK KIND HOW FD: flock HOW (-x, -s) on descriptor FD, in the kernel's queue until it has the lock as it
+    # always was, but asked a second at a time so that a pause takes it out within one (1, its mark on LOCK gone); a
+    # speed-up mark's new level is written into its mark as it waits
+    until LC_ALL=C flock -w 1 "$3" "$4"; do
+        look
+        if paused; then rm -f "$P/$$.$1"; return 1; fi
+        [ -z "$lvchg" ] || mark "$1" "$2" asks
+    done
 }
 
 cpu_shared_within() { # SECONDS: the CPU lock shared on descriptor 8 within SECONDS, giving way as a build does; 1 if not
@@ -484,6 +564,9 @@ cpu_shared_within() { # SECONDS: the CPU lock shared on descriptor 8 within SECO
         while outranked cpu shared; do
             [ "$SECONDS" -lt "$end" ] || return 1
             sleep 1 8>&- 9>&-
+            look
+            if paused; then rm -f "$P/$$.cpu"; return 1; fi
+            [ -z "$lvchg" ] || mark cpu shared yields
         done
     fi
     mark cpu shared asks
@@ -501,7 +584,8 @@ gpu_then_cpu() { # KIND: the GPU lock as KIND, then the CPU lock shared; the GPU
     # for one without a bound while it holds the GPU would keep a game out for as long as the builds run
     if [ "$1" = shared ] && [ -n "$BC" ]; then
         while :; do
-            gpu_take shared
+            look; ! paused || pause_wait # holding nothing here
+            gpu_take shared || continue
             if slot_take "$wait"; then
                 exec 8> "$BUILDL"
                 if [ -n "$slotfd" ]; then LC_ALL=C flock -w "$wait" -s 8 9>&- {slotfd}>&- && return 0
@@ -510,13 +594,16 @@ gpu_then_cpu() { # KIND: the GPU lock as KIND, then the CPU lock shared; the GPU
                 slot_drop
             fi
             flock -u 9
+            paused && continue
             sleep 2 8>&- 9>&- # a gpu-measure run blocked on the GPU lock takes it now
         done
     fi
     while :; do
-        gpu_take "$1"
+        look; ! paused || pause_wait # holding nothing here
+        gpu_take "$1" || continue
         cpu_shared_within "$wait" && return 0
         flock -u 9; flock -u 8; rm -f "$P/$$.cpu"
+        paused && continue
         sleep 2 8>&- 9>&- # a request blocked on the GPU lock, a gpu-measure run, takes it now
     done
 }
@@ -543,7 +630,7 @@ slot_outranked() { # does a request this one gives way to wait for a slot: a hig
         read -r k l s state rest 2>/dev/null < "$f" || continue
         case $state in waits|yields) ;; *) continue ;; esac
         started "$p"; [ "$since" = "$s" ] || continue
-        rank "$l"; gives_way exclusive exclusive "$r" "$s" "$p" "$state" && return 0
+        prank "$p" "$l"; gives_way exclusive exclusive "$r" "$s" "$p" "$state" && return 0
     done
     return 1
 }
@@ -648,6 +735,14 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
     [ -n "$end" ] || smark waits "$slot_at"
     while :; do
         slots_given || exit 2 # lock.sh slots N changes it while this waits
+        look
+        [ -z "$lvchg" ] || cm= # its CPU mark written again with the new level
+        if paused; then
+            # a gpu-shared test, which holds the GPU here, gives it back first; a build waits here, holding nothing
+            [ -z "$end" ] || { rm -f "$P/$$.slot" "$P/$$.cpu"; smarked=; return 1; }
+            pause_wait; cm=
+            continue
+        fi
         if [ -n "$watch_on" ] && watched; then # out of the line and with no CPU mark while the watched game runs
             rm -f "$P/$$.slot" "$P/$$.cpu"; smarked= cm=
             wait_watched
@@ -706,12 +801,21 @@ slot_free() { # is a build slot free: fewer than nslots held in all, the count r
     [ "$held" -lt "$nslots" ]
 }
 take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one gives way to waiting
-    local now due rc secs
+    local now due rc secs end left
     minutes LOCK_BUILD_GAP 10 || exit 2 # still checked; no effect since 2026-12-03 (said once by the caller)
     exec 8> "$CPU"
     marked= deferred=0 asks_at=0 blockers=
     waited=${EPOCHREALTIME/[.,]/}; asked=$waited
     while :; do
+        look
+        if paused; then
+            # out of the kernel's queue; with the CPUs split, the builds get back the CPUs an earlier turn of this
+            # measurement moved them off. Resumed, its patience starts again: a pause is no wait
+            if [ -n "$BC" ]; then cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"; fi
+            pause_wait
+            deferred=0 asks_at=0 blockers= asked=${EPOCHREALTIME/[.,]/}
+            continue
+        fi
         now=${EPOCHREALTIME/[.,]/}
         cpu_holders
         if [ "$deferred" = 0 ]; then
@@ -725,10 +829,20 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
             xmark yields; sleep 1 8>&- 9>&-; continue
         fi
         if [ "$deferred" = 0 ]; then xmark asks; due=$((asked + patience)); else xmark defers; due=$asks_at; fi
-        # In the kernel's queue until the next step is due, a second at a time once it is (a holder to leave)
+        # In the kernel's queue until the next step is due, a second at a time once it is (a holder to leave). Within
+        # that wait the lock is asked a second at a time, so that a pause (back to the top, which waits it out) or a
+        # speed-up mark (its mark written again) is seen within one
         due=$((due - now)); [ "$due" -gt 0 ] || due=1000000; [ "$due" -ge 10000 ] || due=10000
-        printf -v secs '%d.%06d' $((due / 1000000)) $((due % 1000000))
-        LC_ALL=C flock -w "$secs" -x 8; rc=$?
+        end=$((now + due))
+        while :; do
+            left=$((end - ${EPOCHREALTIME/[.,]/})); [ "$left" -ge 10000 ] || left=10000; [ "$left" -le 1000000 ] || left=1000000
+            printf -v secs '%d.%06d' $((left / 1000000)) $((left % 1000000))
+            LC_ALL=C flock -w "$secs" -x 8; rc=$?
+            [ "$rc" = 1 ] && [ "${EPOCHREALTIME/[.,]/}" -lt "$end" ] || break
+            look
+            paused && break
+            [ -z "$lvchg" ] || break
+        done
         case $rc in
             0) ;;
             1) continue ;;
@@ -736,8 +850,10 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
         esac
         rm -f "$P/$$.cpu"; marked=
         # The command has not started, so a request of a higher level that waits by now (one the kernel woke with
-        # this one) gets the lock back. Once the command runs it keeps the lock: a holder is never preempted.
-        outranked cpu exclusive || return 0
+        # this one) gets the lock back, and so does a pause. Once the command runs it keeps the lock: a holder is never
+        # preempted.
+        look
+        if ! paused; then outranked cpu exclusive || return 0; fi
         flock -u 8
     done
 }
@@ -763,6 +879,7 @@ load_wait() { # with the CPU lock held (and the lane drained): 0 once the CPUs b
     # of a higher level waits by now (one that came while the load fell); 2 once LOCK_LOAD_WAIT passed, the CPUs still busy
     local end=$((${EPOCHREALTIME/[.,]/} + loadwait))
     while ! outranked cpu exclusive; do
+        look; paused && return 1
         load_ok && return 0
         [ "${EPOCHREALTIME/[.,]/}" -lt "$end" ] || return 2
         sleep 1 8>&- 7>&-
@@ -775,9 +892,39 @@ run_mark() { # PID REQ: P/REQ.run, that request REQ's command runs as PID since 
     # the flock it started, get it as LOCK_RUN_FOR
     printf '%s %s\n' "$1" "${EPOCHREALTIME/[.,]/}" > "$P/$2.run.tmp" && mv -f "$P/$2.run.tmp" "$P/$2.run"
 }
-run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for the request that started their flock
-    [ -z "${LOCK_RUN_FOR:-}" ] || run_mark $$ "$LOCK_RUN_FOR"
+run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for the request that started their flock;
+    # 1, said, when it cannot be written (a build's request reads it to know that its command ran)
+    local r=${LOCK_RUN_FOR:-}
     unset LOCK_RUN_FOR
+    [ -n "$r" ] || return 0
+    run_mark $$ "$r" && return 0
+    echo "lock.sh: the run mark $P/$r.run could not be written: the command does not run" >&2
+    return 1
+}
+
+build_go() { # CMD...: the build's lock and its command, the lock asked for a second at a time, so that a pause finds the
+    # request out of the kernel's queue: 0 once the command ran, its exit status in brc; 1 when this request is paused
+    # first (its slot still held: the caller gives it back). That the command ran is its run mark, which _cmd and _lane
+    # write before anything else: flock's own exit 1 on a timeout is told from a command's 1 that way
+    local f=$CPU sub=_cmd wpid
+    [ -z "$BC" ] || { f=$BUILDL; sub=_lane; }
+    while :; do
+        look
+        paused && return 1
+        # a whole-machine measurement (LOCK_WHOLE=1) holds the CPU lock and waits for the builds' lock exclusive: a
+        # build that asks meanwhile waits for the CPU lock, so builds that keep coming never starve it
+        # (not a build inside a build: its outer one holds the builds' lock that the measurement waits for)
+        if [ -n "$BC" ] && ! in_slot; then
+            wpid=$(cat "$LOCKDIR/whole" 2>/dev/null)
+            if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then flock -w 1 -s "$CPU" true || continue; fi
+        fi
+        rm -f "$P/$$.run"
+        LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -w 1 -s "$f" "$BASH" "$0" "$sub" "$@"; brc=$?
+        if [ -e "$P/$$.run" ]; then rm -f "$P/$$.run"; return 0; fi
+        [ "$brc" = 1 ] && continue
+        echo "lock.sh: flock -o -w 1 -s $f ended with exit $brc before the build's command ran" >&2
+        exit 2
+    done
 }
 
 fwd_child= # the pid of the command run_fwd runs
@@ -966,7 +1113,7 @@ runs() { # PID: under a holder, whether its command runs, from the mark its requ
 }
 
 show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then who yields or defers, from the marks
-    local file=$1 lock=$3 f p kind l s state rest
+    local file=$1 lock=$3 f p kind l s state rest tg
     echo "$2:"
     locks "$file" | while read -r f; do
         set -- $f # the fields of the /proc/locks line; the lock file is $file from here on
@@ -975,7 +1122,8 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         [ "$state" = HOLDS ] && p=$(owner "$p" "$file")
         level_of "$p"
         [ "$state" = waits ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue # listed below, as it defers
-        printf '  %-6s %-9s %-6s pid %-8s %s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")"
+        tg=; if [ -n "$rq" ] && sped "$rq"; then lv=urgent tg=" (speed-up)"; fi
+        printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")" "$tg"
         [ "$state" = HOLDS ] && runs "$p"
         [ "$state$lock" = waitscpu ] && [ -n "$rq" ] && detail "$rq"
     done
@@ -984,7 +1132,8 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         case $state in yields|defers) ;; *) continue ;; esac
         p=${f##*/}; p=${p%%.*}
         started "$p"; [ "$since" = "$s" ] || continue
-        printf '  %-6s %-9s %-6s pid %-8s %s\n' "$state" "$kind" "$l" "$p" "$(label "$p")"
+        tg=; if sped "$p"; then l=urgent tg=" (speed-up)"; fi
+        printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$l" "$p" "$(label "$p")" "$tg"
         [ "$lock" = cpu ] && detail "$p"
     done
     [ "$lock" = cpu ] || return 0
@@ -1001,7 +1150,7 @@ nth() { # N: "1st", "2nd", "3rd", "4th"...
 
 show_slots() { # the build slots: how many are held and by whom (from the kernel), and who waits for one in the order
     # they get one, each with its level and since when: the first in line waits, those behind it yield
-    local f p k l s state at n rest now sl hp line src i=0 waiting=() held=()
+    local f p k l s state at n rest now sl hp line src tg i=0 waiting=() held=()
     local -A by=()
     now=${EPOCHREALTIME/[.,]/}
     for f in "$P"/*.slot; do
@@ -1010,7 +1159,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         started "$p"; [ "$since" = "$s" ] || continue
         case $state in
             holds) by[$n]="$p $l $at" ;;
-            waits|yields) rank "$l"; waiting+=("$r $s $p $l $at") ;;
+            waits|yields) sped "$p" && l=urgent; rank "$l"; waiting+=("$r $s $p $l $at") ;;
         esac
     done
     while read -r sl hp; do
@@ -1024,14 +1173,16 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         set -- $line; sl=$1
         if [ -n "${by[$sl]:-}" ]; then set -- ${by[$sl]}; p=$1 l=$2 at=$3
         else p=$(owner "$2" "$SLOTS/$sl.lock"); level_of "$p"; l=$lv at=; fi # its lock.sh is gone, its flock holds it
-        printf '  %-6s %-9s %-6s pid %-8s %s\n' HOLDS "slot $sl" "$l" "$p" "$(label "$p")"
+        tg=; if sped "$p"; then l=urgent tg=" (speed-up)"; fi
+        printf '  %-6s %-9s %-6s pid %-8s %s%s\n' HOLDS "slot $sl" "$l" "$p" "$(label "$p")" "$tg"
         [ -z "$at" ] || printf '         holding since %s (%s)\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))"
         runs "$p"
     done
     [ "${#waiting[@]}" -gt 0 ] || return 0
     while read -r r s p l at; do
         i=$((i + 1)); state=yields; [ "$i" = 1 ] && state=waits
-        printf '  %-6s %-9s %-6s pid %-8s %s\n' "$state" slot "$l" "$p" "$(label "$p")"
+        tg=; sped "$p" && tg=" (speed-up)"
+        printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" slot "$l" "$p" "$(label "$p")" "$tg"
         printf '         waiting since %s (%s), %s in line\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))" "$(nth "$i")"
     done < <(printf '%s\n' "${waiting[@]}" | sort -k1,1nr -k2,2n -k3,3n)
     if [ -n "$BC" ]; then cpu_holders; [ "$hx" = 0 ] || echo "         none takes a slot while the measurement holds the CPU lock"; fi
@@ -1047,6 +1198,7 @@ show_watched() { # the builds that wait for a GPU request labelled WATCHED... to
         read -r at wpid wlab 2>/dev/null < "$f" || continue
         kill -0 "$p" 2>/dev/null || continue
         level_of "$p"
+        sped "$p" && lv=urgent
         printf '  %-6s %-9s %-6s pid %-8s %s\n' waits build "$lv" "$p" "$(label "$p")"
         printf "         waits for '%s' (pid %s) to end, since %s (%s)\n" "$wlab" "$wpid" "$(clock "$at")" \
             "$(span $(((now - at) / 1000000)))"
@@ -1078,6 +1230,13 @@ notices() { # each notice that stands, "<until HH:MM:SS> <label>", but the one p
     done
 }
 
+xmarked() { # PID LOCK: does request PID wait for LOCK as an exclusive request (its mark says so)
+    local k l s state rest
+    read -r k l s state rest 2>/dev/null < "$P/$1.$2" && [ "$k" = exclusive ] || return 1
+    case $state in asks|yields|defers) ;; *) return 1 ;; esac
+    started "$1"; [ "$since" = "$s" ]
+}
+
 busy() { # what keeps the machine for timing work or a game, one line each: the CPU lock held, asked for, yielded or
     # deferred for as exclusive (a measurement), the GPU lock the same (a game, a timed GPU run; not gpu-shared, which times
     # nothing), and the notices but the caller's own. Returns 1 when nothing does
@@ -1088,13 +1247,14 @@ busy() { # what keeps the machine for timing work or a game, one line each: the 
             set -- $l
             if [ "$2" = "->" ]; then
                 [ "$5" = WRITE ] || continue; state=waits; p=$6
-                level_of "$p"; [ -n "$rq" ] && defers "$rq" "${what#*:}" && continue # said below, from its mark
+                level_of "$p"; [ -n "$rq" ] && xmarked "$rq" "${what#*:}" && continue # said below, from its mark
             else [ "$4" = WRITE ] || continue; state=holds; p=$(owner "$5" "$f"); fi
             n="$n${what%:*} $state: $(label "$p")"$'\n'
         done < <(locks "$f")
         for l in "$P"/*."${what#*:}"; do
             read -r k lv s state rest 2>/dev/null < "$l" && [ "$k" = exclusive ] || continue
-            case $state in yields|defers) ;; *) continue ;; esac
+            # asks: it waits in the kernel's queue, which it leaves a moment each second to look for a pause
+            case $state in yields|defers) ;; asks) state=waits ;; *) continue ;; esac
             p=${l##*/}; p=${p%%.*}
             started "$p"; [ "$since" = "$s" ] || continue
             n="$n${what%:*} $state: $(label "$p")"$'\n'
@@ -1107,6 +1267,172 @@ busy() { # what keeps the machine for timing work or a game, one line each: the 
     printf '%s' "$n"
 }
 
+show_paused() { # the paused requests (lock.sh pause), from their marks: what each is, its level, since when and by whom
+    local f p s at by lv tg now n=0
+    now=${EPOCHREALTIME/[.,]/}
+    for f in "$P"/*.pause; do
+        [ -e "$f" ] || continue
+        p=${f##*/}; p=${p%%.*}
+        read -r s at by 2>/dev/null < "$f" || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        [ "$n" -gt 0 ] || echo "Paused (lock.sh resume [TEXT] lets them go on, each in its place):"
+        n=$((n + 1))
+        read -r lv 2>/dev/null < "$P/$p" || lv=medium
+        tg=; if sped "$p"; then lv=urgent tg=" (speed-up)"; fi
+        gpu_mode "$p"
+        printf '  %-6s %-9s %-6s pid %-8s %s%s\n' paused "${gm:-?}" "$lv" "$p" "$(label "$p")" "$tg"
+        printf '         paused since %s (%s) by %s\n' "$(clock "$at")" "$(span $(((now - at) / 1000000)))" "$by"
+    done
+    return 0
+}
+
+speedups() { # the requests that carry the speed-up mark, "'label' (pid N, since HH:MM:SS by WHO)" joined by "; "
+    local f p s at by l out=
+    for f in "$P"/*.speedup; do
+        [ -e "$f" ] || continue
+        p=${f##*/}; p=${p%%.*}
+        read -r s at by 2>/dev/null < "$f" || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        read -r l 2>/dev/null < "$WHO/$p" || l=?
+        out="$out${out:+; }'$l' (pid $p, since $(clock "$at") by $by)"
+    done
+    printf '%s' "$out"
+}
+
+# speedup, pause and resume find requests by label, from what the lock folder says of each
+req_scan() { # each registered request alive, one line each: PID STATE MODE LEVEL OUTER CAN LABEL. STATE is holds (its
+    # command runs) or waits; MODE what its lock.sh was asked for; LEVEL the one in effect in its level file; OUTER the
+    # request it runs inside, - for none; CAN what of pause and rerun it honours, - for a lock.sh from before them
+    local f p l st c rest lv s cw inn
+    for f in "$WHO"/*; do
+        p=${f##*/}; case $p in ''|*[!0-9]*) continue ;; esac
+        read -r l 2>/dev/null < "$f" || continue
+        started "$p"; [ -n "$since" ] || continue
+        s=$since st=waits
+        if read -r c rest 2>/dev/null < "$P/$p.run" && kill -0 "$c" 2>/dev/null; then st=holds; fi
+        read -r lv 2>/dev/null < "$P/$p" || lv=medium
+        gpu_mode "$p"
+        inn=$(outer_of "$p")
+        cw=-; if read -r c rest 2>/dev/null < "$P/$p.can" && [ "$c" = "$s" ]; then cw=${rest:--}; fi
+        printf '%s %s %s %s %s %s %s\n' "$p" "$st" "${gm:-?}" "$lv" "${inn:--}" "$cw" "$l"
+    done
+}
+
+pmarked() { # PID: is request PID paused: a pause mark left for it, not for a pid taken since
+    local s rest
+    read -r s rest 2>/dev/null < "$P/$1.pause" || return 1
+    started "$1"; [ "$since" = "$s" ]
+}
+
+asker() { # who leaves a mark: LOCK_LABEL, else the calling process's pid and name
+    local c
+    if [ -n "${LOCK_LABEL:-}" ]; then printf '%s' "$LOCK_LABEL"; return 0; fi
+    read -r c 2>/dev/null < "/proc/$PPID/comm" || c=?
+    printf 'pid %s (%s)' "$PPID" "$c"
+}
+
+put_mark() { # PID KIND: the mark KIND (speedup, pause) for request PID, "<its start> <now, us> <who>", written whole
+    started "$1"
+    printf '%s %s %s\n' "$since" "${EPOCHREALTIME/[.,]/}" "$(asker)" > "$P/$$.mark.tmp" && mv -f "$P/$$.mark.tmp" "$P/$1.$2"
+}
+
+speedup_cmd() { # [--clear] TEXT...: the speed-up mark on every request whose label contains TEXT, or taken back
+    local clear= text p st m lv inn cw l n=0 all=
+    if [ "${1:-}" = --clear ]; then clear=1; shift; fi
+    text="$*"
+    if [ -z "$text" ] && [ -n "$clear" ]; then
+        echo "lock.sh: speedup --clear takes the text of a label: the requests whose label contains it lose the speed-up mark" >&2
+        return 2
+    elif [ -z "$text" ]; then
+        echo "lock.sh: speedup takes the text of a label: the requests whose label contains it rank urgent until each ends" >&2
+        return 2
+    fi
+    while read -r p st m lv inn cw l; do
+        if [ -n "$clear" ]; then sped "$p" || continue; fi
+        all="$all${all:+, }'$l' (pid $p, $st)"
+        [[ $l == *"$text"* ]] || continue
+        n=$((n + 1))
+        if [ -n "$clear" ]; then
+            rm -f "$P/$p.speedup"
+            echo "lock.sh: speedup --clear: pid $p ($m, $st) '$l' ranks at its own level again from its next look"
+            continue
+        fi
+        if sped "$p"; then echo "lock.sh: speedup: pid $p ($m, $st) '$l' ranks urgent already, until it ends"; continue; fi
+        put_mark "$p" speedup || return 2
+        echo "lock.sh: speedup: pid $p ($m, $st) '$l' ranks urgent until it ends"
+        [ "$cw" != - ] || echo "lock.sh: speedup: pid $p was started by the lock.sh from before speedup: the others rank it" \
+            "urgent, while it still gives way as $lv itself" >&2
+    done < <(req_scan)
+    [ "$n" = 0 ] || return 0
+    if [ -n "$clear" ]; then
+        echo "lock.sh: speedup --clear '$text' matches no request with the speed-up mark; marked: ${all:-none}" >&2
+    else
+        echo "lock.sh: speedup '$text' matches no request's label; the requests: ${all:-none}" >&2
+    fi
+    return 2
+}
+
+pause_cmd() { # [TEXT...]: the pause mark on every waiting request whose label contains TEXT; with no TEXT, on every
+    # waiting request but the urgent ones and the watched game. 2 when TEXT matches no waiting request, 1 when one it
+    # matches cannot be paused (each said), else 0
+    local text="$*" p st m lv inn cw l n=0 bad=0 waiting= held= why
+    while read -r p st m lv inn cw l; do
+        [ "$st" = holds ] || waiting="$waiting${waiting:+, }'$l' (pid $p)"
+        [ -z "$text" ] || [[ $l == *"$text"* ]] || continue
+        if [ "$st" = holds ]; then held="$held${held:+, }'$l' (pid $p)"; continue; fi
+        why=
+        if [ "$inn" != - ]; then why="runs inside request pid $inn ('$(label "$inn")'), whose command runs"
+        elif [ "$m" = hold ]; then why="is a hold: it guards a process that runs anyway"
+        fi
+        if [ -n "$why" ]; then
+            if [ -n "$text" ]; then echo "lock.sh: pause: pid $p ($m, $lv) '$l' $why: never paused" >&2; bad=1
+            else echo "lock.sh: pause: pid $p ($m, $lv) '$l' $why: not paused"; fi
+            continue
+        fi
+        if [ -z "$text" ] && { [ "$lv" = urgent ] || sped "$p" || [[ $l == "$WATCHED"* ]]; }; then
+            echo "lock.sh: pause: pid $p ($m, urgent) '$l' goes on: with no TEXT an urgent request (a speed-up mark included)" \
+                "and the watched game are left to run"
+            continue
+        fi
+        case ,$cw, in
+            *,pause,*) ;;
+            *) echo "lock.sh: pause: pid $p ($m, $lv) '$l' was started by the lock.sh from before pause: it cannot be" \
+                   "paused, and takes the lock in its turn" >&2
+               bad=1; continue ;;
+        esac
+        n=$((n + 1))
+        if pmarked "$p"; then echo "lock.sh: pause: pid $p ($m, $lv) '$l' is paused already"; continue; fi
+        put_mark "$p" pause || return 2
+        echo "lock.sh: paused: pid $p ($m, $lv) '$l': it keeps its place and takes no lock until lock.sh resume"
+    done < <(req_scan)
+    if [ -n "$text" ] && [ "$n" = 0 ] && [ "$bad" = 0 ]; then
+        echo "lock.sh: pause '$text' matches no waiting request's label${held:+ (it matches requests that hold, which are never paused: $held)};" \
+            "waiting: ${waiting:-none}" >&2
+        return 2
+    fi
+    [ -n "$text" ] || [ "$n" != 0 ] || echo "lock.sh: pause: no request was paused; waiting: ${waiting:-none}"
+    return "$bad"
+}
+
+resume_cmd() { # [TEXT...]: the pause mark taken from every paused request whose label contains TEXT, from all with no
+    # TEXT; 2 when TEXT matches no paused request
+    local text="$*" f p s at by l n=0 all=
+    for f in "$P"/*.pause; do
+        [ -e "$f" ] || continue
+        p=${f##*/}; p=${p%%.*}
+        read -r s at by 2>/dev/null < "$f" || continue
+        started "$p"; [ "$since" = "$s" ] || { rm -f "$f"; continue; } # its request is gone
+        read -r l 2>/dev/null < "$WHO/$p" || l=?
+        all="$all${all:+, }'$l' (pid $p)"
+        [ -z "$text" ] || [[ $l == *"$text"* ]] || continue
+        rm -f "$f"; n=$((n + 1))
+        echo "lock.sh: resumed: pid $p '$l', paused since $(clock "$at") by $by: it goes on in its place within a second"
+    done
+    [ "$n" = 0 ] || return 0
+    if [ -n "$text" ]; then echo "lock.sh: resume '$text' matches no paused request's label; paused: ${all:-none}" >&2; return 2; fi
+    echo "lock.sh: resume: no request is paused"
+}
+
 status() {
     local f b l
     date +%H:%M:%S
@@ -1115,6 +1441,7 @@ status() {
     [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
     show_slots
     show_watched
+    show_paused
     if [ -n "$BC" ]; then
         printf 'load %s (cpus busy %s; of the measurement'"'"'s %s)\n' "$(cut -d' ' -f1-3 /proc/loadavg)" "$(cpu_busy)" "$(cpu_busy "$MC")"
     else
@@ -1123,6 +1450,8 @@ status() {
     if [ -e "$PRIOS" ]; then l=$(priorities list "") && printf 'priorities: %s\n' "${l:-none}"; fi
     l=$(notices "" | paste -sd';' - | sed 's/;/; /g')
     [ -z "$l" ] || printf 'notices: %s\n' "$l"
+    l=$(speedups)
+    [ -z "$l" ] || printf 'speed-up (urgent until each ends; lock.sh speedup --clear TEXT takes it back): %s\n' "$l"
     for f in "$WHO"/* "$P"/*; do # what a process that is gone left behind
         [ -e "$f" ] || continue
         b=${f##*/}; b=${b%%.*}
@@ -1138,7 +1467,7 @@ CPUK=$(key "$CPU") || exit 2
 GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
-slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on=
+slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
     case $mode in
@@ -1201,7 +1530,7 @@ case $mode in
         waits_given || exit 2
         level=$(choose_level "$@") || exit 2
         rank "$level"; mine=$r
-        register "$@" ;;
+        register pause "$@" ;;
     hold) # --pid PID: the process to hold the lock for, and when it started, so its pid taken by another ends it too
         [ $# -eq 2 ] && [ "$1" = --pid ] && [ -n "$2" ] && [ -z "${2//[0-9]/}" ] || usage
         hpid=$2; started "$hpid"; hsince=$since
@@ -1210,7 +1539,7 @@ case $mode in
         waits_given || exit 2
         level=$(choose_level "$@") || exit 2
         rank "$level"; mine=$r
-        register "$@" ;;
+        register none "$@" ;;
     _hold) [ $# -eq 2 ] || usage ;;
     _cmd) [ $# -ge 1 ] || usage ;;
     _gpu|_gpus) # the GPU half of gpu (gpu-shared), run by flock under the shared CPU lock: LEVEL CMD...
@@ -1220,7 +1549,7 @@ case $mode in
             urgent|high|medium|low) ;;
             *) echo "lock.sh: _gpu '$level' is not a level; the levels are $LEVELS" >&2; exit 2 ;;
         esac
-        rank "$level"; mine=$r
+        rank "$level"; mine=$r level0=$level
         trap 'rm -f "$P/$$.gpu" "$P/$$.gpu.tmp"' EXIT
         started $$; since0=$since ;;
 esac
@@ -1239,19 +1568,13 @@ case $mode in
         # the command holds the slot with this script, and _lane or _cmd closes it before the command runs
         watch_on=1
         slot_take
-        # a whole-machine measurement (LOCK_WHOLE=1) holds the CPU lock and waits for the builds' lock exclusive: a
-        # build that asks meanwhile waits for the CPU lock, so builds that keep coming never starve it
-        # (not a build inside a build: its outer one holds the builds' lock that the measurement waits for)
-        if [ -n "$BC" ] && ! in_slot; then
-            wpid=$(cat "$LOCKDIR/whole" 2>/dev/null)
-            [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null && flock -s "$CPU" true
-        fi
-        if [ -n "$BC" ]; then LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -s "$BUILDL" "$BASH" "$0" _lane "$@"
-        else LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -s "$CPU" "$BASH" "$0" _cmd "$@"; fi ;;
+        # paused before its lock: the slot goes back, and it waits in its place (slot_at kept) until resumed
+        until build_go "$@"; do slot_drop; pause_wait; slot_take; done
+        exit "$brc" ;;
     _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
         slot_close
+        run_for || exit 2
         nice19
-        run_for
         exec "${nice19[@]}" "$@" ;;
     # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
     # else on every CPU it was given. A measurement that asks later lets it end on those CPUs: it waits for the
@@ -1259,9 +1582,9 @@ case $mode in
     # (2026-11-20: five builds on 4 of 12 CPUs, the machine 58% idle, the measurement waiting for them)
     _lane)
         slot_close
+        run_for || exit 2
         cpu_holders
         nice19
-        run_for
         if [ "$hx" = 1 ]; then exec taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nice19[@]}" "$@"; fi ;;
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
     # line would leave root's zfs pull unguarded while the builds run
@@ -1312,12 +1635,22 @@ case $mode in
         whole=; [ -n "$BC" ] && [ "${LOCK_WHOLE-0}" = 1 ] && whole=1
         while :; do
             take_cpu
+            rc=0
+            # each lock it waits for with the CPU lock held is asked a second at a time: paused (rc 1), it gives back what
+            # it holds, and take_cpu waits out the pause
             if [ -n "$whole" ]; then
                 # the whole machine: the builds that run end, and the mark keeps new ones waiting for the CPU lock
                 echo $$ > "$LOCKDIR/whole"
-                exec 6> "$BUILDL"; flock -x 6 7>&- 9>&-
+                exec 6> "$BUILDL"
+                until LC_ALL=C flock -w 1 -x 6 7>&- 9>&-; do look; if paused; then rc=1; break; fi; done
             elif [ -n "$BC" ]; then repin_lane "$BC"; fi
-            load_wait; rc=$?
+            [ "$rc" != 0 ] || { load_wait; rc=$?; }
+            # The GPU lock of a gpu-measure run on descriptor 9 of this process, as the CPU lock: a signal goes on to the
+            # command, and both stay locked until it ends (a flock that ran it died of the TERM, and let the GPU go)
+            if [ "$rc" = 0 ] && [ "$mode" = gpu-measure ]; then
+                exec 9> "$GPU"
+                until LC_ALL=C flock -w 1 -x 9 7>&- 8>&-; do look; if paused; then rc=1; exec 9>&-; break; fi; done
+            fi
             [ "$rc" = 0 ] && break
             # said before the lock goes, so a build that gets in at once finds the reason already written
             [ "$rc" != 2 ] || echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
@@ -1328,9 +1661,6 @@ case $mode in
             [ "$rc" = 2 ] || continue
             sleep 2 8>&- 9>&- # the builds that waited for it go first
         done
-        # The GPU lock of a gpu-measure run on descriptor 9 of this process, as the CPU lock: a signal goes on to the
-        # command, and both stay locked until it ends (a flock that ran it died of the TERM, and let the GPU go)
-        if [ "$mode" = gpu-measure ]; then exec 9> "$GPU"; flock -x 9 7>&- 8>&-; fi
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
         run_fwd "${pin[@]}" "$@"; rc=$?
         if [ -n "$whole" ]; then rm -f "$LOCKDIR/whole"; exec 6>&-; fi
@@ -1345,6 +1675,9 @@ case $mode in
     wait-free) [ $# -eq 1 ] || usage; wait_free "$1" ;;
     line)    line ;;
     slots)   [ $# -le 1 ] || usage; slots_set "$@" ;;
+    speedup) speedup_cmd "$@" ;;
+    pause)   pause_cmd "$@" ;;
+    resume)  resume_cmd "$@" ;;
     watch)   while :; do clear; status; sleep 2; done ;;
     *)       usage ;;
 esac
