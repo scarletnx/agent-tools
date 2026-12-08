@@ -1101,7 +1101,8 @@ case_slots_measure() { # a measurement that asks while a build waits for a slot 
     wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ]"
     check "status says no slot is taken while the measurement holds the CPU lock" \
         "seen status '^ +none takes a slot while the measurement holds the CPU lock\$'"
-    go mh; go h; wait
+    # the holder goes once the measurement's command runs: before that, it may still be sampling its CPUs (1 s)
+    wait_for "[ -s '$T/m' ]"; go h; go mh; wait
     check "the measurement runs before the build that waited for a slot" "before m b"
 }
 
