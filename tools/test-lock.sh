@@ -851,14 +851,15 @@ case_split() { # with the CPUs split a measurement runs beside the builds (DraVe
     wait_for "[ -s '$T/mm' ]"
     go bm; wait
     check "a measurement runs beside the build that runs when it asks" "before mm bm.end"
-    lk build sh -c "$(hold_until bp); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bpaff'; $(hold_until bq); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bqaff'" &
+    LOCK_LABEL="the widened build" lk build sh -c "$(hold_until bp); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bpaff'; $(hold_until bq); taskset -p \$\$ | sed 's/.*mask: //' > '$T/bqaff'" &
     wait_for "[ -e '$T/bp' ]"
     LOAD_MAX=1000 lk measure sh -c "$(hold_until mp)" &
     wait_for "[ -e '$T/mp' ]"
     go bp; wait_for "[ -s '$T/bpaff' ]"
     check "a build running when a measurement starts moves onto the builds' CPU: $(cat "$T/bpaff" 2>/dev/null)" \
         "[ \"\$(cat '$T/bpaff')\" = 2 ]"
-    go mp; wait_for "[ -e '$T/mp.end' ]"; sleep 1; go bq; wait
+    # the lane widens as the measurement's lock.sh ends, which a loaded machine makes take more than a second
+    go mp; wait_for "[ -e '$T/mp.end' ] && [ \"\$(aff 'the widened build')\" = 3 ]"; go bq; wait
     check "and gets every CPU of the split back once the measurement ends: $(cat "$T/bqaff" 2>/dev/null)" \
         "[ \"\$(cat '$T/bqaff')\" = 3 ]"
     LOAD_MAX=1000 lk measure sh -c "taskset -p \$\$ > '$T/maff'; $(hold_until m)" &
@@ -1095,11 +1096,12 @@ case_slots_measure() { # a measurement that asks while a build waits for a slot 
     wait_for "[ -e '$T/h' ]"
     LOCK_LABEL="the waiting build" lkl build sh -c "$(stamp b)" &
     wait_for "in_line 'the waiting build'"
-    LOCK_DRAIN=5 LOAD_MAX=1000 lkl measure sh -c "$(stamp m)" 2> /dev/null &
+    # the measurement holds until let go: status has to see it hold, and a loaded machine took longer than its command
+    LOCK_DRAIN=5 LOAD_MAX=1000 lkl measure sh -c "$(stamp m); $(hold_until mh)" 2> /dev/null &
     wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ]"
     check "status says no slot is taken while the measurement holds the CPU lock" \
         "seen status '^ +none takes a slot while the measurement holds the CPU lock\$'"
-    go h; wait
+    go mh; go h; wait
     check "the measurement runs before the build that waited for a slot" "before m b"
 }
 
