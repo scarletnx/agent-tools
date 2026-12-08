@@ -77,6 +77,11 @@
 # slot is held and the 1-min load stays under 0.7 x the CPUs for LOCK_ELASTIC_IDLE seconds (60); lock.sh slots auto takes
 # a written count away. Any other value, in either, stops the call. A request inside one that holds a slot (a lock.sh
 # build its command runs) takes none
+# LOCK_RUNNABLE_MAX (a whole number, default 1.5 x the CPUs; 0 off), LOCK_CPUS (the request's own processes, a whole
+# number from 1, default 1) and LOCK_ADMIT_GAP (seconds, default 10): a build takes a free slot only while the processes
+# the kernel has running (procs_running, the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
+# and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
+# CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
 # LOCK_PREEMPT_AFTER (minutes, default 5, 0 off): an urgent build with no slot that long sends one holder back to the
 # queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
 # one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
@@ -97,7 +102,9 @@ PROC_LOCKS=${LOCK_PROC_LOCKS:-/proc/locks} # the gate test gives a file of its o
 CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCKDIR/who P=$LOCKDIR/prio PRIOS=$LOCKDIR/priorities NOTES=$LOCKDIR/notices
 SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPTS=$LOCKDIR/preemptions
 LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
+PSTAT=${LOCK_PROC_STAT:-/proc/stat} ADMITTED=$LOCKDIR/admitted # the gate test gives a stat file of its own
 LEVELS="urgent, high, medium, low"
+gsamp=() gate_said= # the CPU gate's last looks, and whether an unreadable PSTAT was said
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
 [ -e "$CPU" ] || : > "$CPU"
 [ -e "$GPU" ] || : > "$GPU"
@@ -354,6 +361,7 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     minutes LOCK_LOAD_WAIT 2 || return 2
     loadwait=$us loadwait_min=$mins
     preempt_given || return 2
+    gate_given || return 2
     case ${LOCK_STAGE-} in
         '') stage_final= ;;
         final) stage_final=1 ;;
@@ -705,6 +713,64 @@ gpu_then_cpu() { # KIND: the GPU lock as KIND, then the CPU lock shared; the GPU
 }
 
 
+# The CPU gate (DraVee, 2026-12-08, 64 ctil processes on 12 threads, load 47: "e pra agilizar tudo, faca o melhor"):
+# ten slots of builds that each run six processes left every process a quarter of a CPU, so every build took about four
+# times as long and the line moved no faster. A slot counts builds, not what they run; the gate counts the processes.
+gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK_CPUS in width and LOCK_ADMIT_GAP in
+    # agap (seconds); anything else stops the call, named
+    width=${LOCK_CPUS-1}
+    if ! [[ $width =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "lock.sh: LOCK_CPUS='$width' is not a whole number of processes from 1 to 999 (what the command runs at once," \
+            "such as 6 for ctest -j6); unset, it is 1" >&2
+        return 2
+    fi
+    agap=${LOCK_ADMIT_GAP-10}
+    if ! [[ $agap =~ ^[0-9]{1,4}$ ]]; then
+        echo "lock.sh: LOCK_ADMIT_GAP='$agap' is not whole seconds from 0 to 9999; unset, it is 10" >&2
+        return 2
+    fi
+    if [ -n "${LOCK_RUNNABLE_MAX+set}" ]; then
+        rmax=$LOCK_RUNNABLE_MAX rmax_how="LOCK_RUNNABLE_MAX=$LOCK_RUNNABLE_MAX"
+        if ! [[ $rmax =~ ^(0|[1-9][0-9]{0,4})$ ]]; then
+            echo "lock.sh: LOCK_RUNNABLE_MAX='$rmax' is not a whole number of running processes from 0 (off) to 99999;" \
+                "unset, it is 1.5 x the CPUs" >&2
+            return 2
+        fi
+    else
+        slots_auto || return 2
+        rmax=$(((ncpu * 3 + 1) / 2)) rmax_how="1.5 x $ncpu CPUs"
+    fi
+}
+gate_look() { # the processes the kernel has running now, less this look's own, into gsamp (the last 5 looks); 1 when
+    # PSTAT gives none (said once)
+    local run
+    run=$(awk '$1 == "procs_running" { print $2; exit }' "$PSTAT" 2> /dev/null)
+    if ! [[ $run =~ ^[0-9]+$ ]]; then
+        [ -n "$gate_said" ] || echo "lock.sh: $PSTAT gives no procs_running ('$run'): the CPU gate lets builds start on the slots alone" >&2
+        gate_said=1; return 1
+    fi
+    [ "$run" -gt 0 ] && run=$((run - 1))
+    gsamp+=("$run")
+    [ "${#gsamp[@]}" -le 5 ] || gsamp=("${gsamp[@]:1}")
+}
+cpu_room() { # may a build start now for the CPUs (LOCK_RUNNABLE_MAX): the mean of the last looks plus LOCK_CPUS within
+    # it; near it (past half), 3 looks at least and LOCK_ADMIT_GAP seconds since the last build started
+    local n sum=0 mean last rest now
+    [ "$rmax" = 0 ] && return 0
+    gate_look || return 0
+    for n in "${gsamp[@]}"; do sum=$((sum + n)); done
+    mean=$(((sum + ${#gsamp[@]} / 2) / ${#gsamp[@]}))
+    [ $((mean + width)) -le "$rmax" ] || return 1
+    [ $((2 * (mean + width))) -gt "$rmax" ] || return 0 # well under: no wait
+    [ "${#gsamp[@]}" -ge 3 ] || return 1
+    read -r last rest 2> /dev/null < "$ADMITTED" || return 0
+    now=${EPOCHREALTIME/[.,]/}
+    [ $((now - last)) -ge $((agap * 1000000)) ]
+}
+admitted() { # a build started: the time, for the next one's LOCK_ADMIT_GAP
+    printf '%s\n' "${EPOCHREALTIME/[.,]/}" > "$ADMITTED.$$" && mv -f "$ADMITTED.$$" "$ADMITTED"
+}
+
 # The build slots: about 7 builds ran at once on 10 CPUs (load 63 to 71), each wanting
 # every core, so each one crawled, and a level only ordered the requests that waited. Now at most LOCK_BUILD_SLOTS run:
 # a build (or a gpu-shared test, with the CPUs split) holds one of the lock files slots/1.lock to slots/N.lock on
@@ -924,7 +990,8 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
         fi
         if slot_outranked; then
             smark yields "$slot_at"
-        elif slot_try || elastic_try; then
+        elif cpu_room && { slot_try || elastic_try; }; then
+            admitted
             smark holds "${EPOCHREALTIME/[.,]/}" "$slot"
             return 0
         else
@@ -1434,6 +1501,15 @@ show_elastic() { # one line under the slots: the slots past the computed count i
         printf ' has been under %s (0.7 x %s CPUs) for %s s; one more may start at %s s (LOCK_ELASTIC_IDLE) while every slot is held, up to %s\n' \
             "$limit" "$ncpu" "$(((now - since) / 1000000))" "$eidle" "$emax"
     fi
+}
+show_gate() { # one line under the slots: the CPU gate, the processes running now and when the last build started
+    local run last rest now ago=
+    if [ "$rmax" = 0 ]; then echo "  CPU gate: off (LOCK_RUNNABLE_MAX=0): builds start on the slots alone"; return 0; fi
+    run=$(awk '$1 == "procs_running" { print $2; exit }' "$PSTAT" 2> /dev/null)
+    if read -r last rest 2> /dev/null < "$ADMITTED"; then
+        now=${EPOCHREALTIME/[.,]/}; ago="; the last build started $(((now - last) / 1000000)) s ago"
+    fi
+    echo "  CPU gate: ${run:-?} processes running, a build starts while they and its LOCK_CPUS stay within $rmax ($rmax_how)$ago"
 }
 show_preempt() { # the preemptions of the last hour, from their log, and the rule in effect for this shell
     local at vp vl ran vlab ulab now line=
@@ -2060,6 +2136,7 @@ status() {
     [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
     show_slots
     show_elastic
+    show_gate
     show_watched
     show_paused
     show_preempt
@@ -2100,7 +2177,7 @@ if [ -n "$BC" ]; then
             "effect since 2026-12-03: with the CPUs split builds never wait for a measurement" >&2 ;;
     esac
 fi
-case $mode in status|watch) slots_given || exit 2; preempt_given || exit 2 ;; esac
+case $mode in status|watch) slots_given || exit 2; preempt_given || exit 2; gate_given || exit 2 ;; esac
 wait_free() { # MINUTES: busy, again every 30 s, until it says nothing (0) or MINUTES pass (3, what keeps it said)
     local m=${1:-} until n
     case $m in ''|*[!0-9]*) echo "lock.sh: wait-free takes whole minutes, not '$m'" >&2; return 2 ;; esac

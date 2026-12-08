@@ -12,10 +12,12 @@ set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
-    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP
+    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
 export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
+# The CPU gate only in its own case: the machine's running processes are not the cases'
+export LOCK_RUNNABLE_MAX=0
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
 # The disk floor only in its own case: the machine's free space is not the cases'
@@ -1974,6 +1976,55 @@ case_option() { # an option after the mode (an agent wrote "lock.sh build --why 
     check "option: a command that takes options after its own name still runs (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = ran ]"
 }
 
+case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a build takes a free slot only while
+    # the running processes (the mean of its looks) and its LOCK_CPUS stay within LOCK_RUNNABLE_MAX; near it, past half,
+    # LOCK_ADMIT_GAP after the last start; off at 0; a bad value refused, named
+    local out rc
+    printf 'cpu 1 2 3\nprocs_running 21\nprocs_blocked 0\n' > "$T/stat"
+    export LOCK_PROC_STAT=$T/stat LOCK_RUNNABLE_MAX=6 LOCK_ADMIT_GAP=0
+    out=$(LOCK_CPUS=0 lk build true 2>&1); rc=$?
+    check "gate: LOCK_CPUS=0 is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_CPUS='0' is not a whole number of processes from 1 to 999\" <<< \"\$out\""
+    out=$(LOCK_RUNNABLE_MAX=x lk build true 2>&1); rc=$?
+    check "gate: LOCK_RUNNABLE_MAX=x is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_RUNNABLE_MAX='x' is not a whole number of running processes\" <<< \"\$out\""
+    out=$(LOCK_ADMIT_GAP=-1 lk build true 2>&1); rc=$?
+    check "gate: LOCK_ADMIT_GAP=-1 is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_ADMIT_GAP='-1' is not whole seconds\" <<< \"\$out\""
+    check "gate: status says how many run and the line" \
+        "seen status '^  CPU gate: 21 processes running, a build starts while they and its LOCK_CPUS stay within 6 \\(LOCK_RUNNABLE_MAX=6\\)'"
+    LOCK_LABEL="the gated build" lk build sh -c "$(stamp g1)" &
+    wait_for "in_line 'the gated build'"
+    sleep 2
+    check "gate: 20 running (21 less the look), a slot free: the build waits" "[ ! -e '$T/g1' ]"
+    printf 'procs_running 3\n' > "$T/stat"
+    wait_for "[ -e '$T/g1' ]"
+    check "gate: once 2 run, it starts" "[ -e '$T/g1' ]"
+    wait
+    LOCK_CPUS=5 LOCK_LABEL="the wide build" lk build sh -c "$(stamp w1)" &
+    wait_for "in_line 'the wide build'"
+    sleep 2
+    check "gate: 2 running and its LOCK_CPUS=5 pass 6: it waits" "[ ! -e '$T/w1' ]"
+    printf 'procs_running 2\n' > "$T/stat"
+    wait_for "[ -e '$T/w1' ]"
+    check "gate: 1 running and its 5 fit 6: it starts" "[ -e '$T/w1' ]"
+    wait
+    printf 'procs_running 4\n' > "$T/stat" # 3 and 1 make 4, past half of 6: near the line
+    LOCK_ADMIT_GAP=3 LOCK_LABEL="first near" lk build sh -c "$(stamp n1)" &
+    LOCK_ADMIT_GAP=3 LOCK_LABEL="second near" lk build sh -c "$(stamp n2)" &
+    wait
+    check "gate: near the line, two builds start LOCK_ADMIT_GAP (3 s) apart" \
+        "[ -s '$T/n1' ] && [ -s '$T/n2' ] && awk -v a=\"\$(cat '$T/n1')\" -v b=\"\$(cat '$T/n2')\" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d >= 2.9) }'"
+    printf 'procs_running 99\n' > "$T/stat"
+    out=$(LOCK_RUNNABLE_MAX=0 lk build echo ran 2>&1)
+    check "gate: LOCK_RUNNABLE_MAX=0 turns it off: 98 running, the build runs at once ($out)" "[ \"\$out\" = ran ]"
+    check "gate: off, status says so" "LOCK_RUNNABLE_MAX=0 seen status '^  CPU gate: off \\(LOCK_RUNNABLE_MAX=0\\)'"
+    printf 'nothing here\n' > "$T/stat"
+    out=$(lk build echo ran 2>&1)
+    check "gate: a stat file with no procs_running is said, and the build runs on the slots ($out)" \
+        "grep -qF \"gives no procs_running ('')\" <<< \"\$out\" && grep -qx ran <<< \"\$out\""
+}
+
 case_stage() { # LOCK_STAGE=final (DraVee, 2026-12-08): the last check before Ready ranks urgent while it waits, ahead of a
     # high build that asked first, status tags it "(final)", it sends no holder back past LOCK_PREEMPT_AFTER (a
     # speed-up would), and any other value is refused with it
@@ -2045,7 +2096,7 @@ cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd supe
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age option"
+    requeue slots_auto elastic preempt stage age option gate"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
