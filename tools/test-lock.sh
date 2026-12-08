@@ -11,7 +11,11 @@
 set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
-unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE
+unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
+    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER
+# The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
+# preemption but in their own cases
+export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
 # The disk floor only in its own case: the machine's free space is not the cases'
@@ -1136,7 +1140,7 @@ case_slots_value() { # LOCK_BUILD_SLOTS takes a whole number from 1; any other v
     for v in 0 x '' 1.5 -1 03; do
         LOCK_BUILD_SLOTS=$v lk build touch "$T/ran" 2> "$T/err"; rc=$?
         check "LOCK_BUILD_SLOTS='$v' is refused on a build (exit $rc), its command not run: $(cat "$T/err")" \
-            "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qxF \"lock.sh: LOCK_BUILD_SLOTS='$v' is not a whole number from 1 to 999999 (such as 3); unset, it is 3\" '$T/err'"
+            "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qxF \"lock.sh: LOCK_BUILD_SLOTS='$v' is not a whole number from 1 to 999999 (such as 3); unset, it is 3, 0.8 x 4 CPUs\" '$T/err'"
     done
     LOCK_BUILD_SLOTS=0 LOAD_MAX=1000 lk measure touch "$T/ran" 2> "$T/err"; rc=$?
     check "on a measurement too (exit $rc)" "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qF \"LOCK_BUILD_SLOTS='0'\" '$T/err'"
@@ -1146,7 +1150,7 @@ case_slots_value() { # LOCK_BUILD_SLOTS takes a whole number from 1; any other v
     check "and on status (exit $rc)" "[ $rc = 2 ] && grep -qF \"LOCK_BUILD_SLOTS='none'\" '$T/err'"
     LOCK_BUILD_SLOTS=1 lk build touch "$T/ran"; rc=$?
     check "LOCK_BUILD_SLOTS=1 is taken (exit $rc)" "[ $rc = 0 ] && [ -e '$T/ran' ]"
-    check "unset, status says 3, the default" "seen status '^Build slots \(3, the default\): 0 held, 3 free, 0 waiting\$'"
+    check "unset, status says 3, 0.8 x the 4 CPUs" "seen status '^Build slots \(3, 0.8 x 4 CPUs\): 0 held, 3 free, 0 waiting\$'"
 }
 
 # the slots can change while builds wait (LOCK_BUILD_SLOTS read again at each look)
@@ -1208,10 +1212,10 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
     # with the count in effect, a bad file stops the call, LOCK_BUILD_SLOTS in a shell still wins there
     export LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1
     unset LOCK_BUILD_SLOTS
-    check "with no file, slots says 3, the default" "[ \"\$(lk slots)\" = 'build slots: 3, the default' ]"
+    check "with no file, slots says 3, 0.8 x the 4 CPUs" "[ \"\$(lk slots)\" = 'build slots: 3, 0.8 x 4 CPUs, and up to 4 while the CPUs idle' ]"
     lk slots 1 > "$T/out"; rc=$?
     check "slots 1 is written (exit $rc), saying what it was: $(cat "$T/out")" \
-        "[ $rc = 0 ] && grep -qxF 'lock.sh: build slots 1 (was 3, the default); the requests that wait take it within a second' '$T/out' && [ \"\$(cat '$T/build-slots')\" = 1 ]"
+        "[ $rc = 0 ] && grep -qxF 'lock.sh: build slots 1 (was 3, 0.8 x 4 CPUs); the requests that wait take it within a second' '$T/out' && [ \"\$(cat '$T/build-slots')\" = 1 ]"
     LOCK_LABEL="first holder" lk build sh -c "$(hold_until a)" &
     wait_for "[ -e '$T/a' ]"
     LOCK_LABEL="the raised build" lk build sh -c "$(hold_until b)" &
@@ -1231,13 +1235,13 @@ case_slots_live() { # lock.sh slots N sets the count for every request from then
     wait
     lk slots x 2> "$T/err"; rc=$?
     check "slots x is refused (exit $rc), naming the count that stays: $(cat "$T/err")" \
-        "[ $rc = 2 ] && grep -qxF \"lock.sh: slots takes a whole number from 1 to 999999, not 'x': it stays 1\" '$T/err' && [ \"\$(cat '$T/build-slots')\" = 1 ]"
+        "[ $rc = 2 ] && grep -qxF \"lock.sh: slots takes a whole number from 1 to 999999, or auto, not 'x': it stays 1, set by lock.sh slots\" '$T/err' && [ \"\$(cat '$T/build-slots')\" = 1 ]"
     check "LOCK_BUILD_SLOTS in a shell wins there, and slots says so with the file's count" \
         "[ \"\$(LOCK_BUILD_SLOTS=4 lk slots)\" = 'build slots: 4, from LOCK_BUILD_SLOTS in this shell (1 without it)' ] && LOCK_BUILD_SLOTS=4 lk status | grep -q '^Build slots (LOCK_BUILD_SLOTS=4)'"
     echo bad > "$T/build-slots"
     lk build touch "$T/ran" 2> "$T/err"; rc=$?
     check "a file holding 'bad' stops a build (exit $rc), its command not run, naming the file and the value" \
-        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qxF \"lock.sh: $T/build-slots holds 'bad', not a whole number from 1 to 999999: lock.sh slots N sets it (3 when the file is gone)\" '$T/err'"
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qxF \"lock.sh: $T/build-slots holds 'bad', not a whole number from 1 to 999999: lock.sh slots N sets it (lock.sh slots auto takes it away: 3, 0.8 x 4 CPUs)\" '$T/err'"
     lk slots 3 > "$T/out"; rc=$?
     check "slots 3 mends it (exit $rc): $(cat "$T/out")" "[ $rc = 0 ] && grep -qF \"(was 'bad', which no call took)\" '$T/out' && lk build true"
 }
@@ -1830,13 +1834,140 @@ case_requeue() { # requeue TEXT: a running build stops, its slot goes to the urg
     check "requeue with no TEXT: refused (exit $rc)" "[ $rc = 2 ] && grep -qF 'lock.sh: requeue takes the text of a label' <<< \"\$out\""
 }
 
+# the build slots from the CPUs, elastic past them while the CPUs idle, and preemption for an urgent build (2026-12-07)
+case_slots_auto() { # unset, the count is 0.8 x the CPUs, rounded (DraVee, 2026-12-07: 10 on his 12 threads); slots auto
+    # takes a written count away; a CPU count, LOCK_PREEMPT_AFTER or LOCK_ELASTIC_IDLE that is no number stops the call
+    local out rc
+    out=$(LOCK_NCPU=12 lk slots)
+    check "12 CPUs: 10, and up to 15 while they idle: $out" "[ \"\$out\" = 'build slots: 10, 0.8 x 12 CPUs, and up to 15 while the CPUs idle' ]"
+    out=$(LOCK_NCPU=1 lk slots)
+    check "1 CPU: 1: $out" "[ \"\$out\" = 'build slots: 1, 0.8 x 1 CPUs, and up to 1 while the CPUs idle' ]"
+    check "status names where the count comes from" "LOCK_NCPU=12 seen status '^Build slots \\(10, 0.8 x 12 CPUs\\): 0 held, 10 free, 0 waiting\$'"
+    lk slots 6 > /dev/null
+    out=$(LOCK_NCPU=12 lk slots 2>&1)
+    check "a written count says how to go back: $out" "[ \"\$out\" = 'build slots: 6, set by lock.sh slots (lock.sh slots auto gives 10, 0.8 x 12 CPUs, and more while the CPUs idle)' ]"
+    out=$(LOCK_NCPU=12 lk slots auto 2>&1); rc=$?
+    check "slots auto: the CPUs' again, saying what it was (exit $rc): $out" \
+        "[ $rc = 0 ] && [ \"\$out\" = 'lock.sh: build slots 10, 0.8 x 12 CPUs, and more while the CPUs idle (was 6, set by lock.sh slots); the requests that wait take it within a second' ] && [ ! -e '$T/build-slots' ]"
+    out=$(LOCK_NCPU=12 lk slots auto 2>&1); rc=$?
+    check "slots auto again: said (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = \"lock.sh: build slots are the CPUs' already: 10, 0.8 x 12 CPUs\" ]"
+    out=$(LOCK_NCPU=x lk build touch "$T/ran" 2>&1); rc=$?
+    check "a CPU count that is no number stops a build, named (exit $rc): $out" \
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qF \"the CPU count is 'x' (getconf _NPROCESSORS_ONLN, or LOCK_NCPU), not a whole number from 1\" <<< \"\$out\""
+    out=$(LOCK_PREEMPT_AFTER=soon lk build touch "$T/ran" 2>&1); rc=$?
+    check "LOCK_PREEMPT_AFTER='soon' is refused, the default named (exit $rc): $out" \
+        "[ $rc = 2 ] && [ ! -e '$T/ran' ] && [ \"\$out\" = \"lock.sh: LOCK_PREEMPT_AFTER='soon' is not a number of minutes from 0 to 999999 (such as 10 or 0.5); unset, it is 5\" ]"
+    out=$(LOCK_ELASTIC_IDLE=0 lk status 2>&1); rc=$?
+    check "LOCK_ELASTIC_IDLE='0' is refused, the default named (exit $rc): $out" \
+        "[ $rc = 2 ] && [ \"\$out\" = \"lock.sh: LOCK_ELASTIC_IDLE='0' is not whole seconds from 1 to 999999; unset, it is 60\" ]"
+}
+
+case_elastic() { # with the count computed and every slot held, the first in line takes one more once the 1-min load has
+    # stayed under 0.7 x the CPUs for LOCK_ELASTIC_IDLE seconds, up to 1.5 x the count, a free one of the count included;
+    # a load over that line starts none; a set count is never passed
+    local rc # its requests live 40 s and more: lkl
+    export LOCK_NCPU=2 LOCK_ELASTIC_IDLE=6 LOCK_PROC_LOADAVG=$T/loadavg # 2 slots, up to 3; the line at 1.4
+    echo '2.00 2.00 2.00 1/100 1' > "$T/loadavg"
+    LOCK_LABEL="holder one" lkl build sh -c "$(hold_until h1)" &
+    LOCK_LABEL="holder two" lkl build sh -c "$(hold_until h2)" &
+    wait_for "[ -e '$T/h1' ] && [ -e '$T/h2' ]"
+    LOCK_LABEL="the third build" lkl build sh -c "$(hold_until e3)" &
+    wait_for "in_line 'the third build'"
+    sleep 7 # past an idle window
+    check "a load over 0.7 x the CPUs starts no slot past the count" "in_line 'the third build' && [ ! -e '$T/e3' ]"
+    check "status says why none starts" \
+        "seen status '^  elastic: 0 of 1 past the 2 in use; the 1-min load 2.00 is not under 1.4 \\(0.7 x 2 CPUs\\): none starts past the count\$'"
+    echo '0.50 0.50 0.50 1/100 1' > "$T/loadavg"
+    sleep 1.5
+    check "under the line for less than LOCK_ELASTIC_IDLE: it still waits" "in_line 'the third build' && [ ! -e '$T/e3' ]"
+    wait_for "[ -e '$T/e3' ]"; rc=$?
+    check "under the line for LOCK_ELASTIC_IDLE (6 s): the third build takes a slot past the count" "[ $rc = 0 ]"
+    check "status says it, with the load and the line" \
+        "seen_all status '^Build slots \\(2, 0.8 x 2 CPUs\\): 3 held, 0 free, 0 waiting\$' '^  elastic: 1 of 1 past the 2 in use; the 1-min load 0.50 has been under 1.4 \\(0.7 x 2 CPUs\\) for [0-9]+ s'"
+    LOCK_LABEL="the fourth build" lkl build sh -c "$(hold_until e4)" &
+    wait_for "in_line 'the fourth build'"
+    go h1 # a slot of the count frees while one past it is held: still 2 held, so only one more past the count
+    sleep 1.5
+    check "each one past the count starts a new idle window: the fourth waits" "in_line 'the fourth build' && [ ! -e '$T/e4' ]"
+    wait_for "[ -e '$T/e4' ]"; rc=$?
+    check "a new window later the fourth takes the free slot" "[ $rc = 0 ]"
+    LOCK_LABEL="the fifth build" lkl build sh -c "$(stamp e5)" &
+    wait_for "in_line 'the fifth build'"
+    sleep 7
+    check "up to 1.5 x the count: a fifth waits however idle the CPUs" "in_line 'the fifth build' && [ ! -e '$T/e5' ]"
+    go h2; go e3; go e4; wait
+    # a set count of 2, which 1.5 x would take to 3
+    LOCK_BUILD_SLOTS=2 LOCK_LABEL="the set holder" lkl build sh -c "$(hold_until s1)" &
+    LOCK_BUILD_SLOTS=2 LOCK_LABEL="the other set holder" lkl build sh -c "$(hold_until s0)" &
+    wait_for "[ -e '$T/s1' ] && [ -e '$T/s0' ]"
+    LOCK_BUILD_SLOTS=2 LOCK_LABEL="the set waiter" lkl build sh -c "$(stamp s2)" &
+    wait_for "in_line 'the set waiter'"
+    sleep 7
+    check "a set count is never passed, however idle the CPUs" "in_line 'the set waiter' && [ ! -e '$T/s2' ]"
+    check "status says so" "LOCK_BUILD_SLOTS=2 seen status '^  elastic: off: the count is set \\(LOCK_BUILD_SLOTS=2\\), and no build starts past it\$'"
+    go s1; go s0; wait
+}
+
+case_preempt() { # an urgent build with no slot for LOCK_PREEMPT_AFTER sends one holder back to the queue: the lowest level
+    # first, then the one whose command started last; never the watched game or one requeued twice; status lists each;
+    # the holder runs again once it has a slot, its last line saying for whom; 0 turns it off, and a high build never does it
+    local rc p s
+    export LOCK_BUILD_SLOTS=3 LOCK_PREEMPT_AFTER=0.05 # 3 s
+    mkdir -p "$T/who" "$T/prio"
+    longjob() { # NAME LABEL [LEVEL]: a build that appends to T/NAME.runs and holds until T/NAME.go
+        LOCK_PRIORITY=${3:-medium} LOCK_LABEL="$2" lkl build sh -c "echo run >> '$T/$1.runs'; until [ -e '$T/$1.go' ]; do sleep 0.05; done" 2> "$T/$1.err" &
+        wait_for "runs_are $1 1"
+    }
+    longjob w "a person watches: a build"; longjob lo "the low build" low; longjob me "the medium build"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build u" lkl build sh -c "$(hold_until u)" &
+    wait_for "[ -e '$T/u' ]"; rc=$?
+    check "preempt: the urgent build gets a slot" "[ $rc = 0 ]"
+    check "preempt: the low build went back to the queue, not the medium one nor the watched game" \
+        "runs_are lo 1 && in_line 'the low build' && runs_are me 1 && runs_are w 1"
+    check "preempt: status lists it, with the values" \
+        "seen status \"^  preempted at [0-9:]{8}: 'the low build' \\\\(pid [0-9]+, low, after [0-9]+ s\\\\) for 'coordinator-build u' \\\\(urgent, no slot for [0-9]+ s\\\\)\\\$\""
+    go u
+    wait_for "runs_are lo 2"; rc=$?
+    check "preempt: the low build runs again once the urgent one ends" "[ $rc = 0 ]"
+    touch "$T/lo.go" "$T/me.go" "$T/w.go"; wait
+    check "preempt: its last line says for whom: $(tail -1 "$T/lo.err")" \
+        "grep -qxE \"lock.sh requeue: stopped after [0-9]+ s for 'coordinator-build u' \\\\(urgent, no slot for [0-9]+ s\\\\), rerun\" '$T/lo.err'"
+    # of one level, the one that started last, but never the watched game; then never one requeued twice
+    longjob m1 "medium one"; longjob m2 "medium two"; longjob w2 "a person watches: two"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build v" lkl build sh -c "$(hold_until v)" &
+    wait_for "[ -e '$T/v' ]"; rc=$?
+    check "preempt: of one level the latest started went back, the watched game passed over" "[ $rc = 0 ] && runs_are m2 1 && in_line 'medium two' && runs_are w2 1"
+    go v
+    wait_for "runs_are m2 2"
+    p=$(pid_of 'medium two'); s=$(start_of "$p")
+    check "preempt: the holder counts its requeues" "[ \"\$(cat '$T/prio/$p.requeues')\" = '$s 1' ]"
+    printf '%s 2\n' "$s" > "$T/prio/$p.requeues"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build x" lkl build sh -c "$(hold_until x)" &
+    wait_for "[ -e '$T/x' ]"; rc=$?
+    check "preempt: one requeued twice is passed over: the other medium went back" "[ $rc = 0 ] && runs_are m1 1 && in_line 'medium one' && runs_are m2 2"
+    go x
+    wait_for "runs_are m1 2"
+    touch "$T/m1.go" "$T/m2.go" "$T/w2.go"; wait
+    # only an urgent build does it, and 0 turns it off
+    LOCK_BUILD_SLOTS=1 longjob o "the only holder"
+    LOCK_BUILD_SLOTS=1 LOCK_PRIORITY=high LOCK_LABEL="a high build" lkl build sh -c "$(stamp hi)" &
+    wait_for "slot_is 'a high build' waits"
+    sleep 6.5 # two LOCK_PREEMPT_AFTER, first in line
+    check "preempt: a high build first in line never preempts" "runs_are o 1 && [ ! -e '$T/hi' ]"
+    LOCK_BUILD_SLOTS=1 LOCK_PREEMPT_AFTER=0 LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build off" lkl build sh -c "$(stamp off)" &
+    wait_for "slot_is 'coordinator-build off' waits"
+    sleep 6.5
+    check "preempt: off with 0" "runs_are o 1 && [ ! -e '$T/off' ] && [ ! -e '$T/hi' ]"
+    touch "$T/o.go"; wait
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue"
+    requeue slots_auto elastic preempt"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

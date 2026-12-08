@@ -27,8 +27,9 @@
 #                           a job of another user (root's backup) that runs this as this user and its own command itself
 #   lock.sh wait-free MINUTES  waits until busy says nothing, MINUTES at most: exit 0 free, 3 still busy (what keeps it
 #                           on stderr). An agent waits through this, never longer than its prompt cache lives (an hour)
-#   lock.sh slots [N]       how many builds run at once, and where that comes from; with N, sets it for every request
-#                           from then on, those that already wait included (they read it again each second)
+#   lock.sh slots [N|auto]  how many builds run at once, and where that comes from; with N, sets it for every request
+#                           from then on, those that already wait included (they read it again each second); auto takes
+#                           it away, so the CPUs give it (0.8 x them, and more while they idle)
 #   lock.sh speedup TEXT... the requests whose label contains TEXT (its words joined by spaces), waiting or running, rank
 #                           urgent until each ends, from their next look at the queue (within a second): the third way
 #                           to urgent, beside the coordinator-build and the watched game. speedup --clear TEXT... takes
@@ -66,8 +67,14 @@
 # and the project's BUILD_AREA from the nearest .claude/skills.env above the current folder, when it sets one.
 # LOCK_BUILD_SLOTS (a whole number from 1): how many builds run at once (with the CPUs split the gpu-shared tests too;
 # a hold takes none); the others wait, the higher level first, then the one that asked first. Unset, the number
-# lock.sh slots N wrote in the lock folder's build-slots, else 3. Any other value, in either, stops the call. A request
-# inside one that holds a slot (a lock.sh build its command runs) takes none
+# lock.sh slots N wrote in the lock folder's build-slots, else 0.8 x the CPUs, rounded, and up to 1.5 x that while every
+# slot is held and the 1-min load stays under 0.7 x the CPUs for LOCK_ELASTIC_IDLE seconds (60); lock.sh slots auto takes
+# a written count away. Any other value, in either, stops the call. A request inside one that holds a slot (a lock.sh
+# build its command runs) takes none
+# LOCK_PREEMPT_AFTER (minutes, default 5, 0 off): an urgent build with no slot that long sends one holder back to the
+# queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
+# one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
+# getconf's (the gate test's)
 # LOCK_MEASURE_CPUS and LOCK_BUILD_CPUS (CPU lists, such as 0-3,6-9): the CPUs a measurement runs on and those the
 # builds, holds and gpu-shared tests run on, at the same time. Unset, no split (DraVee, 2026-12-05): builds take the CPU
 # lock shared on every CPU and give way to measurements, as before the split. LOCK_SPLIT=topology splits by the topology
@@ -82,7 +89,8 @@ set -u
 LOCKDIR=${CLAUDE_LOCK_DIR:-$HOME/.local/state/claude-locks}
 PROC_LOCKS=${LOCK_PROC_LOCKS:-/proc/locks} # the gate test gives a file of its own
 CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCKDIR/who P=$LOCKDIR/prio PRIOS=$LOCKDIR/priorities NOTES=$LOCKDIR/notices
-SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots
+SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPTS=$LOCKDIR/preemptions
+LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
 LEVELS="urgent, high, medium, low"
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
 [ -e "$CPU" ] || : > "$CPU"
@@ -312,6 +320,7 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     drain=$us drain_min=$mins
     minutes LOCK_LOAD_WAIT 2 || return 2
     loadwait=$us loadwait_min=$mins
+    preempt_given || return 2
     case ${LOCK_WHOLE-0} in
         0|1) ;;
         *) echo "lock.sh: LOCK_WHOLE='$LOCK_WHOLE' is not 1 or 0; unset, it is 0: a measurement runs beside the builds" >&2
@@ -320,10 +329,34 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     slots_given
 }
 
-slots_file() { # the count lock.sh slots N wrote in nfile, 3 in nfile when there is none; nfsrc says which. 2 when the
-    # file holds anything but a whole number from 1 (nfile then holds what it read)
-    nfile=3 nfsrc=default
-    [ -e "$SLOTN" ] || return 0
+# The count by default (DraVee, 2026-12-07, 12 threads and 10 builds at once: "acho que ate deixar o 10 e o ideal ... E so
+# um calculo assim automatizado, nao precisa ser deixar travado nisso"): 0.8 x the CPUs, rounded, and more while the CPUs
+# idle (elastic, below). LOCK_BUILD_SLOTS or lock.sh slots N still set a count, which nothing then passes.
+slots_auto() { # in nauto the count the CPUs give, 0.8 x them rounded (1 at least), and in nauto_how how; 2, said, when
+    # the CPU count cannot be read. LOCK_NCPU stands for the CPU count (the gate test's)
+    if [ -z "$ncpu" ]; then
+        ncpu=${LOCK_NCPU:-$(getconf _NPROCESSORS_ONLN 2> /dev/null)}
+        if ! [[ $ncpu =~ ^[1-9][0-9]{0,4}$ ]]; then
+            echo "lock.sh: the CPU count is '$ncpu' (getconf _NPROCESSORS_ONLN, or LOCK_NCPU), not a whole number from 1:" \
+                "no build slot count comes from it; LOCK_BUILD_SLOTS or lock.sh slots N sets one" >&2
+            ncpu=; return 2
+        fi
+    fi
+    nauto=$(((ncpu * 8 + 5) / 10)); [ "$nauto" -ge 1 ] || nauto=1
+    nauto_how="0.8 x $ncpu CPUs"
+}
+preempt_given() { # LOCK_PREEMPT_AFTER (minutes, 5 unset, 0 off) in preempt (us) and preempt_min, and LOCK_ELASTIC_IDLE
+    # (whole seconds from 1, 60 unset) in eidle; anything else stops the call, named
+    minutes LOCK_PREEMPT_AFTER 5 || return 2
+    preempt=$us preempt_min=$mins
+    eidle=${LOCK_ELASTIC_IDLE-60}
+    [[ $eidle =~ ^[1-9][0-9]{0,5}$ ]] && return 0
+    echo "lock.sh: LOCK_ELASTIC_IDLE='$eidle' is not whole seconds from 1 to 999999; unset, it is 60" >&2
+    return 2
+}
+slots_file() { # the count lock.sh slots N wrote in nfile, the CPUs' (slots_auto) when there is none; nfsrc says which
+    # (file, computed). 2 when the file holds anything but a whole number from 1 (nfile then holds what it read)
+    if [ ! -e "$SLOTN" ]; then slots_auto || exit 2; nfile=$nauto nfsrc=computed; return 0; fi
     nfile=; read -r nfile 2>/dev/null < "$SLOTN"; nfsrc=file
     [[ $nfile =~ ^[1-9][0-9]{0,5}$ ]]
 }
@@ -335,30 +368,43 @@ slots_given() { # nslots: LOCK_BUILD_SLOTS when set, else slots_file's; nsrc say
         nslots=$LOCK_BUILD_SLOTS nsrc=env
         [[ $nslots =~ ^[1-9][0-9]{0,5}$ ]] && return 0
         if ! slots_file; then unset_is="'$nfile' in $SLOTN, which stops the call too"
-        elif [ "$nfsrc" = file ]; then unset_is="$nfile, set by lock.sh slots"; else unset_is=3; fi
+        elif [ "$nfsrc" = file ]; then unset_is="$nfile, set by lock.sh slots"; else unset_is="$nfile, $nauto_how"; fi
         echo "lock.sh: LOCK_BUILD_SLOTS='$nslots' is not a whole number from 1 to 999999 (such as 3); unset, it is $unset_is" >&2
         return 2
     fi
     if slots_file; then nslots=$nfile nsrc=$nfsrc; return 0; fi
-    echo "lock.sh: $SLOTN holds '$nfile', not a whole number from 1 to 999999: lock.sh slots N sets it (3 when the file is gone)" >&2
+    slots_auto || exit 2
+    echo "lock.sh: $SLOTN holds '$nfile', not a whole number from 1 to 999999: lock.sh slots N sets it (lock.sh slots auto" \
+        "takes it away: $nauto, $nauto_how)" >&2
     return 2
 }
 
-slots_set() { # [N]: says the count in effect and where it comes from; with N, writes it for every request from then on
+slots_set() { # [N | auto]: says the count in effect and where it comes from; with N, writes it for every request from
+    # then on; auto takes it away, so the CPUs give it again
     local was
     if [ $# -eq 0 ]; then
         slots_given || return 2
         case $nsrc in
             env) slots_file && was="$nfile without it" || was="'$nfile' in $SLOTN without it, which stops every call"
                 echo "build slots: $nslots, from LOCK_BUILD_SLOTS in this shell ($was)" ;;
-            file) echo "build slots: $nslots, set by lock.sh slots" ;;
-            *) echo "build slots: $nslots, the default" ;;
+            file) slots_auto || return 2
+                echo "build slots: $nslots, set by lock.sh slots (lock.sh slots auto gives $nauto, $nauto_how, and more while the CPUs idle)" ;;
+            *) echo "build slots: $nslots, $nauto_how, and up to $((nslots * 3 / 2)) while the CPUs idle" ;;
         esac
         return 0
     fi
-    if slots_file; then [ "$nfsrc" = file ] && was=$nfile || was="3, the default"; else was="'$nfile', which no call took"; fi
+    if slots_file; then [ "$nfsrc" = file ] && was="$nfile, set by lock.sh slots" || was="$nfile, $nauto_how"; else was="'$nfile', which no call took"; fi
+    if [ "$1" = auto ]; then
+        slots_auto || return 2
+        if [ ! -e "$SLOTN" ]; then echo "lock.sh: build slots are the CPUs' already: $nauto, $nauto_how"; return 0; fi
+        rm -f "$SLOTN" || return 2
+        echo "lock.sh: build slots $nauto, $nauto_how, and more while the CPUs idle (was $was); the requests that wait take it within a second"
+        [ -z "${LOCK_BUILD_SLOTS+set}" ] ||
+            echo "lock.sh: LOCK_BUILD_SLOTS='$LOCK_BUILD_SLOTS' in this shell still sets this shell's requests, not $nauto" >&2
+        return 0
+    fi
     if ! [[ $1 =~ ^[1-9][0-9]{0,5}$ ]]; then
-        echo "lock.sh: slots takes a whole number from 1 to 999999, not '$1': it stays $was" >&2
+        echo "lock.sh: slots takes a whole number from 1 to 999999, or auto, not '$1': it stays $was" >&2
         return 2
     fi
     mkdir -p "$LOCKDIR" && printf '%s\n' "$1" > "$SLOTN.$$" && mv -f "$SLOTN.$$" "$SLOTN" || return 2
@@ -642,6 +688,77 @@ slot_outranked() { # does a request this one gives way to wait for a slot: a hig
     return 1
 }
 
+# Elastic slots (DraVee, 2026-12-07: "mesmo que a fila esteja com 10 vagas, elas nao vao entrar para fazer nada ... se a
+# gente deixar uma fila pequena, a gente acaba afogando ... deixando muitas builds sem terminar de executar, sendo que
+# elas poderiam so entrar, fazer o hit no cache ali, acabar em 1 minuto"): with the count computed, while every slot is
+# held and the 1-min load stays under 0.7 x the CPUs for LOCK_ELASTIC_IDLE seconds (60), the first in line takes one past
+# the count, up to 1.5 x it; each one past it starts a new idle window, and a load at or over that line starts none.
+# Nothing running is stopped for the load. P/../elastic holds since when the load has been under the line.
+elastic_try() { # a slot past the computed count, on descriptor slotfd, when the CPUs idle as above; its number in slot
+    local sl hp held=0 load rest since now k emax
+    [ "$nsrc" = computed ] || return 1
+    emax=$((nslots * 3 / 2))
+    while read -r sl hp; do [ -z "$sl" ] || held=$((held + 1)); done < <(slots_held)
+    [ "$held" -ge "$nslots" ] && [ "$held" -lt "$emax" ] || return 1
+    read -r load rest 2> /dev/null < "$LOADAVG" || return 1
+    now=${EPOCHREALTIME/[.,]/}
+    if ! LC_ALL=C awk -v l="$load" -v n="$ncpu" 'BEGIN { exit !(l + 0 < 0.7 * n) }'; then rm -f "$ELASTIC"; return 1; fi
+    if ! read -r since rest 2> /dev/null < "$ELASTIC"; then
+        printf '%s\n' "$now" > "$ELASTIC.$$" && mv -f "$ELASTIC.$$" "$ELASTIC"; return 1
+    fi
+    [ $((now - since)) -ge $((eidle * 1000000)) ] || return 1
+    for ((k = 1; k <= emax; k++)); do # a slot of the count freed while one past it is held counts as one past it
+        exec {slotfd}> "$SLOTS/$k.lock"
+        if flock -n -x "$slotfd" 8>&- 9>&-; then
+            slot=$k
+            printf '%s\n' "$now" > "$ELASTIC.$$" && mv -f "$ELASTIC.$$" "$ELASTIC" # the next one waits a new window
+            return 0
+        fi
+        exec {slotfd}>&-
+    done
+    slotfd=
+    return 1
+}
+
+# Preemption (DraVee, 2026-12-07: "voce estar com um build ja rodando e voce ve que ele esta ha muito tempo e tem mais
+# outros na frente, e ... a prioridade dele tipo for media ou baixa, ou ate mesmo alta ... E tenha um urgente na fila,
+# entao tipo, cancelar ele e mandar ele de volta para a fila"; on by default, the coordinator's defaults, "os padroes pode
+# deixar o que voce achar melhor"): an urgent build with no slot for LOCK_PREEMPT_AFTER minutes (5; 0 off) sends one holder
+# back to the queue (requeue), the one that loses least: the lowest level, then the one whose command started last.
+# Never an urgent one, the watched game, a measurement (it holds no slot), or one requeued twice. One at a time on the
+# machine (P/../preempt.lock), and the next one by this request a full LOCK_PREEMPT_AFTER later; each is logged for status.
+preempt_one() {
+    local pfd f p k l s state at n rest best= bk= ba= bl= blv= q c label m cw now
+    exec {pfd}> "$LOCKDIR/preempt.lock"
+    flock -n "$pfd" 8>&- 9>&- || { exec {pfd}>&-; return 1; }
+    for f in "$P"/*.slot; do
+        p=${f##*/}; p=${p%%.*}
+        [ "$p" != "$$" ] || continue
+        read -r k l s state at n rest 2> /dev/null < "$f" || continue
+        [ "$state" = holds ] || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        prank "$p" "$l"; [ "$r" -lt 4 ] || continue
+        read -r label 2> /dev/null < "$WHO/$p" || continue
+        [[ $label != "$WATCHED"* ]] || continue
+        if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
+        gpu_mode "$p"; m=$gm
+        cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
+        restartable "$p" "$m" - "$cw" || continue
+        if [ -z "$best" ] || [ "$r" -lt "$bk" ] || { [ "$r" = "$bk" ] && [ "$jat" -gt "$ba" ]; }; then
+            best=$p bk=$r ba=$jat bl=$label blv=$l
+        fi
+    done
+    if [ -n "$best" ]; then
+        mys=$since0 now=${EPOCHREALTIME/[.,]/}
+        local forwhat="'$(cat "$WHO/$$")' (urgent, no slot for $(span_us "$pwait"))"
+        if requeue_one "$best" "$bl" "$forwhat" > /dev/null 2>&1; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$best" "$blv" "$(span_us "$ba")" "$bl" "$forwhat" >> "$PREEMPTS"
+            tail -n 20 "$PREEMPTS" > "$PREEMPTS.$$" && mv -f "$PREEMPTS.$$" "$PREEMPTS"
+        fi
+    fi
+    exec {pfd}>&-
+}
+
 slot_try() { # the first free of slots 1 to nslots, on descriptor slotfd and its number in slot; 1 when all are held,
     # and when nslots or more are held in all: after lock.sh slots lowered the count, the builds on the slots above it
     # end and none starts until fewer hold
@@ -764,11 +881,16 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
         fi
         if slot_outranked; then
             smark yields "$slot_at"
-        elif slot_try; then
+        elif slot_try || elastic_try; then
             smark holds "${EPOCHREALTIME/[.,]/}" "$slot"
             return 0
         else
             smark waits "$slot_at"
+            # an urgent build first in line with no slot for LOCK_PREEMPT_AFTER sends a holder back to the queue
+            if [ "$mine" = 4 ] && [ "$preempt" -gt 0 ] && [ -z "$end" ]; then
+                [ -n "$pwait" ] || pwait=$slot_at
+                if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then preempt_one; pwait=${EPOCHREALTIME/[.,]/}; fi
+            fi
         fi
         if [ -n "$end" ] && [ "$SECONDS" -ge "$end" ]; then rm -f "$P/$$.slot"; smarked=; return 1; fi
         sleep 1 8>&- 9>&-
@@ -1216,7 +1338,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         [ -n "$sl" ] || continue
         held+=("$sl $hp")
     done < <(slots_held)
-    case $nsrc in env) src="LOCK_BUILD_SLOTS=$nslots" ;; file) src="lock.sh slots $nslots" ;; *) src="$nslots, the default" ;; esac
+    case $nsrc in env) src="LOCK_BUILD_SLOTS=$nslots" ;; file) src="lock.sh slots $nslots" ;; *) src="$nslots, $nauto_how" ;; esac
     printf 'Build slots (%s): %s held, %s free, %s waiting\n' "$src" "${#held[@]}" \
         $((nslots > ${#held[@]} ? nslots - ${#held[@]} : 0)) "${#waiting[@]}"
     for line in "${held[@]}"; do
@@ -1237,6 +1359,38 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
     done < <(printf '%s\n' "${waiting[@]}" | sort -k1,1nr -k2,2n -k3,3n)
     if [ -n "$BC" ]; then cpu_holders; [ "$hx" = 0 ] || echo "         none takes a slot while the measurement holds the CPU lock"; fi
     return 0
+}
+show_elastic() { # one line under the slots: the slots past the computed count in use, and whether one more may start
+    local sl hp held=0 extra=0 load rest since now emax limit
+    case $nsrc in
+        env) echo "  elastic: off: the count is set (LOCK_BUILD_SLOTS=$nslots), and no build starts past it"; return 0 ;;
+        file) echo "  elastic: off: the count is set (lock.sh slots $nslots), and no build starts past it"; return 0 ;;
+    esac
+    emax=$((nslots * 3 / 2))
+    while read -r sl hp; do [ -n "$sl" ] || continue; held=$((held + 1)); [ "$sl" -le "$nslots" ] || extra=$((extra + 1)); done < <(slots_held)
+    if ! read -r load rest 2> /dev/null < "$LOADAVG"; then echo "  elastic: $LOADAVG cannot be read: none starts past the count"; return 0; fi
+    limit=$(LC_ALL=C awk -v n="$ncpu" 'BEGIN { printf "%.1f", 0.7 * n }')
+    now=${EPOCHREALTIME/[.,]/}
+    printf '  elastic: %s of %s past the %s in use; the 1-min load %s' "$extra" "$((emax - nslots))" "$nslots" "$load"
+    if ! LC_ALL=C awk -v l="$load" -v m="$limit" 'BEGIN { exit !(l + 0 < m + 0) }'; then
+        printf ' is not under %s (0.7 x %s CPUs): none starts past the count\n' "$limit" "$ncpu"
+    elif ! read -r since rest 2> /dev/null < "$ELASTIC"; then
+        printf ' is under %s (0.7 x %s CPUs) from the next look on\n' "$limit" "$ncpu"
+    else
+        printf ' has been under %s (0.7 x %s CPUs) for %s s; one more may start at %s s (LOCK_ELASTIC_IDLE) while every slot is held, up to %s\n' \
+            "$limit" "$ncpu" "$(((now - since) / 1000000))" "$eidle" "$emax"
+    fi
+}
+show_preempt() { # the preemptions of the last hour, from their log, and the rule in effect for this shell
+    local at vp vl ran vlab ulab now line=
+    now=${EPOCHREALTIME/[.,]/}
+    if [ "$preempt" = 0 ]; then echo "preemption: off here (LOCK_PREEMPT_AFTER=0)"
+    else echo "preemption: an urgent request with no build slot for $preempt_min min (LOCK_PREEMPT_AFTER) sends one holder back to the queue"; fi
+    [ -s "$PREEMPTS" ] || return 0
+    while IFS=$'\t' read -r at vp vl ran vlab ulab; do
+        [ $((now - at)) -lt 3600000000 ] || continue
+        printf "  preempted at %s: '%s' (pid %s, %s, after %s) for %s\n" "$(clock "$at")" "$vlab" "$vp" "$vl" "$ran" "$ulab"
+    done < "$PREEMPTS"
 }
 
 show_watched() { # the builds that wait for a GPU request labelled WATCHED... to end, from their marks: since when, for whom
@@ -1850,8 +2004,10 @@ status() {
     show "$GPU" GPU gpu
     [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
     show_slots
+    show_elastic
     show_watched
     show_paused
+    show_preempt
     if [ -n "$BC" ]; then
         printf 'load %s (cpus busy %s; of the measurement'"'"'s %s)\n' "$(cut -d' ' -f1-3 /proc/loadavg)" "$(cpu_busy)" "$(cpu_busy "$MC")"
     else
@@ -1878,7 +2034,7 @@ GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
-notes=()
+notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
     case $mode in
@@ -1888,7 +2044,7 @@ if [ -n "$BC" ]; then
             "effect since 2026-12-03: with the CPUs split builds never wait for a measurement" >&2 ;;
     esac
 fi
-case $mode in status|watch) slots_given || exit 2 ;; esac
+case $mode in status|watch) slots_given || exit 2; preempt_given || exit 2 ;; esac
 wait_free() { # MINUTES: busy, again every 30 s, until it says nothing (0) or MINUTES pass (3, what keeps it said)
     local m=${1:-} until n
     case $m in ''|*[!0-9]*) echo "lock.sh: wait-free takes whole minutes, not '$m'" >&2; return 2 ;; esac
