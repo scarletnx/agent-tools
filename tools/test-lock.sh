@@ -1565,18 +1565,284 @@ case_pause_inner() { # a request inside another that runs is part of that one's 
     check "it ran once the GPU was free" "[ -s '$T/i' ]"
 }
 
+# rerun and requeue (DraVee, 2026-12-07): a running build's command stopped from outside and run again in its request
+mkrepo() { # NAME: in T a bare origin NAME.git with main (a, then b pushed from another clone) and a work tree NAME on
+    # branch topic, one commit (t) past the first main; git reads no config of this machine
+    export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=tester GIT_AUTHOR_EMAIL=tester@example.org \
+        GIT_COMMITTER_NAME=tester GIT_COMMITTER_EMAIL=tester@example.org
+    git init -q --bare -b main "$T/$1.git"
+    git clone -q "$T/$1.git" "$T/$1" 2> /dev/null
+    ( cd "$T/$1" && echo a > a && git add a && git commit -qm a && git push -q origin main 2> /dev/null &&
+      git switch -qc topic && echo t > t && git add t && git commit -qm t )
+    git clone -q "$T/$1.git" "$T/$1-other" 2> /dev/null
+    ( cd "$T/$1-other" && echo b > b && git add b && git commit -qm b && git push -q origin main 2> /dev/null )
+}
+job() { # NAME LABEL [MODE]: a build (or MODE) under LABEL from NAME's tree that appends a line to T/NAME.runs at each run,
+    # writes the tree's HEAD to T/NAME.head, then holds until T/NAME.go; its output in T/NAME.out and .err, its exit
+    # status in T/NAME.rc
+    ( cd "$T/$1" && LOCK_LABEL="$2" lkl "${3:-build}" sh -c "echo run >> '$T/$1.runs'; git rev-parse HEAD > '$T/$1.head'; until [ -e '$T/$1.go' ]; do sleep 0.05; done" \
+        > "$T/$1.out" 2> "$T/$1.err"; echo $? > "$T/$1.rc" ) &
+}
+runs_are() { [ "$(wc -l 2> /dev/null < "$T/$1.runs")" = "$2" ]; } # NAME N: the job of NAME has run N times
+cmd_pid() { local p c rest; p=$(pid_of "$1") && read -r c rest 2> /dev/null < "$T/prio/$p.run" && echo "$c"; } # LABEL: its command's pid
+
+case_rerun() { # rerun TEXT: a running build's tree is rebased onto origin/main, fetched, and its command runs again in the
+    # same request, which keeps its slot: its lock.sh ends with the second run's status, its errors end with one line
+    # that says so and hold nothing else; a second rerun finds nothing to rebase
+    local out rc old new re
+    export LOCK_BUILD_SLOTS=10
+    mkrepo r
+    old=$(git -C "$T/r" rev-parse HEAD)
+    job r "the job"
+    wait_for "runs_are r 1"
+    out=$(LOCK_LABEL=coordinator lkl rerun the job 2>&1); rc=$?
+    new=$(git -C "$T/r" rev-parse HEAD)
+    re="^lock.sh: rerun: pid [0-9]+ 'the job', stopped after [0-9]+ s: rebased topic from ${old:0:12} onto origin/main $(git -C "$T/r-other" rev-parse --short=12 HEAD) and reran \(requested by coordinator\)$"
+    check "rerun: said (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    check "rerun: topic is on the new origin/main, its commit made by its tip's committer" \
+        "git -C '$T/r' merge-base --is-ancestor origin/main HEAD && [ \"\$(git -C '$T/r' log -1 --format='%cn %s %G?')\" = 'tester t N' ]"
+    wait_for "runs_are r 2 && [ \"\$(cat '$T/r.head')\" = '$new' ]"; rc=$?
+    check "rerun: the command ran again, on the rebased tree" "[ $rc = 0 ]"
+    out=$(lkl rerun the job 2>&1); rc=$?
+    check "rerun again: nothing to rebase, refused, the job left running (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"topic at ${new:0:12} is on origin/main\" <<< \"\$out\" && grep -q 'nothing to rebase; left running' <<< \"\$out\" && runs_are r 2"
+    touch "$T/r.go"; wait
+    check "rerun: the job's lock.sh ended with the second run's status, 0" "[ \"\$(cat '$T/r.rc')\" = 0 ]"
+    check "rerun: its errors are the one line, at the end: $(cat "$T/r.err")" \
+        "[ \"\$(cat '$T/r.err')\" = 'lock.sh rerun: rebased topic from ${old:0:12} onto origin/main $(git -C "$T/r-other" rev-parse --short=12 HEAD) and reran (requested by coordinator)' ]"
+}
+
+case_rerun_refuse() { # rerun refuses, naming the value and leaving the job as it was: uncommitted changes, a detached HEAD,
+    # the base branch, a tree no command or folder names, several trees, a process that writes in the tree, a job of the
+    # same tree not rerun with it, a measurement, a request of the lock.sh from before rerun; a waiting one is left; a
+    # TEXT that matches nothing is refused with the labels
+    local out rc w
+    export LOCK_BUILD_SLOTS=10
+    mkrepo d
+    job d "the dirty job"
+    wait_for "runs_are d 1"
+    echo changed >> "$T/d/t"
+    out=$(lkl rerun dirty job 2>&1); rc=$?
+    check "uncommitted changes: refused, named, the job left running (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"rerun refused: pid $(pid_of 'the dirty job') 'the dirty job': $T/d has uncommitted changes (t); left running\" <<< \"\$out\" && runs_are d 1 && kill -0 $(cmd_pid 'the dirty job')"
+    git -C "$T/d" checkout -q t
+    git -C "$T/d" checkout -q --detach
+    out=$(lkl rerun dirty job 2>&1); rc=$?
+    check "a detached HEAD: refused (exit $rc): $out" "[ $rc = 1 ] && grep -qF \"its tree $T/d is on a detached HEAD at \" <<< \"\$out\""
+    git -C "$T/d" switch -q topic
+    ( exec 7>> "$T/d/t"; exec sleep 60 ) & w=$! # a process that writes a file of the tree
+    wait_for "[ \"\$(cat /proc/$w/comm 2> /dev/null)\" = sleep ]"
+    out=$(lkl rerun dirty job 2>&1); rc=$?
+    kill "$w"; wait "$w" 2> /dev/null
+    check "a process that writes in the tree: refused, named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"a process outside the job writes in $T/d: pid $w (sleep) writes $T/d/t\" <<< \"\$out\""
+    echo junk > "$T/d/b" # origin/main adds b
+    out=$(lkl rerun dirty job 2>&1); rc=$?
+    rm "$T/d/b"
+    check "an untracked file the rebase would overwrite: refused, named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"untracked files in $T/d that the rebase would overwrite: b; left running\" <<< \"\$out\""
+    out=$(lkl rerun --onto topic dirty job 2>&1); rc=$?
+    check "a REF that contains the branch: nothing to rebase (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qE 'topic \\([0-9a-f]{12}\\) already contains topic at [0-9a-f]{12}: nothing to rebase' <<< \"\$out\""
+    ( cd "$T/d" && LOCK_LABEL="the second job" lkl build sh -c "until [ -e '$T/d.go' ]; do sleep 0.05; done" ) &
+    wait_for "[ -n \"\$(cmd_pid 'the second job')\" ]"
+    out=$(lkl rerun dirty job 2>&1); rc=$?
+    check "a job of the same tree not rerun with it: refused, named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qE \"pid [0-9]+ \\('the second job'\\) runs in the same tree and is not rerun with it\" <<< \"\$out\""
+    git clone -q "$T/d.git" "$T/onmain" 2> /dev/null
+    ( cd "$T/onmain" && LOCK_LABEL="the main job" lkl build sh -c "until [ -e '$T/d.go' ]; do sleep 0.05; done" ) &
+    ( cd "$T" && LOCK_LABEL="the treeless job" lkl build sh -c "until [ -e '$T/d.go' ]; do sleep 0.05; done" ) &
+    ( cd "$T/d" && LOCK_LABEL="the two-tree job" lkl build sh -c "cat '$T/onmain/a' > /dev/null; until [ -e '$T/d.go' ]; do sleep 0.05; done" ) &
+    LOCK_LABEL="the game job" lkl gpu sh -c "until [ -e '$T/d.go' ]; do sleep 0.05; done" &
+    wait_for "[ -n \"\$(cmd_pid 'the main job')\" ] && [ -n \"\$(cmd_pid 'the treeless job')\" ] && [ -n \"\$(cmd_pid 'the two-tree job')\" ] && [ -n \"\$(cmd_pid 'the game job')\" ]"
+    out=$(lkl rerun main job 2>&1); rc=$?
+    check "the base branch itself: refused (exit $rc): $out" "[ $rc = 1 ] && grep -qF \"its tree $T/onmain is on main, the branch origin/main follows\" <<< \"\$out\""
+    out=$(lkl rerun treeless job 2>&1); rc=$?
+    check "no git tree: refused (exit $rc): $out" "[ $rc = 1 ] && grep -qF \"neither its command nor its folder ($T) is in a git work tree\" <<< \"\$out\""
+    out=$(lkl rerun two-tree job 2>&1); rc=$?
+    check "two trees named: refused, both named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"its command and folder name 2 git work trees\" <<< \"\$out\" && grep -qF \"'$T/onmain'\" <<< \"\$out\" && grep -qF \"'$T/d'\" <<< \"\$out\""
+    out=$(lkl rerun game job 2>&1); rc=$?
+    check "a game: refused (exit $rc): $out" "[ $rc = 1 ] && grep -qF \"is a gpu run: only builds and tests (build, gpu-shared) are stopped and run again\" <<< \"\$out\""
+    fake_old "the old waiter"
+    out=$(lkl rerun old waiter 2>&1); rc=$?
+    check "a waiting request: left, said (exit $rc): $out" "[ $rc = 0 ] && grep -qF \"'the old waiter' waits: nothing runs to rerun\" <<< \"\$out\""
+    out=$(lkl rerun no such 2>&1); rc=$?
+    check "a TEXT that matches nothing: refused, naming the requests (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"lock.sh: rerun 'no such' matches no request's label; the requests: \" <<< \"\$out\" && grep -qF \"'the dirty job' (pid \" <<< \"\$out\""
+    out=$(lkl rerun 2>&1); rc=$?
+    check "no TEXT and no --all: refused (exit $rc)" "[ $rc = 2 ] && [ \"\$out\" = 'lock.sh: rerun takes the text of a label, or --all for every running build and test' ]"
+    out=$(lkl rerun --all x 2>&1); rc=$?
+    check "TEXT and --all: refused (exit $rc)" "[ $rc = 2 ] && [ \"\$out\" = \"lock.sh: rerun takes TEXT or --all, not both ('x' and --all)\" ]"
+    out=$(lkl rerun --bogus 2>&1); rc=$?
+    check "an unknown option: refused, named (exit $rc)" "[ $rc = 2 ] && grep -qF \"not '--bogus'\" <<< \"\$out\""
+    check "every refused job is still on its first run" "runs_are d 1"
+    kill "$fp"; wait "$fp" 2> /dev/null
+    touch "$T/d.go"; wait
+    lk status > /dev/null
+}
+
+case_rerun_old() { # a running request of the lock.sh from before rerun is refused, named
+    local out rc c
+    fake_old "the old holder"
+    c=$(ps -o pid= --ppid "$fp" | tr -d ' ' | head -1)
+    printf '%s %s\n' "$c" "$(date +%s%6N)" > "$T/prio/$fp.run"
+    out=$(lkl rerun old holder 2>&1); rc=$?
+    check "from before rerun: refused (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qF \"pid $fp (build) 'the old holder' was started by the lock.sh from before rerun: it cannot be stopped and run again from here; left as it is\" <<< \"\$out\""
+    kill "$fp"; wait "$fp" 2> /dev/null
+    lk status > /dev/null
+}
+
+case_rerun_inner() { # a request inside a running build is part of that one's work: refused, the outer one named
+    local out rc
+    mkrepo i
+    ( cd "$T/i" && LOCK_LABEL="the outer build" lkl build env LOCK_LABEL="the inner build" bash "$L" build sh -c "until [ -e '$T/i.go' ]; do sleep 0.05; done" ) &
+    wait_for "[ -n \"\$(cmd_pid 'the inner build')\" ]"
+    out=$(lkl rerun inner build 2>&1); rc=$?
+    check "rerun of a request inside a build: refused, the outer one named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qE \"pid [0-9]+ \\(build\\) 'the inner build' runs inside request pid [0-9]+ \\('the outer build'\\): stop that one; left as it is\" <<< \"\$out\""
+    touch "$T/i.go"; wait
+}
+
+case_rerun_conflict() { # a rebase that conflicts is found in memory: refused, named, the job left running and nothing of
+    # the tree moved
+    local out rc old
+    export LOCK_BUILD_SLOTS=10
+    mkrepo c
+    ( cd "$T/c-other" && echo other > t && git add t && git commit -qm "t too" && git push -q origin main 2> /dev/null )
+    old=$(git -C "$T/c" rev-parse HEAD)
+    job c "the conflicting job"
+    wait_for "runs_are c 1"
+    out=$(lkl rerun conflicting 2>&1); rc=$?
+    check "a conflict: refused, the commit and the file named (exit $rc): $out" \
+        "[ $rc = 1 ] && grep -qE \"topic's commit ${old:0:12} conflicts with origin/main \\([0-9a-f]{12}\\): CONFLICT \\(add/add\\): Merge conflict in t\" <<< \"\$out\""
+    check "nothing moved: the same HEAD, a clean tree, no rebase under way, the job on its first run" \
+        "[ \"\$(git -C '$T/c' rev-parse HEAD)\" = '$old' ] && [ -z \"\$(git -C '$T/c' status --porcelain)\" ] && [ ! -e '$T/c.git/rebase-merge' ] && [ ! -d \"\$(git -C '$T/c' rev-parse --absolute-git-dir)/rebase-merge\" ] && runs_are c 1"
+    touch "$T/c.go"; wait
+    check "the job ended as it would have, exit 0, nothing said" "[ \"\$(cat '$T/c.rc')\" = 0 ] && [ ! -s '$T/c.err' ]"
+}
+
+case_rerun_all() { # rerun --all: every running build and test; --dry-run says what it would do and stops nothing; jobs
+    # of one tree go together, rebased once; a refused one is one line, the rest done
+    local out rc oa ob
+    export LOCK_BUILD_SLOTS=10
+    mkrepo a; mkrepo b; mkrepo x
+    oa=$(git -C "$T/a" rev-parse HEAD) ob=$(git -C "$T/b" rev-parse HEAD)
+    job a "job a"; job b "job b"; job x "job x"
+    ( cd "$T/a" && LOCK_LABEL="job a two" lkl build sh -c "echo run >> '$T/a2.runs'; until [ -e '$T/a.go' ]; do sleep 0.05; done" ) &
+    wait_for "runs_are a 1 && runs_are b 1 && runs_are x 1 && runs_are a2 1"
+    echo dirty >> "$T/x/t"
+    out=$(lkl rerun --all --dry-run 2>&1); rc=$?
+    check "--dry-run: what it would do for each, the dirty one refused (exit $rc): $out" \
+        "[ $rc = 1 ] && [ \$(grep -c \"would rebase topic in $T/a from ${oa:0:12} onto origin/main\" <<< \"\$out\") = 2 ] && grep -qF \"would rebase topic in $T/b from ${ob:0:12}\" <<< \"\$out\" && grep -qF \"'job x': $T/x has uncommitted changes (t); left running\" <<< \"\$out\""
+    check "--dry-run: nothing stopped or moved" \
+        "runs_are a 1 && runs_are b 1 && runs_are a2 1 && [ \"\$(git -C '$T/a' rev-parse HEAD)\" = '$oa' ] && [ \"\$(git -C '$T/b' rev-parse HEAD)\" = '$ob' ]"
+    out=$(lkl rerun --all 2>&1); rc=$?
+    check "--all: a, its second job and b rebased and rerun, x refused in one line (exit $rc): $out" \
+        "[ $rc = 1 ] && [ \$(grep -c 'rebased topic' <<< \"\$out\") = 3 ] && [ \$(grep -c 'rerun refused' <<< \"\$out\") = 1 ]"
+    wait_for "runs_are a 2 && runs_are b 2 && runs_are a2 2"; rc=$?
+    check "--all: each ran again; the refused one did not" "[ $rc = 0 ] && runs_are x 1"
+    git -C "$T/x" checkout -q t
+    touch "$T/a.go" "$T/b.go" "$T/x.go"; wait
+    check "--all: their lock.sh ended with 0" "[ \"\$(cat '$T/a.rc')\" = 0 ] && [ \"\$(cat '$T/b.rc')\" = 0 ] && [ \"\$(cat '$T/x.rc')\" = 0 ]"
+}
+
+case_rerun_kill() { # a command that ignores TERM is KILLed 10 s later, and the rerun goes on
+    local out rc
+    export LOCK_BUILD_SLOTS=10
+    mkrepo k
+    ( cd "$T/k" && LOCK_LABEL="the stubborn job" lkl build sh -c "echo run >> '$T/k.runs'; trap '' TERM; until [ -e '$T/k.go' ]; do sleep 0.05; done" ) &
+    wait_for "runs_are k 1"
+    out=$(lkl rerun stubborn 2>&1); rc=$?
+    check "rerun of a command that ignores TERM: rebased and reran after the KILL (exit $rc): $out" \
+        "[ $rc = 0 ] && grep -qE \"stopped after [0-9]+ s: rebased topic from \" <<< \"\$out\""
+    wait_for "runs_are k 2"; rc=$?
+    check "it ran again" "[ $rc = 0 ]"
+    touch "$T/k.go"; wait
+}
+
+case_rerun_protocol() { # the request's side of a stop: while its stopper lives it waits for go (and is a holder, which
+    # pause leaves), runs again on go and says the note at the end; a stopper gone before go is said, and the command
+    # does not run again
+    local p c s out rc me ms
+    mkdir -p "$T/who" "$T/prio"
+    me=$BASHPID; ms=$(start_of "$me") # this shell stands for the stopper
+    ( LOCK_LABEL="the stopped job" lkl build sh -c "echo run >> '$T/p.runs'; until [ -e '$T/p.go' ]; do sleep 0.05; done" 2> "$T/p.err"; echo $? > "$T/p.rc" ) &
+    wait_for "runs_are p 1"
+    p=$(pid_of 'the stopped job') c=$(cmd_pid 'the stopped job') s=$(start_of "$p")
+    printf '%s stop %s %s\n\n' "$s" "$me" "$ms" > "$T/prio/$p.rerun"
+    kill "$c"
+    wait_for "[ ! -e /proc/$c ]" && sleep 1
+    check "stopped, its stopper alive: it waits for go, running nothing" "runs_are p 1 && [ ! -e '$T/p.rc' ]"
+    out=$(lkl pause stopped job 2>&1); rc=$?
+    check "pause leaves it: a holder while it is stopped (exit $rc): $out" "[ $rc = 2 ] && grep -q 'which are never paused' <<< \"\$out\""
+    printf '%s go %s %s\nthe note of the test\n' "$s" "$me" "$ms" > "$T/prio/$p.rerun"
+    wait_for "runs_are p 2"; rc=$?
+    check "on go it runs again" "[ $rc = 0 ]"
+    c=$(cmd_pid 'the stopped job')
+    printf '%s stop 999999999 1\n\n' "$s" > "$T/prio/$p.rerun"
+    kill "$c"; wait
+    check "a stopper gone before go: said, exit the stopped run's status (143), no third run, the first note kept: $(tr '\n' '|' < "$T/p.err")" \
+        "[ \"\$(cat '$T/p.rc')\" = 143 ] && runs_are p 2 && grep -q 'the rerun asked by pid 999999999 stopped the command and ended before it said go: the command does not run again; that run ended with exit 143' '$T/p.err' && [ \"\$(tail -1 '$T/p.err')\" = 'the note of the test' ]"
+}
+
+case_rerun_gpu_shared() { # a gpu-shared test is rerun as a build is
+    local out rc
+    export LOCK_BUILD_SLOTS=10
+    mkrepo g
+    job g "the gpu test" gpu-shared
+    wait_for "runs_are g 1"
+    out=$(lkl rerun gpu test 2>&1); rc=$?
+    check "rerun of a gpu-shared test (exit $rc): $out" "[ $rc = 0 ] && grep -q 'rebased topic from ' <<< \"\$out\""
+    wait_for "runs_are g 2"; rc=$?
+    touch "$T/g.go"; wait
+    check "it ran again and ended with 0, the note at the end" "[ $rc = 0 ] && [ \"\$(cat '$T/g.rc')\" = 0 ] && grep -q '^lock.sh rerun: rebased topic' '$T/g.err'"
+}
+
+case_requeue() { # requeue TEXT: a running build stops, its slot goes to the urgent request that waits, and it runs again
+    # once it gets one, in its place; its lock.sh ends with the second run's status and one line at the end
+    local out rc re
+    export LOCK_BUILD_SLOTS=1
+    mkdir -p "$T/who" "$T/prio"
+    ( LOCK_LABEL="the long build" lkl build sh -c "echo run >> '$T/q.runs'; until [ -e '$T/q.go' ]; do sleep 0.05; done; $(stamp q.end)" 2> "$T/q.err"; echo $? > "$T/q.rc" ) &
+    wait_for "runs_are q 1"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build u" lkl build sh -c "$(hold_until u)" &
+    wait_for "in_line 'coordinator-build u'"
+    LOCK_LABEL="a medium build" lkl build sh -c "$(stamp m)" &
+    wait_for "in_line 'a medium build'"
+    out=$(LOCK_LABEL=coordinator lkl requeue long build 2>&1); rc=$?
+    re="^lock.sh: requeued: pid [0-9]+ 'the long build', stopped after [0-9]+ s for 'coordinator-build u': it waits in its place and runs again$"
+    check "requeue: said, with what it makes way for (exit $rc): $out" "[ $rc = 0 ] && grep -qE \"\$re\" <<< \"\$out\""
+    wait_for "[ -e '$T/u' ]"; rc=$?
+    check "requeue: the urgent build takes the slot; the long one waits, 1st in line before the medium one that asked after it" \
+        "[ $rc = 0 ] && runs_are q 1 && seen_all status '^  waits +slot +medium +pid [0-9]+ +the long build\$' '^  yields +slot +medium +pid [0-9]+ +a medium build\$'"
+    go u
+    wait_for "runs_are q 2"; rc=$?
+    check "requeue: it runs again once the urgent one ends, before the medium one" "[ $rc = 0 ] && [ ! -e '$T/m' ]"
+    touch "$T/q.go"; wait
+    check "requeue: its lock.sh ended with 0, the one line at the end: $(cat "$T/q.err")" \
+        "[ \"\$(cat '$T/q.rc')\" = 0 ] && grep -qxE \"lock.sh requeue: stopped after [0-9]+ s for 'coordinator-build u', rerun\" '$T/q.err' && [ \$(wc -l < '$T/q.err') = 1 ] && before q.end m"
+    out=$(lkl requeue no such 2>&1); rc=$?
+    check "requeue of a TEXT that matches nothing: refused (exit $rc)" "[ $rc = 2 ] && grep -qF \"lock.sh: requeue 'no such' matches no request's label; the requests: \" <<< \"\$out\""
+    out=$(lkl requeue 2>&1); rc=$?
+    check "requeue with no TEXT: refused (exit $rc)" "[ $rc = 2 ] && grep -qF 'lock.sh: requeue takes the text of a label' <<< \"\$out\""
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
-    pause_split pause_inner"
+    pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
+    requeue"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
 for c in $cases; do
     (
         T=$R/$c; mkdir "$T"; export CLAUDE_LOCK_DIR=$T
+        cd "$T" # no request of a case runs in a real repository, which a rerun would rebase
         "case_$c"
         check "$c: no label or mark is left behind" "[ -z \"\$(find '$T/who' '$T/prio' -type f)\" ]"
     ) > "$R/$c.out" 2>&1 &
