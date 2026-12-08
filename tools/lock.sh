@@ -38,6 +38,13 @@
 #                           urgent ones (a speed-up mark included) and the watched game. Never a holder, a hold, or a
 #                           request inside another
 #   lock.sh resume [TEXT...] the paused requests whose label contains TEXT go on in their place; with no TEXT, all of them
+#   lock.sh rerun TEXT...|--all [--onto REF] [--dry-run]  the running builds and tests (build, gpu-shared) whose label
+#                           contains TEXT, every one with --all: each one's git tree (the one its command and folder name)
+#                           rebased onto REF (origin/main, fetched, by default) with nothing of it moved until the rebase
+#                           is known to apply, its command stopped, then run again in the same request, which keeps its
+#                           slot; its agent sees no error, and one line at the end. --dry-run says what it would do
+#   lock.sh requeue TEXT... the running builds and tests whose label contains TEXT are stopped and go back to the queue,
+#                           each in its place, so that an urgent request gets their slot; the same command then runs again
 # LOCK_PRIORITY=urgent|high|medium|low orders the requests that wait. Unset, the file priorities in the lock folder
 # gives it, by lines "<label prefix> <level>" (the longest prefix the label starts with wins), else it is medium.
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
@@ -386,7 +393,7 @@ outer_of() { # PID: the pid of the request PID runs inside (its nearest ancestor
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level
     inner=$(outer_of $$)
@@ -902,6 +909,49 @@ run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for th
     return 1
 }
 
+# rerun and requeue (DraVee, 2026-12-07): a holder's command is stopped from outside, by lock.sh rerun (which rebases
+# its branch first) or requeue (back to the queue, for an urgent request), and runs again in the same request: its agent
+# sees no error, only the last run's output and status, and one line at the end that says what happened. The stopper
+# leaves P/PID.rerun, "<the request's start> <state> <stopper pid> <stopper start>" and a line of note, before it stops
+# the command, so the request finds it as its command ends.
+restart_after() { # once the command ended: 0 when a rerun stopped it and said go (it runs again now, keeping its slot and
+    # locks), 2 when a requeue did (back to the queue, in its place), 1 when neither did (the command's own end). What
+    # happened is kept in notes, said at the very end
+    local s state sp ss note
+    while :; do
+        { read -r s state sp ss; IFS= read -r note; } 2>/dev/null < "$P/$$.rerun" || return 1
+        [ "$s" = "$since0" ] || { rm -f "$P/$$.rerun"; return 1; }
+        case $state in
+            go)
+                notes+=("$note")
+                # taken: its stopper is done, another may stop the next run, and it holds while it starts again
+                printf '%s runs %s %s\n%s\n' "$since0" "$sp" "$ss" "$note" > "$P/$$.rerun.tmp" && mv -f "$P/$$.rerun.tmp" "$P/$$.rerun"
+                return 0 ;;
+            requeue)
+                notes+=("$note")
+                rm -f "$P/$$.rerun" # it waits in the queue as any request does
+                requeues=$((requeues + 1))
+                printf '%s %s\n' "$since0" "$requeues" > "$P/$$.requeues"
+                return 2 ;;
+            stop) ;;
+            fail) rm -f "$P/$$.rerun"; echo "$note" >&2; return 1 ;;
+            *) rm -f "$P/$$.rerun"; return 1 ;; # cancel: it ended before it was stopped; runs: the last run's own end
+        esac
+        started "$sp"
+        if [ "$since" != "$ss" ]; then
+            rm -f "$P/$$.rerun"
+            echo "lock.sh: the rerun asked by pid $sp stopped the command and ended before it said go: the command does" \
+                "not run again; that run ended with exit $brc" >&2
+            return 1
+        fi
+        sleep 0.2 7>&- 8>&- 9>&-
+    done
+}
+say_notes() { # the notes of the reruns and requeues, at the end of the output its agent reads
+    local n
+    for n in "${notes[@]}"; do printf '%s\n' "$n" >&2; done
+}
+
 build_go() { # CMD...: the build's lock and its command, the lock asked for a second at a time, so that a pause finds the
     # request out of the kernel's queue: 0 once the command ran, its exit status in brc; 1 when this request is paused
     # first (its slot still held: the caller gives it back). That the command ran is its run mark, which _cmd and _lane
@@ -1310,6 +1360,10 @@ req_scan() { # each registered request alive, one line each: PID STATE MODE LEVE
         started "$p"; [ -n "$since" ] || continue
         s=$since st=waits
         if read -r c rest 2>/dev/null < "$P/$p.run" && kill -0 "$c" 2>/dev/null; then st=holds; fi
+        # stopped by a rerun or requeue and not yet asking again: still a holder, which nothing pauses
+        if read -r c cw rest 2>/dev/null < "$P/$p.rerun" && [ "$c" = "$s" ]; then
+            case $cw in stop|go|requeue|runs) st=holds ;; esac
+        fi
         read -r lv 2>/dev/null < "$P/$p" || lv=medium
         gpu_mode "$p"
         inn=$(outer_of "$p")
@@ -1433,6 +1487,362 @@ resume_cmd() { # [TEXT...]: the pause mark taken from every paused request whose
     echo "lock.sh: resume: no request is paused"
 }
 
+# The stopper's side of rerun and requeue: which holder can be stopped, how its command is stopped, and its tree rebased
+cmd_of() { # PID: in jc the pid of the command request PID runs now (its run mark), and in jat since when (us); 1 when it
+    # runs none, or the pid is no longer under PID
+    local c at p n=0
+    jc= jat=
+    read -r c at 2>/dev/null < "$P/$1.run" || return 1
+    p=$c
+    while [ "$n" -lt 8 ]; do
+        ppid_of "$p"; p=$pp
+        [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != 1 ] || return 1
+        [ "$p" = "$1" ] && { jc=$c jat=$at; return 0; }
+        n=$((n + 1))
+    done
+    return 1
+}
+stopping() { # PID: is request PID being stopped (a stop, go or requeue it has not taken yet); its stopper's pid in rsp
+    local s state sp ss
+    read -r s state sp ss 2>/dev/null < "$P/$1.rerun" || return 1
+    started "$1"; [ "$since" = "$s" ] || return 1
+    case $state in stop|go|requeue) rsp=$sp; return 0 ;; esac
+    return 1
+}
+restartable() { # PID MODE OUTER CAN: in why the reason request PID cannot be stopped and run again (empty when it can)
+    why=
+    if [ "$3" != - ]; then why="runs inside request pid $3 ('$(label "$3")'): stop that one"
+    elif [ "$2" != build ] && [ "$2" != gpu-shared ]; then
+        why="is a $2 run: only builds and tests (build, gpu-shared) are stopped and run again, never a game, a measurement or a hold"
+    else
+        case ,$4, in *,rerun,*) ;; *) why="was started by the lock.sh from before rerun: it cannot be stopped and run again from here" ;; esac
+    fi
+    [ -z "$why" ] || return 1
+    if stopping "$1"; then why="is being stopped already, by pid $rsp"; return 1; fi
+    cmd_of "$1" || { why="runs no command now"; return 1; }
+}
+put_restart() { # PID STATE [NOTE]: the mark that tells request PID what to do once its command ends, written whole
+    started "$1"
+    printf '%s %s %s %s\n%s\n' "$since" "$2" "$$" "$mys" "${3:-}" > "$P/$$.rr.tmp" && mv -f "$P/$$.rr.tmp" "$P/$1.rerun"
+}
+alive_as() { # PID SINCE: does PID live, not a zombie, as the process that started at SINCE
+    local s
+    read -r s 2>/dev/null < "/proc/$1/stat" || return 1
+    set -- "$2" ${s##*) }
+    [ "$2" != Z ] && [ "${21:-}" = "$1" ]
+}
+proc_tree() { # PID...: each of them and every process under them, "PID START" a line
+    local p
+    ps -e -o pid= -o ppid= 2>/dev/null | awk -v roots="$*" '
+        { kids[$2] = kids[$2] " " $1 }
+        END { n = split(roots, q, " ")
+              for (i = 1; i <= n; i++) { p = q[i]; if (seen[p]++) continue; print p
+                  m = split(kids[p], k, " "); for (j = 1; j <= m; j++) q[++n] = k[j] } }' |
+        while read -r p; do started "$p"; [ -z "$since" ] || echo "$p $since"; done
+}
+ancestors() { # PID: PID and the processes above it, space separated
+    local p=$1 out=$1
+    while :; do
+        ppid_of "$p"; p=$pp
+        [ -n "$p" ] && [ "$p" != 0 ] || break
+        out="$out $p"
+    done
+    echo "$out"
+}
+stop_tree() { # PID: TERM to the command PID and every process under it (and what they start meanwhile), KILL 10 s later
+    # to those left; 0 once all are gone, 1 when one outlives the KILL by 5 s (in left)
+    local list p s sig=TERM end=$((SECONDS + 10)) alive more
+    list=$(proc_tree "$1")
+    while read -r p s; do [ -z "$p" ] || kill -TERM "$p" 2> /dev/null; done <<< "$list"
+    while :; do
+        alive=()
+        while read -r p s; do [ -n "$p" ] && alive_as "$p" "$s" && alive+=("$p"); done <<< "$list"
+        [ "${#alive[@]}" -gt 0 ] || return 0
+        more=$(proc_tree "${alive[@]}")
+        while read -r p s; do
+            [ -n "$p" ] || continue
+            grep -qx "$p $s" <<< "$list" && continue
+            list="$list"$'\n'"$p $s"; kill -"$sig" "$p" 2> /dev/null
+        done <<< "$more"
+        if [ "$SECONDS" -ge "$end" ]; then
+            if [ "$sig" = KILL ]; then left="${alive[*]}"; return 1; fi
+            sig=KILL end=$((SECONDS + 5))
+            for p in "${alive[@]}"; do kill -KILL "$p" 2> /dev/null; done
+        fi
+        sleep 0.2
+    done
+}
+span_us() { span $(((${EPOCHREALTIME/[.,]/} - $1) / 1000000)); } # US: how long since that time
+
+# git with no prompt, no editor and no outer repository's variables
+GITENV=(env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE -u GIT_OBJECT_DIRECTORY -u GIT_COMMON_DIR -u GIT_PREFIX -u SSH_ASKPASS
+    GIT_TERMINAL_PROMPT=0 GIT_ASKPASS=/bin/false GIT_EDITOR=false GIT_SEQUENCE_EDITOR=false
+    "GIT_SSH_COMMAND=${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}")
+gitc() { "${GITENV[@]}" git "$@"; }
+job_tree() { # PID: in jt the git work tree request PID's command works in: the one its command's words (a path, or what
+    # follows a '=') and its folder name, when they name exactly one; else jt empty and why in jterr
+    local a=() w t d top cwd parts=() tops=()
+    jt= jterr=
+    cwd=$(readlink "/proc/$1/cwd" 2> /dev/null) || { jterr="its folder cannot be read"; return 1; }
+    mapfile -d '' a 2> /dev/null < "/proc/$1/cmdline"
+    case ${a[0]##*/} in bash|sh) a=("${a[@]:3}") ;; *) a=("${a[@]:2}") ;; esac
+    for w in "${a[@]}" .; do
+        IFS=$' \t\n' read -r -d '' -a parts <<< "$w"
+        for t in "${parts[@]}"; do
+            t=${t#*=}; t=${t//[\'\"]/}
+            [ -n "$t" ] || continue
+            case $t in '~/'*) t=$HOME/${t#'~/'} ;; /*) ;; *) t=$cwd/$t ;; esac
+            [ -e "$t" ] || continue
+            if [ -d "$t" ]; then d=$t; else d=${t%/*}; fi
+            top=$(gitc -C "$d" rev-parse --show-toplevel 2> /dev/null) || continue
+            case " ${tops[*]-} " in *" $top "*) ;; *) tops+=("$top") ;; esac
+        done
+    done
+    case ${#tops[@]} in
+        0) jterr="neither its command nor its folder ($cwd) is in a git work tree" ;;
+        1) jt=${tops[0]} ;;
+        *) jterr="its command and folder name ${#tops[@]} git work trees ($(printf "'%s' " "${tops[@]}" | sed 's/ $//')): which one it builds is not known" ;;
+    esac
+    [ -n "$jt" ]
+}
+declare -A fetched=()
+tree_plan() { # TREE: in why the reason TREE's branch is not rebased onto ref (empty when it is); else in branch, old,
+    # refsha and nsha its branch, its tip, ref's commit and the tip a rebase gives, made in memory a commit at a time
+    # with git merge-tree, so that a conflict is found with nothing of the tree moved
+    local t=$1 gd x out remote= rb= key c base tr over rc
+    why= branch= old= refsha= nsha=
+    branch=$(gitc -C "$t" symbolic-ref -q --short HEAD) ||
+        { why="its tree $t is on a detached HEAD at $(gitc -C "$t" rev-parse --short HEAD 2> /dev/null)"; return 1; }
+    old=$(gitc -C "$t" rev-parse HEAD) || { why="git rev-parse HEAD failed in $t"; return 1; }
+    if [[ $ref == */* ]] && gitc -C "$t" remote | grep -qxF -- "${ref%%/*}"; then remote=${ref%%/*} rb=${ref#*/}; fi
+    if [ -n "$rb" ] && [ "$branch" = "$rb" ]; then
+        why="its tree $t is on $branch, the branch $ref follows: a rerun rebases a task's branch, never the base"; return 1
+    fi
+    gd=$(gitc -C "$t" rev-parse --absolute-git-dir) || { why="git rev-parse --absolute-git-dir failed in $t"; return 1; }
+    for x in rebase-merge rebase-apply MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD BISECT_LOG index.lock; do
+        [ ! -e "$gd/$x" ] || { why="$t has a git operation under way ($gd/$x)"; return 1; }
+    done
+    out=$(gitc -C "$t" status --porcelain --untracked-files=no 2>&1) || { why="git status failed in $t: ${out%%$'\n'*}"; return 1; }
+    if [ -n "$out" ]; then
+        why="$t has uncommitted changes ($(sed 's/^...//' <<< "$out" | head -3 | paste -sd' ')$( [ "$(wc -l <<< "$out")" -le 3 ] || echo ' ...'))"
+        return 1
+    fi
+    if [ -n "$remote" ]; then
+        key="$(gitc -C "$t" rev-parse --path-format=absolute --git-common-dir) $remote $rb"
+        if [ -z "${fetched[$key]+set}" ]; then
+            out=$(timeout 120 "${GITENV[@]}" git -C "$t" fetch --quiet --no-write-fetch-head --no-recurse-submodules \
+                --no-auto-gc "$remote" "$rb" 2>&1 < /dev/null); rc=$?
+            fetched[$key]="$rc ${out%%$'\n'*}"
+        fi
+        set -- ${fetched[$key]}
+        [ "$1" = 0 ] || { shift; why="git fetch $remote $rb failed in $t (exit ${fetched[$key]%% *}): $*"; return 1; }
+    fi
+    refsha=$(gitc -C "$t" rev-parse -q --verify "$ref^{commit}") || { why="$ref is no commit in $t"; return 1; }
+    if gitc -C "$t" merge-base --is-ancestor "$old" "$refsha"; then
+        why="$ref (${refsha:0:12}) already contains $branch at ${old:0:12}: nothing to rebase"; return 1
+    fi
+    if gitc -C "$t" merge-base --is-ancestor "$refsha" "$old"; then
+        why="$branch at ${old:0:12} is on $ref (${refsha:0:12}) already: nothing to rebase"; return 1
+    fi
+    [ -z "$(gitc -C "$t" rev-list --merges "$refsha..$old")" ] ||
+        { why="$branch has merge commits after $ref, which a rebase would drop"; return 1; }
+    rident=("$(gitc -C "$t" log -1 --format=%cn "$old")" "$(gitc -C "$t" log -1 --format=%ce "$old")")
+    base=$refsha
+    for c in $(gitc -C "$t" rev-list --reverse "$refsha..$old"); do
+        out=$(gitc -C "$t" merge-tree --write-tree --merge-base="$c^" "$base" "$c" 2>&1); rc=$?
+        if [ "$rc" != 0 ]; then
+            if [ "$rc" = 1 ]; then why="$branch's commit ${c:0:12} conflicts with $ref (${refsha:0:12}): $(sed -n 's/^CONFLICT/CONFLICT/p' <<< "$out" | head -1)"
+            else why="git merge-tree failed in $t (exit $rc): ${out%%$'\n'*}"; fi
+            return 1
+        fi
+        tr=${out%%$'\n'*}
+        base=$(gitc -C "$t" -c user.name="${rident[0]}" -c user.email="${rident[1]}" -c commit.gpgsign=false \
+            commit-tree "$tr" -p "$base" -m "lock.sh rerun: the rebase made in memory") || { why="git commit-tree failed in $t"; return 1; }
+    done
+    nsha=$base
+    over=$(comm -12 <(gitc -C "$t" ls-files -o --exclude-standard | sort) <(gitc -C "$t" diff --name-only "$old" "$nsha" | sort) | head -3 | paste -sd' ')
+    [ -z "$over" ] || { why="untracked files in $t that the rebase would overwrite: $over"; return 1; }
+}
+writers() { # TREE EXCL...: in wr the processes but EXCL that have a file of TREE open for writing, or run git with their
+    # folder in it ("pid N (name) writes F", joined by "; "); 0 when there is none
+    local t=$1 f p fd fl c l ex
+    shift; ex=" $* "
+    wr=
+    while IFS= read -r f; do
+        p=${f#/proc/}; p=${p%%/*}; fd=${f##*/}
+        case $ex in *" $p "*) continue ;; esac
+        fl=$(awk '/^flags:/ { print $2 }' "/proc/$p/fdinfo/$fd" 2> /dev/null)
+        [ -n "$fl" ] && [ $((8#$fl & 3)) -ne 0 ] || continue
+        c=?; read -r c 2> /dev/null < "/proc/$p/comm"; l=$(readlink "$f" 2> /dev/null)
+        wr="$wr${wr:+; }pid $p ($c) writes $l"
+    done < <(find /proc/[0-9]*/fd -maxdepth 1 -lname "$t/*" 2> /dev/null)
+    while IFS= read -r f; do
+        p=${f#/proc/}; p=${p%%/*}
+        case $ex in *" $p "*) continue ;; esac
+        c=; read -r c 2> /dev/null < "/proc/$p/comm"
+        [ "$c" = git ] && wr="$wr${wr:+; }pid $p (git) runs in it"
+    done < <(find /proc/[0-9]*/cwd -maxdepth 0 \( -lname "$t" -o -lname "$t/*" \) 2> /dev/null)
+    [ -z "$wr" ]
+}
+
+rerun_cmd() { # TEXT... | --all, [--onto REF] [--dry-run]: the running builds and tests whose label contains TEXT (every one
+    # with --all), each tree's branch rebased onto REF (origin/main, fetched) and each command run again in its request.
+    # 2 for a call that names nothing, 1 when one of them was refused (each said), else 0
+    local all= dry= onto= words=() text p st m lv inn cw l n=0 bad=0 t g q okg rc
+    local -A jtree=() jlab=() jcmd=() jat2=()
+    local cands=() running=() trees=() group excl stopped note state cur
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --all) all=1; shift ;;
+            --dry-run) dry=1; shift ;;
+            --onto) [ $# -ge 2 ] && [ -n "$2" ] || { echo "lock.sh: rerun --onto takes a commit, such as origin/main" >&2; return 2; }
+                    onto=$2; shift 2 ;;
+            --onto=*) onto=${1#--onto=}; [ -n "$onto" ] || { echo "lock.sh: rerun --onto takes a commit, such as origin/main" >&2; return 2; }; shift ;;
+            --) shift; words+=("$@"); break ;;
+            -*) echo "lock.sh: rerun takes TEXT... or --all, then --onto REF and --dry-run, not '$1' (a label that starts with - goes after --)" >&2; return 2 ;;
+            *) words+=("$1"); shift ;;
+        esac
+    done
+    text="${words[*]-}"
+    if [ -n "$all" ] && [ -n "$text" ]; then echo "lock.sh: rerun takes TEXT or --all, not both ('$text' and --all)" >&2; return 2; fi
+    if [ -z "$all" ] && [ -z "$text" ]; then echo "lock.sh: rerun takes the text of a label, or --all for every running build and test" >&2; return 2; fi
+    ref=${onto:-origin/main}
+    started $$; mys=$since
+    who=$(asker)
+    while read -r p st m lv inn cw l; do
+        [ "$st" = holds ] && [ "$inn" = - ] && running+=("$p")
+        if [ -n "$all" ]; then
+            [ "$st" = holds ] && [ "$inn" = - ] && { [ "$m" = build ] || [ "$m" = gpu-shared ]; } || continue
+        else
+            [[ $l == *"$text"* ]] || continue
+        fi
+        n=$((n + 1))
+        if [ "$st" = waits ]; then echo "lock.sh: rerun: pid $p ($m) '$l' waits: nothing runs to rerun; it builds its tree as it is when it starts"; continue; fi
+        if ! restartable "$p" "$m" "$inn" "$cw"; then echo "lock.sh: rerun refused: pid $p ($m) '$l' $why; left as it is" >&2; bad=1; continue; fi
+        if ! job_tree "$p"; then echo "lock.sh: rerun refused: pid $p ($m) '$l': $jterr; left running" >&2; bad=1; continue; fi
+        jtree[$p]=$jt jlab[$p]=$l jcmd[$p]=$jc jat2[$p]=$jat
+        cands+=("$p")
+        case " ${trees[*]-} " in *" $jt "*) ;; *) trees+=("$jt") ;; esac
+    done < <(req_scan)
+    if [ "$n" = 0 ]; then
+        if [ -n "$all" ]; then echo "lock.sh: rerun --all: no build or test runs"; return 0; fi
+        echo "lock.sh: rerun '$text' matches no request's label; the requests: $(req_scan | awk '{ l = $0; for (i = 1; i <= 6; i++) sub(/^[^ ]+ /, "", l); printf "%s'"'"'%s'"'"' (pid %s, %s)", (NR > 1 ? ", " : ""), l, $1, $2 } END { if (!NR) printf "none" }')" >&2
+        return 2
+    fi
+    for t in "${trees[@]-}"; do
+        [ -n "$t" ] || continue
+        group=(); for p in "${cands[@]}"; do [ "${jtree[$p]}" = "$t" ] && group+=("$p"); done
+        why=
+        for q in "${running[@]-}"; do
+            [ -n "$q" ] || continue
+            case " ${group[*]} " in *" $q "*) continue ;; esac
+            if job_tree "$q" && [ "$jt" = "$t" ]; then why="pid $q ('$(label "$q")') runs in the same tree and is not rerun with it"; break; fi
+        done
+        [ -n "$why" ] || tree_plan "$t" || :
+        if [ -z "$why" ]; then
+            excl="$(ancestors $$)"
+            for g in "${group[@]}"; do excl="$excl $(ancestors "$g") $(proc_tree "$g" | cut -d' ' -f1 | paste -sd' ')"; done
+            writers "$t" $excl || why="a process outside the job writes in $t: $wr"
+        fi
+        if [ -n "$why" ]; then
+            for g in "${group[@]}"; do echo "lock.sh: rerun refused: pid $g '${jlab[$g]}': $why; left running" >&2; done
+            bad=1; continue
+        fi
+        if [ -n "$dry" ]; then
+            for g in "${group[@]}"; do
+                echo "lock.sh: rerun --dry-run: would rebase $branch in $t from ${old:0:12} onto $ref (${refsha:0:12}) and rerun pid $g '${jlab[$g]}'"
+            done
+            continue
+        fi
+        stopped=()
+        for g in "${group[@]}"; do
+            put_restart "$g" stop
+            if cmd_of "$g"; then stopped+=("$g")
+            else put_restart "$g" cancel; echo "lock.sh: rerun: pid $g '${jlab[$g]}' ended before it was stopped: not rerun"; fi
+        done
+        [ "${#stopped[@]}" -gt 0 ] || continue
+        for g in "${stopped[@]}"; do stop_tree "${jcmd[$g]}" || why="pids $left outlived a KILL"; done
+        # the tree again, now that nothing of the jobs runs in it
+        if [ -z "$why" ]; then
+            cur=$(gitc -C "$t" symbolic-ref -q --short HEAD)
+            if [ "$cur" != "$branch" ] || [ "$(gitc -C "$t" rev-parse HEAD)" != "$old" ]; then why="$t moved to ${cur:-a detached HEAD} at $(gitc -C "$t" rev-parse --short HEAD) meanwhile"
+            elif [ -n "$(gitc -C "$t" status --porcelain --untracked-files=no)" ]; then why="$t has uncommitted changes now"
+            else excl="$(ancestors $$)"; for g in "${stopped[@]}"; do excl="$excl $(ancestors "$g")"; done
+                writers "$t" $excl || why="a process writes in $t now: $wr"; fi
+        fi
+        state=go
+        if [ -n "$why" ]; then
+            note="lock.sh rerun: not rebased ($why); reran $branch at ${old:0:12} as it was (requested by $who)"
+        elif out=$(gitc -C "$t" -c user.name="${rident[0]}" -c user.email="${rident[1]}" -c commit.gpgsign=false \
+                rebase --quiet --no-autostash --no-update-refs --no-autosquash "$refsha" 2>&1) &&
+             [ "$(gitc -C "$t" symbolic-ref -q --short HEAD)" = "$branch" ] && gitc -C "$t" merge-base --is-ancestor "$refsha" HEAD; then
+            note="lock.sh rerun: rebased $branch from ${old:0:12} onto $ref ${refsha:0:12} and reran (requested by $who)"
+        else
+            gd=$(gitc -C "$t" rev-parse --absolute-git-dir)
+            if [ -e "$gd/rebase-merge" ] || [ -e "$gd/rebase-apply" ]; then gitc -C "$t" rebase --abort > /dev/null 2>&1; fi
+            if [ "$(gitc -C "$t" symbolic-ref -q --short HEAD)" = "$branch" ] && [ "$(gitc -C "$t" rev-parse HEAD)" = "$old" ] &&
+               [ ! -e "$gd/rebase-merge" ] && [ ! -e "$gd/rebase-apply" ]; then
+                note="lock.sh rerun: the rebase of $branch onto $ref ${refsha:0:12} failed (${out%%$'\n'*}) and was undone; reran $branch at ${old:0:12} as it was (requested by $who)"
+            else
+                state=fail
+                note="lock.sh rerun: the rebase of $branch onto $ref ${refsha:0:12} failed (${out%%$'\n'*}) and could not be undone: $t needs a person; the command did not run again (requested by $who)"
+            fi
+        fi
+        for g in "${stopped[@]}"; do
+            started "$g"
+            if [ -z "$since" ]; then echo "lock.sh: rerun: pid $g '${jlab[$g]}' ended while its tree was rebased: nothing reran" >&2; bad=1; continue; fi
+            put_restart "$g" "$state" "$note"
+            echo "lock.sh: rerun: pid $g '${jlab[$g]}', stopped after $(span_us "${jat2[$g]}"): ${note#lock.sh rerun: }"
+            [ "$state" = go ] || bad=1
+        done
+    done
+    return "$bad"
+}
+
+urgent_waiter() { # in uw the label of an urgent request that waits for a build slot, empty when none does
+    local f p k l s state rest
+    uw=
+    for f in "$P"/*.slot; do
+        p=${f##*/}; p=${p%%.*}
+        read -r k l s state rest 2> /dev/null < "$f" || continue
+        case $state in waits|yields) ;; *) continue ;; esac
+        started "$p"; [ "$since" = "$s" ] || continue
+        prank "$p" "$l"; [ "$r" = 4 ] || continue
+        read -r uw 2> /dev/null < "$WHO/$p" && return 0
+    done
+    return 1
+}
+requeue_one() { # PID LABEL FOR: stops request PID's command and puts it back in the queue, in its place, for FOR (what
+    # it makes way for); 0 when it did, said
+    local note
+    cmd_of "$1" || return 1
+    put_restart "$1" stop
+    if ! cmd_of "$1"; then put_restart "$1" cancel; echo "lock.sh: requeue: pid $1 '$2' ended before it was stopped: not requeued"; return 1; fi
+    note="lock.sh requeue: stopped after $(span_us "$jat") for $3, rerun"
+    stop_tree "$jc" || echo "lock.sh: requeue: pids $left of pid $1 '$2' outlived a KILL" >&2
+    put_restart "$1" requeue "$note"
+    echo "lock.sh: requeued: pid $1 '$2', stopped after $(span_us "$jat") for $3: it waits in its place and runs again"
+}
+requeue_cmd() { # TEXT...: the running builds and tests whose label contains TEXT stopped and put back in the queue, each
+    # in its place, so that an urgent request gets their slot; 2 when TEXT names nothing, 1 when one was refused
+    local text="$*" p st m lv inn cw l n=0 bad=0 forwhat
+    [ -n "$text" ] || { echo "lock.sh: requeue takes the text of a label: the running builds and tests whose label contains it go back to the queue" >&2; return 2; }
+    started $$; mys=$since
+    if urgent_waiter; then forwhat="'$uw'"; else forwhat="$(asker) (no urgent request waited for a slot)"; fi
+    while read -r p st m lv inn cw l; do
+        [[ $l == *"$text"* ]] || continue
+        n=$((n + 1))
+        if [ "$st" = waits ]; then echo "lock.sh: requeue: pid $p ($m) '$l' waits already: left in its place"; continue; fi
+        if ! restartable "$p" "$m" "$inn" "$cw"; then echo "lock.sh: requeue refused: pid $p ($m) '$l' $why; left as it is" >&2; bad=1; continue; fi
+        requeue_one "$p" "$l" "$forwhat" || bad=1
+    done < <(req_scan)
+    if [ "$n" = 0 ]; then
+        echo "lock.sh: requeue '$text' matches no request's label; the requests: $(req_scan | awk '{ l = $0; for (i = 1; i <= 6; i++) sub(/^[^ ]+ /, "", l); printf "%s'"'"'%s'"'"' (pid %s, %s)", (NR > 1 ? ", " : ""), l, $1, $2 } END { if (!NR) printf "none" }')" >&2
+        return 2
+    fi
+    return "$bad"
+}
+
 status() {
     local f b l
     date +%H:%M:%S
@@ -1467,7 +1877,8 @@ CPUK=$(key "$CPU") || exit 2
 GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
-slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc=
+slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
+notes=()
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
     case $mode in
@@ -1530,7 +1941,9 @@ case $mode in
         waits_given || exit 2
         level=$(choose_level "$@") || exit 2
         rank "$level"; mine=$r
-        register pause "$@" ;;
+        # builds and tests can be stopped and run again from outside (lock.sh rerun, requeue); a game, a measurement
+        # and a timed GPU run never are
+        case $mode in build|gpu-shared) register pause,rerun "$@" ;; *) register pause "$@" ;; esac ;;
     hold) # --pid PID: the process to hold the lock for, and when it started, so its pid taken by another ends it too
         [ $# -eq 2 ] && [ "$1" = --pid ] && [ -n "$2" ] && [ -z "${2//[0-9]/}" ] || usage
         hpid=$2; started "$hpid"; hsince=$since
@@ -1568,8 +1981,14 @@ case $mode in
         # the command holds the slot with this script, and _lane or _cmd closes it before the command runs
         watch_on=1
         slot_take
-        # paused before its lock: the slot goes back, and it waits in its place (slot_at kept) until resumed
-        until build_go "$@"; do slot_drop; pause_wait; slot_take; done
+        while :; do
+            # paused before its lock: the slot goes back, and it waits in its place (slot_at kept) until resumed
+            until build_go "$@"; do slot_drop; pause_wait; slot_take; done
+            restart_after; rc=$?
+            [ "$rc" = 1 ] && break
+            [ "$rc" = 2 ] && { slot_drop; slot_take; } # requeued: the slot to the urgent one, then its turn again
+        done
+        say_notes
         exit "$brc" ;;
     _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
         slot_close
@@ -1599,14 +2018,26 @@ case $mode in
     # The GPU half is a second lock.sh under the shared CPU lock, so that it gives way on the GPU lock as well
     gpu|gpu-shared)
         if [ "$mode" = gpu ]; then gpu_then_cpu exclusive; else gpu_then_cpu shared; fi
-        # This process holds both locks: a signal goes on to the command, and the GPU stays locked until it ends.
-        # The slot stays with this process, never with the command
-        if [ "$mode" = gpu-shared ] && [ -n "$BC" ]; then
-            cpu_holders
-            nice19
-            pin=("${nice19[@]}"); [ "$hx" = 1 ] && pin=(taskset -c "$BC" "${nice19[@]}")
-            run_fwd "${pin[@]}" "$@"
-        else run_fwd "$@"; fi ;;
+        while :; do
+            # This process holds both locks: a signal goes on to the command, and the GPU stays locked until it ends.
+            # The slot stays with this process, never with the command
+            if [ "$mode" = gpu-shared ] && [ -n "$BC" ]; then
+                cpu_holders
+                nice19
+                pin=("${nice19[@]}"); [ "$hx" = 1 ] && pin=(taskset -c "$BC" "${nice19[@]}")
+                run_fwd "${pin[@]}" "$@"
+            else run_fwd "$@"; fi
+            brc=$?
+            [ "$mode" = gpu-shared ] || break
+            restart_after; rc=$?
+            [ "$rc" = 1 ] && break
+            if [ "$rc" = 2 ]; then # requeued: every lock back, then asked again in its place
+                flock -u 9; flock -u 8 2> /dev/null; rm -f "$P/$$.cpu"; slot_drop
+                gpu_then_cpu shared
+            fi
+        done
+        say_notes
+        exit "$brc" ;;
     # _gpu and _gpus: the GPU half of gpu and gpu-shared as a lock.sh from before 2026-11-18 asks for it, under the CPU
     # lock it took first; kept while requests of that version still run
     _gpu)
@@ -1676,6 +2107,8 @@ case $mode in
     line)    line ;;
     slots)   [ $# -le 1 ] || usage; slots_set "$@" ;;
     speedup) speedup_cmd "$@" ;;
+    rerun)   rerun_cmd "$@" ;;
+    requeue) requeue_cmd "$@" ;;
     pause)   pause_cmd "$@" ;;
     resume)  resume_cmd "$@" ;;
     watch)   while :; do clear; status; sleep 2; done ;;
