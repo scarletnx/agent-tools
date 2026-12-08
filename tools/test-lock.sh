@@ -12,7 +12,7 @@ set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
-    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER
+    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
 export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
@@ -1961,13 +1961,78 @@ case_preempt() { # an urgent build with no slot for LOCK_PREEMPT_AFTER sends one
     touch "$T/o.go"; wait
 }
 
+case_stage() { # LOCK_STAGE=final (DraVee, 2026-12-08): the last check before Ready ranks urgent while it waits, ahead of a
+    # high build that asked first, status tags it "(final)", it sends no holder back past LOCK_PREEMPT_AFTER (a
+    # speed-up would), and any other value is refused with it
+    local out rc
+    out=$(LOCK_STAGE=soon lk build true 2>&1); rc=$?
+    check "stage: LOCK_STAGE=soon is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -q \"LOCK_STAGE='soon' is not a stage\" <<< \"\$out\""
+    out=$(LOCK_STAGE= lk build true 2>&1); rc=$?
+    check "stage: empty, the request runs as before (exit $rc): $out" "[ $rc = 0 ] && [ -z \"\$out\" ]"
+    export LOCK_BUILD_SLOTS=1 LOCK_PREEMPT_AFTER=0.02 # 1.2 s
+    LOCK_LABEL="the holder" lk build sh -c "echo run >> '$T/h.runs'; $(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_PRIORITY=high LOCK_LABEL="the high build" lk build sh -c "$(stamp hi)" &
+    wait_for "in_line 'the high build'"
+    LOCK_STAGE=final LOCK_LABEL="the final check" lk build sh -c "$(stamp fc)" 2> "$T/fc.err" &
+    wait_for "in_line 'the final check'"
+    seen_all status '^  waits +slot +urgent +pid [0-9]+ +the final check \(final\)$' \
+        '^  yields +slot +high +pid [0-9]+ +the high build$'
+    rc=$?
+    check "stage: status lists the final check urgent and 1st in line, tagged (final), the high one behind" "[ $rc = 0 ]"
+    sleep 3 # more than LOCK_PREEMPT_AFTER, with the final check first in line all along
+    check "stage: no holder was sent back to the queue: the holder still runs, the final check has not" \
+        "runs_are h 1 && [ ! -e '$T/h.end' ] && [ ! -e '$T/fc' ] && ! lk status | grep -q 'preempted at'"
+    go h; wait
+    check "stage: the final check ran before the high build that asked first" "before fc hi"
+    check "stage: the final check printed nothing of it" "[ ! -s '$T/fc.err' ]"
+}
+
+case_age() { # LOCK_AGE_STEP (minutes, 45 unset, 0 off): a waiting request rises one level per step waited, to high at
+    # most, tagged "(aged from LEVEL)", so a low build that waited goes before a medium one that asked later; once its
+    # command runs it is at its own level again, its why mark gone; a value that is no number of minutes is refused
+    local out rc p
+    out=$(LOCK_AGE_STEP=soon lk build true 2>&1); rc=$?
+    check "age: LOCK_AGE_STEP=soon is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -q \"LOCK_AGE_STEP='soon' is not a number of minutes\" <<< \"\$out\""
+    export LOCK_BUILD_SLOTS=1 LOCK_AGE_STEP=0.02 # 1.2 s a level
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_PRIORITY=low LOCK_LABEL="the old low build" lk build sh -c "$(hold_until lo)" &
+    wait_for "in_line 'the old low build'"
+    seen status '^  waits +slot +high +pid [0-9]+ +the old low build \(aged from low\)$'; rc=$?
+    check "age: two steps waited, the low build ranks high, tagged (aged from low)" "[ $rc = 0 ]"
+    p=$(pid_of 'the old low build')
+    sleep 2.5 # two steps more
+    check "age: never past high" "[ \"\$(cat '$T/prio/$p')\" = high ]"
+    LOCK_LABEL="the new medium build" lk build sh -c "$(stamp me)" &
+    wait_for "in_line 'the new medium build'"
+    go h
+    wait_for "[ -e '$T/lo' ]"
+    check "age: the old low build ran before the medium one that asked later" "[ ! -e '$T/me' ]"
+    wait_for "[ \"\$(cat '$T/prio/$p' 2> /dev/null)\" = low ] && [ ! -e '$T/prio/$p.why' ]"; rc=$?
+    check "age: once its command runs it is low again, its why mark gone" "[ $rc = 0 ]"
+    go lo; wait
+    export LOCK_AGE_STEP=0
+    LOCK_LABEL="holder two" lk build sh -c "$(hold_until h2)" &
+    wait_for "[ -e '$T/h2' ]"
+    LOCK_PRIORITY=low LOCK_LABEL="the unaged low build" lk build true &
+    wait_for "in_line 'the unaged low build'"
+    p=$(pid_of 'the unaged low build')
+    sleep 2.5
+    check "age: LOCK_AGE_STEP=0 leaves a waiting low build low, with no why mark" \
+        "[ \"\$(cat '$T/prio/$p')\" = low ] && [ ! -e '$T/prio/$p.why' ]"
+    go h2; wait
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt"
+    requeue slots_auto elastic preempt stage age"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
