@@ -7870,10 +7870,52 @@ def _format_local_unread(items, name):
     )
 
 
+def _is_agy_subagent(payload, environ=None, proc=Path('/proc'), parent=None):
+    """True when an agy lifecycle hook fired inside a child subagent rather than the root interactive session"""
+    if not isinstance(payload, dict):
+        return False
+    if payload.get('parentConversationId'):
+        return True
+    env = os.environ if environ is None else environ
+    meta_raw = env.get('ANTIGRAVITY_SOURCE_METADATA')
+    if meta_raw:
+        try:
+            meta = json.loads(meta_raw)
+        except ValueError:
+            meta = None
+        if isinstance(meta, dict):
+            root = meta.get('rootConversationId')
+            cid = meta.get('conversationId') or payload.get('conversationId')
+            if isinstance(root, str) and root and isinstance(cid, str) and cid and root != cid:
+                return True
+    cid = payload.get('conversationId')
+    if isinstance(cid, str) and cid:
+        config = env.get('AGY_CONFIG_DIR') or str(Path.home() / '.gemini' / 'antigravity-cli')
+        usage = Path(config) / 'usage'
+        if not (usage / f'statusline-{cid}.json').exists():
+            try:
+                data = json.loads((usage / 'statusline.json').read_text(encoding='utf-8'))
+            except (OSError, ValueError):
+                data = None
+            if isinstance(data, dict):
+                root = data.get('conversation_id') or data.get('session_id')
+                agy_pid = data.get('agy_pid')
+                if isinstance(root, str) and root and root != cid and isinstance(agy_pid, int):
+                    try:
+                        pids = ancestors(os.getppid() if parent is None else parent, proc)
+                    except OSError:
+                        pids = []
+                    if agy_pid in pids:
+                        return True
+    return False
+
+
 def hook_answer(identity, payload, environ=None, proc=Path('/proc'), parent=None, timeout=HOOK_TIMEOUT):
     """build a strict protojson camelCase hook response dict for agy lifecycle hooks (SessionStart, PreInvocation,
     Stop); always returns a valid dict and fails open on any missing server or socket error"""
     if not isinstance(payload, dict):
+        return {}
+    if _is_agy_subagent(payload, environ=environ, proc=proc, parent=parent):
         return {}
     event = payload.get('hookEventName')
     if event not in ('SessionStart', 'PreInvocation', 'Stop'):
