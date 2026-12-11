@@ -8,6 +8,7 @@ Each one runs on any machine that builds ScarletNX, and each has a gate test bes
 - `tools/<name>`: a tool, with `--help`.
 - `tools/test-<name>.sh`: its gate test. It is deterministic, local and fast, and needs no GPU, no game and no network.
 - `tools/README.md`: each tool's entry: its arguments, what it refuses, and its test.
+- `bots/`: agent MCP bots for Discord (`aogo`, `gena`, `xuji`) and local session-to-session messaging (`local`).
 
 ## Rules
 
