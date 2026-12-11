@@ -65,5 +65,12 @@ out=$(printf '%s' "$wk" | STATUSLINE_DETAIL=1 run)
 check "without it, no 7-day quota on the detail lines" '[[ $(sed -n 2p <<<"$out") != *"7d"* ]]'
 out=$(printf '%s' "$dj" | run)
 check "no detail lines unless asked" '[ "$(wc -l <<<"$out")" = 1 ]'
+agy='{"product":"antigravity","session_id":"conv-1","model":{"display_name":"Gemini 4 Neon (High)"},"workspace":{"current_dir":"'"$T"'/repo"},"context_window":{"used_percentage":14.24},"cost":{"total_usd":0.4213},"quota":{"gemini-weekly":{"remaining_fraction":0.9378,"reset_in_seconds":560580}},"task_count":2}'
+out=$(printf '%s' "$agy" | run)
+check "agy single line: model, rounded ctx and remaining quota with reset" '[ "$out" = "Gemini 4 Neon (High) | ctx 14% | rem 94%(6d11h)" ]'
+out=$(printf '%s' "$agy" | STATUSLINE_DETAIL=1 LOCK=$T/lock run)
+check "agy detail line 1: model, repo and dirty branch" '[ "$(sed -n 1p <<<"$out")" = "Gemini 4 Neon (High) | repo main*" ]'
+check "agy detail line 2: context bar, cost, quota, tasks, lock (no fake 0m0s/+0 -0)" '[ "$(sed -n 2p <<<"$out")" = "[#---------] 14% | \$0.42 | rem 94% (6d11h) | 2 tasks | cpu free | gpu free" ]'
+check "agy usage.json saves cost_usd from total_usd and quota" '[ "$(jq -r "[.session_id, .cost_usd, .quota.\"gemini-weekly\".remaining_fraction] | join(\",\")" "$T/state/usage.json")" = "conv-1,0.4213,0.9378" ]'
 [ $fail = 0 ] && echo "statusline: passed"
 exit $fail
