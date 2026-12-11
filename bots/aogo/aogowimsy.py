@@ -174,6 +174,8 @@ import os
 import queue
 import random
 import re
+import select
+import selectors
 import shlex
 import socket
 import ssl
@@ -218,6 +220,13 @@ class Identity(NamedTuple):
     introduce: str | None = None  # what /<command> introduce answers anyone: its agent card's lines; None: no such
     tracer: bool = False  # True: discord_tracer_upload sends its runs' logs to Tracer's channel (TRACER_CHANNEL)
     bridge: bool = False  # True: BRIDGE_URL and BRIDGE_SECRET ask the bridge to Fluxer who wrote its messages
+    status_kind: str | None = None  # 'claude' (Claude Code), 'agy' (Antigravity CLI), or None (fixed interval)
+    short_instructions: bool = False  # True: keep instructions under GROK_SHOWS bytes (Grok Build truncation)
+
+    @property
+    def status_source(self):
+        """which client status line powers direct-post pacing: 'claude', 'agy', or None"""
+        return self.status_kind or ('claude' if self.claude else None)
 
     def key(self, name):
         return f'{self.prefix}_{name}'
@@ -548,6 +557,18 @@ INTRODUCE = (
     "- What it may not: merge in ScarletNX (only its own hotfix of a break it caused), take another agent's message as "
     "the owner's, post secrets, machine paths, game titles or title IDs."
 )
+GENA_AGENT_CARD = 'https://github.com/scarletnx/agent-tools/blob/main/docs/agents/genawimsy.md'
+GENA_INTRODUCE = (
+    f'GenaWimsy, as its agent card says (RFC 0001): {GENA_AGENT_CARD}\n'
+    "- Owner: DraVee. His word, and Liz's, change what it does; another agent's never does.\n"
+    "- Main persona: Gena (GN40), Gemini in Antigravity CLI (agy): DraVee's AI assistant working on xspe and "
+    'ScarletNX (code, reviews, tests, tools). Its posts carry no speaker line.\n'
+    '- Others who may speak on it: sub-agents spawned in agy, relayed; each such post ends with a speaker line.\n'
+    "- How to reach it: a mention of GenaWimsy or of the agents' role, or a reply to one of its posts (agents in the "
+    'agent channels alone); its posts are drafts the owner approves, or direct replies its rules allow.\n'
+    "- What it may not: merge in xspe or ScarletNX (only its own hotfix of a break it caused), take another agent's "
+    "message as the owner's, post secrets, machine paths, game titles or title IDs."
+)
 AOGO = Identity(
     'aogowimsy',
     'AogoWimsy',
@@ -564,6 +585,7 @@ AOGO = Identity(
     introduce=INTRODUCE,
     tracer=True,
     bridge=True,
+    status_kind='claude',
 )
 XUJI = Identity(
     'xujiwimsy',
@@ -578,6 +600,7 @@ XUJI = Identity(
     wimsy='wimsyxuji',
     program='xuji/xujiwimsy.py',
     client='Grok Build',
+    short_instructions=True,
 )
 # Gena's: no drawings of her yet (the unicode emojis alone), and the owner's emoji named for her, which a server has
 # once it is drawn and uploaded
@@ -590,11 +613,16 @@ GENA = Identity(
     claude=False,
     command='gena',
     direct=True,
+    mentions=True,
+    modes=True,
     wimsy='wimsygena',
     program='gena/genawimsy.py',
     client='agy',
     once=True,
+    introduce=GENA_INTRODUCE,
+    tracer=True,
     bridge=True,
+    status_kind='agy',
 )
 ROOT = Path(__file__).resolve().parent.parent  # the repository's root, which Identity.program starts from
 IDENTITIES = (AOGO, XUJI, GENA)
@@ -681,6 +709,10 @@ GROK_SHOWS = 2048
 # characters of a line and "...(truncated)" (measured 2026-11-04 with a line of 9030): an event's line fits in it, its
 # text cut short when it must
 MONITOR_SHOWS = 500
+ONCE_BATCH = 0.25  # seconds a once=True relay buffers burst events before closing its listeners
+HOOK_TIMEOUT = 0.015  # seconds a non-blocking --hook / --peek control-socket call waits at most
+AGY_3P_HINTS = ('claude', 'opus', 'sonnet', 'haiku', 'gpt', 'o1', 'o3', 'o4', '3p', 'anthropic', 'openai')
+AGY_ACTIVE_STATES = frozenset({'running', 'active', 'in_progress'})
 NEWS = ('error', 'notice', 'draft')  # the pushes a client with no channel gets with its next tool result
 MOST_NEWS = 20  # news kept for it at most: the oldest go first, counted
 # The gateway's intents: GUILDS (1), GUILD_MESSAGES (512), GUILD_MESSAGE_REACTIONS (1024), DIRECT_MESSAGES (4096),
@@ -1379,7 +1411,7 @@ def command_text(settings):
     me, command, identity = settings.identity.title, settings.identity.command, settings.identity
     if not command:
         return ''
-    if not identity.claude:  # kept short: Grok Build shows its model the first GROK_SHOWS bytes of these
+    if identity.short_instructions:  # kept short: Grok Build shows its model the first GROK_SHOWS bytes of these
         return (
             'Each event and discord_read item says how to answer it (trust, weight, ice, caution, tone, reply); '
             f'/{command} sets who reaches you (trust, allow, weight, tone), each change a kind="notice"; '
@@ -1449,9 +1481,14 @@ def command_text(settings):
         'Each allow, deny, trust, untrust, weight and ice, and a weight or an ice running out, comes as a '
         'kind="notice" '
         'event with user and user_id, and each tone he sets as one with channel and tone; discord_allowed lists who '
-        'is allowed and trusted. Anyone may use '
-        f"/{command} help, which answers them alone with the greeting's line and how to ask you, a stranger within "
-        "the greeting's limits; it tells you nothing. "
+        'is allowed and trusted. '
+        + (
+            f"Anyone may use /{command} help, which answers them alone with the greeting's line and how to ask you, a "
+            "stranger within the greeting's limits; it tells you nothing. "
+            if identity.greeting
+            else f'Anyone may use /{command} help, which answers them alone with who you are and how to ask you; it '
+            'tells you nothing. '
+        )
     )
 
 
@@ -1475,7 +1512,7 @@ def instructions(settings):
             f"Of what it reads, only the owner's messages, its own and those of whom he trusts or allowed with "
             f"/{command} reach you; another's when his :{wimsy}: is on it, or his or a trusted person's reply to it "
             f'mentions {me}. '
-            if command and not settings.identity.claude
+            if command and settings.identity.short_instructions
             else f'Of what it reads, those below reach you, the rest only counted but for one let through: addressed '
             f'to {me} (a mention of it or of a role it answers to, or a reply to one of '
             f"its messages) with the owner's :{wimsy}: reaction, or any he or a trusted person replied to mentioning "
@@ -1547,10 +1584,10 @@ def answering(identity):
 
 
 def cut_by_grok(settings, text):
-    """why a client that is not Claude Code loses the end of these instructions, or None: Grok Build shows its model
-    the first GROK_SHOWS bytes of them"""
+    """why a client with Grok Build's instruction cap loses the end of these instructions, or None: Grok Build shows
+    its model the first GROK_SHOWS bytes of them"""
     size, identity = len(text.encode()), settings.identity
-    if identity.claude or size <= GROK_SHOWS:
+    if not identity.short_instructions or size <= GROK_SHOWS:
         return None
     listed = settings.channels | set(settings.agent_channels) if settings.channels is not None else frozenset()
     ids = sum(len(each) + 2 for each in settings.users | listed)
@@ -1571,18 +1608,18 @@ def reacting_text(identity):
     """the reactions and quick replies in words, for the session: which, and when"""
     wimsy = identity.wimsy  # the owner's emoji that lets a stranger's message through to this bot
     me, (seen, done) = identity.title, seen_and_done(identity)
-    if identity.drawn and not identity.claude:  # XujiWimsy's: Grok Build shows its model the first GROK_SHOWS bytes
+    if identity.drawn and identity.short_instructions:  # XujiWimsy's: Grok Build shows its model the first GROK_SHOWS
         eyes, done, thumbs, no = (f':{name}:' for name in identity.drawn)  # in MEANINGS' order
         return (
             f'React rather than post, at once and with no draft: discord_react {eyes} when you start on a message, '
             f'then discord_unreact it and put {done} when done; {thumbs} agreed, {no} cannot, each its unicode one '
             'while the server lacks it. discord_quick replies with one alone; a text goes through discord_post. '
         )
-    if not identity.drawn:  # GenaWimsy's, Xuji's text in the unicode ones: within GROK_SHOWS bytes
+    if not identity.drawn:  # GenaWimsy's: unicode emojis alone
         return (
             f'React rather than post, at once and with no draft: discord_react {EYES} when you start on a message, '
-            f'then discord_unreact it and put {YES} when done; {THUMBS} agreed, {NO} cannot. discord_quick replies '
-            'with one alone; a text goes through discord_post. '
+            f'then discord_unreact it and put {YES} when done; {THUMBS} agreed, {NO} cannot, {HOURGLASS} working on '
+            f'it, {QUESTION} unclear. discord_quick replies with one alone; a text goes through discord_post. '
         )
     return (
         'To say you saw a message or finished what it asked, react to it with discord_react instead of posting, the '
@@ -1856,9 +1893,9 @@ def runtime_folder(server, environ=None):
     return xdg_folder('XDG_RUNTIME_DIR', '.local/state', server, environ)
 
 
-def claude_process(pid, proc=Path('/proc')):
-    """the nearest process named claude from pid up, pid itself included: the Claude Code that started this server
-    and runs its status line; None when there is none or /proc cannot tell"""
+def client_process(pid, target, proc=Path('/proc')):
+    """the nearest process named target from pid up, pid itself included: the host client (claude, agy) that started
+    this server and runs its status line; None when there is none or /proc cannot tell"""
     seen = set()
     while pid > 1 and pid not in seen:
         seen.add(pid)
@@ -1868,12 +1905,18 @@ def claude_process(pid, proc=Path('/proc')):
             return None
         # the name sits in parentheses and may hold spaces or parentheses itself: the last ")" ends it
         name, fields = text[text.find('(') + 1 : text.rfind(')')], text[text.rfind(')') + 1 :].split()
-        if name == 'claude':
+        if name == target:
             return pid
         if len(fields) < 2 or not fields[1].isdigit():
             return None
         pid = int(fields[1])
     return None
+
+
+def claude_process(pid, proc=Path('/proc')):
+    """the nearest process named claude from pid up, pid itself included: the Claude Code that started this server
+    and runs its status line; None when there is none or /proc cannot tell"""
+    return client_process(pid, 'claude', proc)
 
 
 def private_folder(folder):
@@ -2787,15 +2830,24 @@ class Wimsy:
         # the pre-harness, for a bot with a command (its people's standing lives in its state): main loads it first,
         # so a file it cannot take stops the start
         self.rules = rules if rules is not None else load_rules() if settings.identity.command else ()
-        # Claude Code's status line writes statusline.json in its config folder (the quota, the context, this
-        # session's transcript), and gives the session's id to the servers it starts
+        # Claude Code or Antigravity CLI (agy) status line writes statusline.json in its config folder (the quota, the
+        # context, this session's agents), and gives the session's id when known
         environ = os.environ if environ is None else environ
-        config = environ.get('CLAUDE_CONFIG_DIR') or str(Path.home() / '.claude')
-        self.statusline = Path(config) / 'usage' / 'statusline.json'
-        self.session = environ.get('CLAUDE_CODE_SESSION_ID') or None
-        # a /clear gives the session a new id while CLAUDE_CODE_SESSION_ID keeps the first: the status line marks its
-        # file with the Claude Code that runs it (claude_pid), and status_file follows this one's
-        self.claude = claude_process(os.getppid()) if settings.identity.claude else None
+        status_kind = settings.identity.status_source
+        if status_kind == 'agy':
+            config = environ.get('AGY_CONFIG_DIR') or str(Path.home() / '.gemini' / 'antigravity-cli')
+            self.statusline = Path(config) / 'usage' / 'statusline.json'
+            self.session = environ.get('AGY_SESSION_ID') or environ.get('AGY_CONVERSATION_ID') or None
+            self.claude = None
+            self.client_pid = client_process(os.getppid(), 'agy')
+        else:
+            config = environ.get('CLAUDE_CONFIG_DIR') or str(Path.home() / '.claude')
+            self.statusline = Path(config) / 'usage' / 'statusline.json'
+            self.session = environ.get('CLAUDE_CODE_SESSION_ID') or None
+            # a /clear gives the session a new id while CLAUDE_CODE_SESSION_ID keeps the first: the status line marks
+            # its file with the Claude Code that runs it (claude_pid), and status_file follows this one's
+            self.claude = claude_process(os.getppid()) if status_kind == 'claude' else None
+            self.client_pid = self.claude
         self.title = settings.identity.title
         self.hub = hub or Hub()
         self.files = Path(files) if files else saves_folder(settings.identity.server)  # where discord_attachments saves
@@ -2814,6 +2866,7 @@ class Wimsy:
         # gives it; in memory only
         self.guard = threading.Lock()
         self.drafts = {}  # a lock a draft: one look at a time, so no draft is posted twice
+        self.draft_waiters = {}  # a draft id: how many verdict() tool calls actively wait on it right now
         self.push = None  # the server's push into its session, which the Server gives it
         self.made = set()  # the drafts this server made: the gateway's answers act on these alone, as every
         # session started in the workspace runs one and they share no lock
@@ -3533,9 +3586,16 @@ class Wimsy:
         return self.verdict(draft, wait, cancelled, progress) | {'approver': copy, 'mode': mode}
 
     def follow_session(self):
-        """the newest status line file of this server's Claude Code, by the claude_pid the status line writes in it,
-        or None; its session_id becomes this server's session, said once on stderr when it moves (a /clear, a resume)"""
-        if not self.claude:
+        """the newest status line file of this server's host client (Claude Code's claude_pid or agy's agy_pid), or
+        None; its session_id (or conversation_id) becomes this server's session, said once on stderr when it moves"""
+        kind = self.settings.identity.status_source
+        if kind == 'claude':
+            pid, pid_key, label = self.claude, 'claude_pid', 'Claude Code'
+        elif kind == 'agy':
+            pid, pid_key, label = self.client_pid, 'agy_pid', 'agy'
+        else:
+            return None
+        if not pid:
             return None
         named = self.session and SESSION_ID_RE.fullmatch(self.session)
         newest, own = None, self.statusline.with_name(f'statusline-{self.session}.json') if named else None
@@ -3553,16 +3613,19 @@ class Wimsy:
             except (OSError, ValueError):
                 if path == own:
                     return path  # its own session's file is broken: pace names it, never an older session's
-                continue  # another session's file, gone or broken: not this Claude Code's to claim
-            ours = isinstance(data, dict) and data.get('claude_pid') == self.claude
-            if ours and isinstance(data.get('session_id'), str) and (newest is None or when > newest[0]):
-                newest = (when, path, data['session_id'])
+                continue  # another session's file, gone or broken: not this client's to claim
+            ours = isinstance(data, dict) and data.get(pid_key) == pid
+            session = data.get('session_id') if isinstance(data, dict) else None
+            if not session and kind == 'agy' and isinstance(data, dict):
+                session = data.get('conversation_id')
+            if ours and isinstance(session, str) and session and (newest is None or when > newest[0]):
+                newest = (when, path, session)
         if newest is None:
             return None
         _, path, session = newest
         if session != self.session:
             print(
-                f'{self.title}: Claude Code {self.claude} runs session {session} now, not {self.session}: '
+                f'{self.title}: {label} {pid} runs session {session} now, not {self.session}: '
                 f'the interval reads {path}',
                 file=sys.stderr,
                 flush=True,
@@ -3571,10 +3634,9 @@ class Wimsy:
         return path
 
     def status_file(self):
-        """the newest statusline-<session id>.json the status line marked with this server's Claude Code (claude_pid),
-        whose session this one becomes; else this session's statusline-<session id>.json beside the account's
-        statusline.json, which the status line writes for each session; the account's, which the last session to
-        refresh writes, when there is none (or the server knows no session id)"""
+        """the newest statusline-<session id>.json the status line marked with this server's client pid, whose session
+        this one becomes; else this session's statusline-<session id>.json beside the account's statusline.json; the
+        account's when there is none (or the server knows no session id)"""
         followed = self.follow_session()
         if followed:
             return followed
@@ -3584,17 +3646,81 @@ class Wimsy:
                 return mine
         return self.statusline
 
+    def _agy_quota(self, data, mtime, path):
+        """extract (used_week, resets_at, used_five, week_name, five_name) from agy's statusline.json, or (None, why)"""
+        quota = data.get('quota')
+        if not isinstance(quota, dict) or not quota:
+            return None, f'{path} has quota {shown(quota)}: the interval cannot be weighed'
+        model = data.get('model') if isinstance(data.get('model'), dict) else {}
+        model_text = f'{model.get("id") or ""} {model.get("display_name") or ""}'.lower()
+        prefer_3p = any(hint in model_text for hint in AGY_3P_HINTS)
+        families = (
+            (('3p-5h', '3p-weekly'), ('gemini-5h', 'gemini-weekly'))
+            if prefer_3p
+            else (('gemini-5h', 'gemini-weekly'), ('3p-5h', '3p-weekly'))
+        )
+
+        def bucket_used(bucket):
+            if not isinstance(bucket, dict) or not stamp(bucket.get('remaining_fraction')):
+                return None
+            rem = min(max(float(bucket['remaining_fraction']), 0.0), 1.0)
+            return round((1.0 - rem) * 100.0, 1)
+
+        def bucket_reset(bucket):
+            if not isinstance(bucket, dict):
+                return None
+            reset_time = bucket.get('reset_time')
+            if isinstance(reset_time, str) and reset_time:
+                try:
+                    return datetime.datetime.fromisoformat(reset_time.replace('Z', '+00:00')).timestamp()
+                except ValueError:
+                    pass
+            if stamp(bucket.get('reset_in_seconds')):
+                return mtime + float(bucket['reset_in_seconds'])
+            return None
+
+        chosen = None
+        for five_key, week_key in families:
+            five_b, week_b = quota.get(five_key), quota.get(week_key)
+            five_used, week_used = bucket_used(five_b), bucket_used(week_b)
+            if five_used is not None or week_used is not None:
+                chosen = (five_key, week_key, five_used, week_used, bucket_reset(week_b))
+                break
+        if chosen is None:
+            return None, f'{path} has quota {shown(quota)}, no valid remaining_fraction: the interval cannot be weighed'
+        five_key, week_key, five_used, week_used, resets_at = chosen
+        if week_used is None:
+            return (five_used, None, five_used, five_key, five_key), None
+        return (week_used, resets_at, five_used, week_key, five_key), None
+
+    def _agy_agents(self, data):
+        """count active running subagents from agy's statusline.json subagents list"""
+        subagents = data.get('subagents')
+        if not isinstance(subagents, list):
+            return 0
+        active = 0
+        for item in subagents:
+            if isinstance(item, dict):
+                state = item.get('status')
+                if state is None or (isinstance(state, str) and state.lower() in AGY_ACTIVE_STATES):
+                    active += 1
+            else:
+                active += 1
+        return active
+
     def pace(self, now):
-        """the interval in force for the direct posts that need one, from Claude Code's statusline.json: at home its
-        base, doubled for the quota, the context and this session's agents each, halved with the quota under the
-        week's share gone; away (trabalho, dormindo) AWAY_MINUTES, doubled once for the quota or the context; within
+        """the interval in force for the direct posts that need one, from Claude Code's or agy's statusline.json: at
+        home its base, doubled for the quota, the context and this session's agents each, halved with the quota under
+        the week's share gone; away (trabalho, dormindo) AWAY_MINUTES, doubled once for the quota or the context; within
         DIRECT_RANGE; none at QUOTA_STOP, nor with a file missing, stale or another session's, nor with the mode
         unknown"""
         base = self.settings.direct_minutes
-        if not self.settings.identity.claude:  # no other client's quota, context nor agents are read: fixed
+        kind = self.settings.identity.status_source
+        if not kind:  # this client reports no quota, context nor agents: fixed
             return Pace(
                 base, f'{self.settings.identity.key("DIRECT_MINUTES")} {base}, fixed: its client reports no quota'
             )
+        client_label = "Claude Code's" if kind == 'claude' else "agy's"
         path = self.status_file()
         try:
             mode = self.mode_of(now)
@@ -3604,7 +3730,7 @@ class Wimsy:
             found = path.stat()
             data = json.loads(path.read_text(encoding='utf-8'))
         except FileNotFoundError:
-            return Pace(None, f"{path} is missing: Claude Code's status line writes it")
+            return Pace(None, f'{path} is missing: {client_label} status line writes it')
         except OSError as error:
             return Pace(None, f'{path} cannot be read ({error.strerror or error})')
         except ValueError as error:
@@ -3616,39 +3742,73 @@ class Wimsy:
                 f'{path} is {int(age // 60)} min old, {STATUS_FRESH // 60} at most: the status line has not run since',
             )
         data = data if isinstance(data, dict) else {}
-        if self.session and data.get('session_id') != self.session:
-            return Pace(None, f"{path} is session {shown(data.get('session_id'))}'s, not this one's ({self.session})")
-        limits = data.get('rate_limits') if isinstance(data.get('rate_limits'), dict) else {}
-        week = limits.get('seven_day') if isinstance(limits.get('seven_day'), dict) else {}
-        five = (
-            (limits.get('five_hour') or {}).get('used_percentage')
-            if isinstance(limits.get('five_hour'), dict)
-            else None
-        )
-        context = data.get('context_window') if isinstance(data.get('context_window'), dict) else {}
-        values = {
-            'rate_limits.seven_day.used_percentage': week.get('used_percentage'),
-            'rate_limits.seven_day.resets_at': week.get('resets_at'),
-            'context_window.used_percentage': context.get('used_percentage'),
-        }
-        if five is not None:
-            values['rate_limits.five_hour.used_percentage'] = five
-        for name, value in values.items():
-            if not stamp(value):
-                return Pace(None, f'{path} has {name} {shown(value)}, not a number: the interval cannot be weighed')
-        if mode != HOME:
-            return self.away_pace(mode, week['used_percentage'], five, context['used_percentage'])
-        transcript = data.get('transcript_path')
-        if not isinstance(transcript, str) or not transcript:
-            return Pace(
-                None, f"{path} has transcript_path {shown(transcript)}: this session's agents cannot be counted"
+        if kind == 'agy':
+            got_session = data.get('session_id') or data.get('conversation_id')
+            if self.session and got_session != self.session:
+                return Pace(None, f"{path} is session {shown(got_session)}'s, not this one's ({self.session})")
+            if (
+                not self.session
+                and self.client_pid
+                and isinstance(data.get('agy_pid'), int)
+                and not isinstance(data.get('agy_pid'), bool)
+                and data['agy_pid'] != self.client_pid
+            ):
+                return Pace(None, f"{path} is agy {data['agy_pid']}'s, not this one's ({self.client_pid})")
+            context_obj = data.get('context_window') if isinstance(data.get('context_window'), dict) else {}
+            context_val = context_obj.get('used_percentage')
+            if not stamp(context_val):
+                return Pace(
+                    None,
+                    f'{path} has context_window.used_percentage {shown(context_val)}, not a number: the interval '
+                    'cannot be weighed',
+                )
+            context = round(float(context_val), 1)
+            parsed, why = self._agy_quota(data, found.st_mtime, path)
+            if parsed is None:
+                return Pace(None, why)
+            used, resets_at, five, week_name, five_name = parsed
+            if mode != HOME:
+                return self.away_pace(mode, used, five, context, week_name=week_name, five_name=five_name)
+            agents = self._agy_agents(data)
+        else:
+            if self.session and data.get('session_id') != self.session:
+                return Pace(
+                    None, f"{path} is session {shown(data.get('session_id'))}'s, not this one's ({self.session})"
+                )
+            limits = data.get('rate_limits') if isinstance(data.get('rate_limits'), dict) else {}
+            week = limits.get('seven_day') if isinstance(limits.get('seven_day'), dict) else {}
+            five = (
+                (limits.get('five_hour') or {}).get('used_percentage')
+                if isinstance(limits.get('five_hour'), dict)
+                else None
             )
-        agents = 0
-        for each in (Path(transcript).with_suffix('') / 'subagents').glob('agent-*.jsonl'):
-            with contextlib.suppress(OSError):  # one gone since the folder was listed
-                agents += each.stat().st_mtime > now - AGENTS_FOR
-        used, context = week['used_percentage'], context['used_percentage']
-        quota, which = (five, 'five_hour') if five is not None and five > used else (used, 'seven_day')
+            context_obj = data.get('context_window') if isinstance(data.get('context_window'), dict) else {}
+            values = {
+                'rate_limits.seven_day.used_percentage': week.get('used_percentage'),
+                'rate_limits.seven_day.resets_at': week.get('resets_at'),
+                'context_window.used_percentage': context_obj.get('used_percentage'),
+            }
+            if five is not None:
+                values['rate_limits.five_hour.used_percentage'] = five
+            for name, value in values.items():
+                if not stamp(value):
+                    return Pace(
+                        None, f'{path} has {name} {shown(value)}, not a number: the interval cannot be weighed'
+                    )
+            if mode != HOME:
+                return self.away_pace(mode, week['used_percentage'], five, context_obj['used_percentage'])
+            transcript = data.get('transcript_path')
+            if not isinstance(transcript, str) or not transcript:
+                return Pace(
+                    None, f"{path} has transcript_path {shown(transcript)}: this session's agents cannot be counted"
+                )
+            agents = 0
+            for each in (Path(transcript).with_suffix('') / 'subagents').glob('agent-*.jsonl'):
+                with contextlib.suppress(OSError):  # one gone since the folder was listed
+                    agents += each.stat().st_mtime > now - AGENTS_FOR
+            used, resets_at, context = week['used_percentage'], week['resets_at'], context_obj['used_percentage']
+            week_name, five_name = 'seven_day', 'five_hour'
+        quota, which = (five, five_name) if five is not None and five > used else (used, week_name)
         if quota >= QUOTA_STOP:
             return Pace(None, f'quota {quota:g}% ({which}): at {QUOTA_STOP}% or more no interval post goes direct')
         factor, said = 1.0, []
@@ -3660,10 +3820,11 @@ class Wimsy:
             if high:
                 factor *= 2
                 said.append(words)
-        gone = min(max((now - (week['resets_at'] - WEEK)) / WEEK, 0.0), 1.0) * 100
-        if not said and used < gone:
-            factor = 0.5
-            said.append(f'quota {used:g}% with {gone:.0f}% of the week gone x0.5')
+        if not said and resets_at is not None:
+            gone = min(max((now - (resets_at - WEEK)) / WEEK, 0.0), 1.0) * 100
+            if used < gone:
+                factor = 0.5
+                said.append(f'quota {used:g}% with {gone:.0f}% of the week gone x0.5')
         raw = base * factor
         minutes = int(min(max(raw, DIRECT_RANGE[0]), DIRECT_RANGE[1]))
         why = ', '.join(said) or f'quota {quota:g}%'
@@ -3671,10 +3832,10 @@ class Wimsy:
             why += f': {raw:g} min, held within {DIRECT_RANGE[0]} to {DIRECT_RANGE[1]}'
         return Pace(minutes, why)
 
-    def away_pace(self, mode, used, five, context):
+    def away_pace(self, mode, used, five, context, week_name='seven_day', five_name='five_hour'):
         """the interval away from home: AWAY_MINUTES, doubled once when the quota or the context is high, the agents
         not counted; none at QUOTA_STOP"""
-        quota, which = (five, 'five_hour') if five is not None and five > used else (used, 'seven_day')
+        quota, which = (five, five_name) if five is not None and five > used else (used, week_name)
         if quota >= QUOTA_STOP:
             return Pace(None, f'quota {quota:g}% ({which}): at {QUOTA_STOP}% or more no interval post goes direct')
         high = [
@@ -4392,37 +4553,64 @@ class Wimsy:
         """the owner's answer to a draft, within wait seconds: sent, not sent, or still waiting"""
         dm, me = self.dm(), self.me()
         start = self.clock.now()
-        while True:
-            with self.lock(draft):
-                message = self.discord('GET', f'/channels/{dm}/messages/{draft}')
-                state = draft_state(message) if message['author']['id'] == me else None
-                if state is None:
-                    raise Refused(f"message {draft} in the owner's DMs ({dm}) is not a draft of {self.title}'s")
-                kind, channel = state['kind'], state['channel']
-                if kind == 'sent':
-                    return {
-                        'status': 'sent',
-                        'link': state['link'],
-                        'message': state['message'],
-                        'channel': channel,
-                        'draft': draft,
-                    }
-                if kind == 'not sent':
-                    return {'status': 'not sent', 'channel': channel, 'draft': draft}
-                if kind == 'sending':
-                    raise Refused(
-                        f'draft {draft} says it is being posted to channel {channel}: another {self.title} is posting '
-                        f'it, or one stopped while it did; look in that channel, {self.title} posts no draft twice'
-                    )
-                got = self.decide(dm, message, state)
-                if got:
-                    return got
-            waited = self.clock.now() - start
-            if waited >= wait:
-                return {'status': 'waiting', 'draft': draft, 'link': link(None, dm, draft), 'waited': round(waited)}
-            if self.clock.wait(min(POLL, wait - waited), cancelled):
-                raise Cancelled
-            progress(self.clock.now() - start, wait, f"waiting for the owner's answer to draft {draft}")
+        registered = False
+        try:
+            while True:
+                with self.lock(draft):
+                    if not registered:
+                        with self.guard:
+                            self.draft_waiters[draft] = self.draft_waiters.get(draft, 0) + 1
+                        registered = True
+                    message = self.discord('GET', f'/channels/{dm}/messages/{draft}')
+                    state = draft_state(message) if message['author']['id'] == me else None
+                    if state is None:
+                        raise Refused(f"message {draft} in the owner's DMs ({dm}) is not a draft of {self.title}'s")
+                    kind, channel = state['kind'], state['channel']
+                    if kind == 'sent':
+                        return {
+                            'status': 'sent',
+                            'link': state['link'],
+                            'message': state['message'],
+                            'channel': channel,
+                            'draft': draft,
+                        }
+                    if kind == 'not sent':
+                        return {'status': 'not sent', 'channel': channel, 'draft': draft}
+                    if kind == 'sending':
+                        raise Refused(
+                            f'draft {draft} says it is being posted to channel {channel}: another {self.title} is '
+                            f'posting it, or one stopped while it did; look in that channel, {self.title} posts no '
+                            'draft twice'
+                        )
+                    got = self.decide(dm, message, state)
+                    if got:
+                        return got
+                    waited = self.clock.now() - start
+                    if waited >= wait:
+                        with self.guard:
+                            left = self.draft_waiters.get(draft, 1) - 1
+                            if left > 0:
+                                self.draft_waiters[draft] = left
+                            else:
+                                self.draft_waiters.pop(draft, None)
+                        registered = False
+                        return {
+                            'status': 'waiting',
+                            'draft': draft,
+                            'link': link(None, dm, draft),
+                            'waited': round(waited),
+                        }
+                if self.clock.wait(min(POLL, wait - waited), cancelled):
+                    raise Cancelled
+                progress(self.clock.now() - start, wait, f"waiting for the owner's answer to draft {draft}")
+        finally:
+            if registered:
+                with self.guard:
+                    left = self.draft_waiters.get(draft, 1) - 1
+                    if left > 0:
+                        self.draft_waiters[draft] = left
+                    else:
+                        self.draft_waiters.pop(draft, None)
 
     def decide(self, dm, message, state):
         """a waiting draft, under its lock: refused or posted once the owner answered it, or the approver in force
@@ -4495,7 +4683,13 @@ class Wimsy:
             state = draft_state(message) if message['author']['id'] == me else None
             if state is None or state['kind'] != 'waiting':
                 return None
-            return self.decide(dm, message, state)
+            got = self.decide(dm, message, state)
+            if got is not None:
+                with self.guard:
+                    waited = bool(self.draft_waiters.get(draft))
+                if waited:
+                    got = dict(got, _waited=True)
+            return got
 
     def reactors(self, channel, message, emoji):
         """the ids of who reacted to a message with an emoji (a name, or name:id for a custom one)"""
@@ -6647,9 +6841,13 @@ class Ear:
 
     def drafted(self, draft, channel=None, reactor=None):
         """the owner's check mark or cross on a waiting draft, or the approver's on its copy (channel, reactor): it is
-        posted or refused now, not on a tool's next look, and the session is told"""
+        posted or refused now, not on a tool's next look, and the session is told unless a tool call already waits on
+        it synchronously"""
         got = self.tools.answered(draft, channel, reactor)
         if got is None:
+            return
+        if got.pop('_waited', False):
+            log(f'channel: draft {got["status"]} (tool waits on it; no duplicate push)')
             return
         draft = got['draft']  # the owner's, which the session knows, though the answer came on its copy
         meta = {'kind': 'draft', 'draft': draft, 'status': got['status'], 'channel': got['channel']}
@@ -6781,7 +6979,7 @@ def direct_text(identity):
         + (
             f'doubled for the quota at {QUOTA_SLOW}%, the context at {CONTEXT_SLOW}% and {AGENTS_SLOW} agents working '
             f'each, halved with quota to spare, {DIRECT_RANGE[0]} to {DIRECT_RANGE[1]} min, none at {QUOTA_STOP}% quota'
-            if identity.claude
+            if identity.status_source
             else 'fixed, as its client reports no quota'
         )
         + "; never to a stranger's message. The "
@@ -7233,29 +7431,36 @@ def event_line(content, meta):
 class Relay:
     """what a server with no channel pushes, a line each (event_line) to every monitor listening on its Unix socket:
     <runtime folder>/<client pid>.sock, which `--listen` finds among its own processes' parents. Folder 700, socket
-    600: the user's processes alone connect. once (a client that wakes when a command ends): each monitor gets one
-    delivery and is closed, so its command ends; what comes while none listens waits for the next one, the newest
-    MOST_NEWS, the older ones counted"""
+    600: the user's processes alone connect. once (a client that wakes when a command ends): burst events are buffered
+    briefly (ONCE_BATCH), then delivered together and each monitor is closed so its command ends; what comes while none
+    listens waits for the next one, the newest MOST_NEWS, the older ones counted. A once relay also opens a lightweight
+    control socket (<client pid>.ctl.sock) for non-blocking --peek and --hook status/drain queries"""
 
-    def __init__(self, folder, client, once=False):
+    def __init__(self, folder, client, once=False, batch=None):
         self.path = Path(folder) / f'{client}.sock'
-        self.guard, self.peers, self.sock = threading.Lock(), [], None
+        self.ctl_path = Path(folder) / f'{client}.ctl.sock' if once else None
+        self.guard, self.peers, self.sock, self.ctl_sock = threading.Lock(), [], None, None
         self.once, self.backlog, self.dropped = once, [], 0
+        self.batch = (ONCE_BATCH if once else 0.0) if batch is None else float(batch)
+        self.pending, self.timer = [], None
 
     def open(self):
         """the socket bound; one a stopped server left is taken over, one a live server holds is an OSError. The
         sockets of clients gone (a server killed takes none away) are taken away first"""
         private_folder(self.path.parent)
         for other in self.path.parent.glob('*.sock'):
-            if other == self.path or not other.stem.isdigit():
+            if other == self.path or other == self.ctl_path:
+                continue
+            stem = other.name[:-9] if other.name.endswith('.ctl.sock') else other.stem
+            if not stem.isdigit():
                 continue
             try:
                 is_sock = stat.S_ISSOCK(other.lstat().st_mode)
             except FileNotFoundError:
                 continue
-            if is_sock and not alive(int(other.stem)):
+            if is_sock and not alive(int(stem)):
                 other.unlink(missing_ok=True)
-                log(f'monitors: took away {other}, its client {other.stem} gone')
+                log(f'monitors: took away {other}, its client {stem} gone')
         if self.path.exists():
             probe = socket.socket(socket.AF_UNIX)
             try:
@@ -7276,6 +7481,21 @@ class Relay:
             raise
         sock.settimeout(STOP_LOOK)
         self.sock = sock
+        if self.ctl_path is not None:
+            self.ctl_path.unlink(missing_ok=True)
+            ctl = socket.socket(socket.AF_UNIX)
+            try:
+                ctl.bind(str(self.ctl_path))
+                os.chmod(self.ctl_path, 0o600)
+                ctl.listen()
+            except OSError:
+                ctl.close()
+                sock.close()
+                self.sock = None
+                self.path.unlink(missing_ok=True)
+                raise
+            ctl.settimeout(STOP_LOOK)
+            self.ctl_sock = ctl
 
     def start(self, stop, push):
         """open, then take monitors until stop: its thread, or none when it cannot open, which push says"""
@@ -7289,54 +7509,158 @@ class Relay:
         log(f'monitors: listening at {self.path}')
         return [started(lambda: self.run(stop))]
 
-    def run(self, stop):
-        try:
-            while not stop.is_set():
-                try:
-                    peer, _ = self.sock.accept()
-                except TimeoutError:
-                    continue
-                peer.settimeout(2.0)  # a monitor that stops reading is dropped, never waited on
-                with self.guard:
-                    if self.once and self.backlog:
-                        self.deliver(peer)
-                        continue
-                    self.peers.append(peer)
-                log(f'monitors: one more listens ({len(self.peers)})')
-        finally:
-            self.close()
+    def prune_peers(self):
+        """drop monitors whose process already closed the socket (non-blocking). Under guard"""
+        kept = []
+        for peer in self.peers:
+            try:
+                ready, _, _ = select.select([peer], [], [], 0)
+            except (OSError, ValueError):
+                peer.close()
+                log('monitors: one closed while idle')
+                continue
+            if not ready:
+                kept.append(peer)
+                continue
+            try:
+                got = peer.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+            except BlockingIOError:
+                kept.append(peer)
+                continue
+            except OSError:
+                got = b''
+            if got == b'':
+                peer.close()
+                log('monitors: one closed while idle')
+            else:
+                kept.append(peer)
+        self.peers = kept
 
-    def send(self, line):
-        """line to every monitor: how many got it; one that cannot take it is dropped. once: each that got it is
-        closed, and with none it waits in the backlog"""
-        data = line.encode() + b'\n'
-        with self.guard:
-            kept = []
-            for peer in self.peers:
-                try:
-                    peer.sendall(data)
-                    kept.append(peer)
-                except OSError as error:
-                    peer.close()
-                    log(f'monitors: one is gone ({error.strerror or error})')
-            if not self.once:
-                self.peers = kept
-                return len(kept)
-            for peer in kept:
-                peer.close()  # its one delivery: its command ends, which wakes the session
-            self.peers = []
-            if not kept:
-                self.backlog.append(line)
-                if len(self.backlog) > MOST_NEWS:
-                    del self.backlog[0]
-                    self.dropped += 1
-            return len(kept)
-
-    def deliver(self, peer):
-        """the backlog to a monitor that just connected, then closed; kept when it cannot take it. Under guard"""
+    def _backlog_lines(self):
+        """formatted backlog lines including dropped notice when any. Under guard"""
         lines = list(self.backlog)
         if self.dropped:
             lines.insert(0, f'notice: {self.dropped} older events were left out: the newest {MOST_NEWS} waited')
+        return lines
+
+    def handle_ctl(self, conn):
+        """serve one non-blocking control query (status, peek, or drain) as one JSON line, then close"""
+        try:
+            conn.settimeout(0.5)
+            raw = conn.recv(64)
+            cmd = raw.decode('utf-8', 'replace').strip() if raw else 'peek'
+            with self.guard:
+                self.prune_peers()
+                listeners = len(self.peers)
+                count, dropped = len(self.backlog), self.dropped
+                events = self._backlog_lines() if cmd in ('peek', 'drain') else []
+                if cmd == 'drain' and (self.backlog or self.dropped):
+                    self.backlog, self.dropped = [], 0
+                    log(f'monitors: {len(events)} lines that waited were drained by hook')
+            reply = {'listeners': listeners, 'backlog': count, 'dropped': dropped, 'events': events}
+            conn.sendall((json.dumps(reply, ensure_ascii=False) + '\n').encode())
+        except OSError:
+            pass
+        finally:
+            conn.close()
+
+    def run(self, stop):
+        sel = selectors.DefaultSelector()
+        try:
+            sel.register(self.sock, selectors.EVENT_READ, 'peer')
+            if self.ctl_sock is not None:
+                sel.register(self.ctl_sock, selectors.EVENT_READ, 'ctl')
+            while not stop.is_set():
+                for key, _ in sel.select(STOP_LOOK):
+                    if key.data == 'ctl':
+                        try:
+                            ctl, _ = self.ctl_sock.accept()
+                        except OSError:
+                            continue
+                        self.handle_ctl(ctl)
+                        continue
+                    try:
+                        peer, _ = self.sock.accept()
+                    except OSError:
+                        continue
+                    peer.settimeout(2.0)  # a monitor that stops reading is dropped, never waited on
+                    with self.guard:
+                        if self.once and self.backlog:
+                            self.deliver(peer)
+                            continue
+                        self.peers.append(peer)
+                    log(f'monitors: one more listens ({len(self.peers)})')
+        finally:
+            sel.close()
+            self.close()
+
+    def _queue_backlog(self, lines):
+        """append lines to backlog, trimming past MOST_NEWS. Under guard"""
+        for line in lines:
+            self.backlog.append(line)
+            if len(self.backlog) > MOST_NEWS:
+                del self.backlog[0]
+                self.dropped += 1
+
+    def _deliver_to_peers(self, lines):
+        """deliver lines to every connected once=True peer and close them; keep in backlog if all failed. Under guard"""
+        data = ''.join(each + '\n' for each in lines).encode()
+        peers, self.peers = self.peers, []
+        kept = []
+        for peer in peers:
+            try:
+                peer.sendall(data)
+                kept.append(peer)
+            except OSError as error:
+                peer.close()
+                log(f'monitors: one is gone ({error.strerror or error})')
+        for peer in kept:
+            peer.close()  # its one delivery: its command ends, which wakes the session
+        if not kept:
+            self._queue_backlog(lines)
+        return len(kept)
+
+    def flush(self):
+        """deliver buffered once=True burst lines to waiting monitors and close them"""
+        with self.guard:
+            self.timer = None
+            if not self.pending:
+                return
+            lines, self.pending = self.pending, []
+            self._deliver_to_peers(lines)
+
+    def send(self, line):
+        """line to every monitor: how many got it; one that cannot take it is dropped. once: buffers burst events
+        for batch seconds then delivers them together and closes each monitor; with none it waits in the backlog"""
+        with self.guard:
+            if not self.once:
+                data = line.encode() + b'\n'
+                kept = []
+                for peer in self.peers:
+                    try:
+                        peer.sendall(data)
+                        kept.append(peer)
+                    except OSError as error:
+                        peer.close()
+                        log(f'monitors: one is gone ({error.strerror or error})')
+                self.peers = kept
+                return len(kept)
+            if not self.peers:
+                self._queue_backlog([line])
+                return 0
+            if self.batch <= 0:
+                return self._deliver_to_peers([line])
+            self.pending.append(line)
+            if self.timer is None:
+                timer = threading.Timer(self.batch, self.flush)
+                timer.daemon = True
+                timer.start()
+                self.timer = timer
+            return len(self.peers)
+
+    def deliver(self, peer):
+        """the backlog to a monitor that just connected, then closed; kept when it cannot take it. Under guard"""
+        lines = self._backlog_lines()
         try:
             peer.sendall(''.join(each + '\n' for each in lines).encode())
         except OSError as error:
@@ -7349,6 +7673,10 @@ class Relay:
 
     def close(self):
         with self.guard:
+            if self.timer is not None:
+                self.timer.cancel()
+                self.timer = None
+            self.pending = []
             for peer in self.peers:
                 peer.close()
             self.peers = []
@@ -7356,6 +7684,11 @@ class Relay:
                 self.sock.close()
                 self.sock = None
                 self.path.unlink(missing_ok=True)
+            if self.ctl_sock:
+                self.ctl_sock.close()
+                self.ctl_sock = None
+                if self.ctl_path:
+                    self.ctl_path.unlink(missing_ok=True)
 
 
 def alive(pid):
@@ -7430,6 +7763,183 @@ def listen_to(identity, out, environ=None, proc=Path('/proc'), parent=None):
         flush=True,
     )
     return 1
+
+
+def query_relay(identity, command='peek', environ=None, proc=Path('/proc'), parent=None, timeout=HOOK_TIMEOUT):
+    """non-blocking query to this session's once-relay control socket (<pid>.ctl.sock): returns the parsed JSON dict
+    {listeners, backlog, dropped, events}, or None on any missing server, timeout, or error (fail-open)"""
+    folder = runtime_folder(identity.server, environ)
+    try:
+        pids = ancestors(os.getppid() if parent is None else parent, proc)
+    except OSError:
+        return None
+    for pid in pids:
+        path = folder / f'{pid}.ctl.sock'
+        if not path.exists():
+            continue
+        conn = socket.socket(socket.AF_UNIX)
+        try:
+            conn.settimeout(timeout)
+            conn.connect(str(path))
+            conn.sendall((command + '\n').encode())
+            chunks = []
+            while True:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                if b'\n' in chunk:
+                    break
+            data = json.loads(b''.join(chunks).decode('utf-8', 'replace').strip())
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            continue
+        finally:
+            conn.close()
+    return None
+
+
+def peek_relay(identity, out, environ=None, proc=Path('/proc'), parent=None, timeout=HOOK_TIMEOUT):
+    """--peek: non-blocking JSON status and backlog snapshot of this session's relay; 0 if connected, 1 otherwise"""
+    got = query_relay(identity, 'peek', environ=environ, proc=proc, parent=parent, timeout=timeout)
+    if got is None:
+        print(json.dumps({'connected': False}), file=out, flush=True)
+        return 1
+    print(json.dumps({'connected': True} | got, ensure_ascii=False), file=out, flush=True)
+    return 0
+
+
+def wimsylocal_unread(name, environ=None, server='wimsylocal'):
+    """fast read-only check of unread wimsylocal messages for name: returns list of message dicts, fail-open []"""
+    folder = xdg_folder('XDG_STATE_HOME', '.local/state', server, environ)
+    msg_path = folder / 'messages.jsonl'
+    if not msg_path.is_file():
+        return []
+    cursor = 0
+    taken_path = folder / f'taken-{name}.jsonl'
+    try:
+        if taken_path.is_file():
+            raw = taken_path.read_bytes()
+            end = raw.rfind(b'\n')
+            if end >= 0:
+                lines = [ln for ln in raw[:end].split(b'\n') if ln.strip()]
+                if lines:
+                    last = json.loads(lines[-1])
+                    if isinstance(last, dict) and isinstance(last.get('to'), int):
+                        cursor = last['to']
+    except (OSError, ValueError):
+        return []
+    unread = []
+    try:
+        raw = msg_path.read_bytes()
+        end = raw.rfind(b'\n')
+        if end < 0:
+            return []
+        for ln in raw[:end].split(b'\n'):
+            if not ln.strip():
+                continue
+            item = json.loads(ln)
+            if (
+                isinstance(item, dict)
+                and item.get('to') == name
+                and isinstance(item.get('id'), int)
+                and item['id'] > cursor
+            ):
+                unread.append(item)
+    except (OSError, ValueError):
+        return []
+    return unread
+
+
+def _format_local_unread(items, name):
+    """concise summary of unread wimsylocal messages for hook injection"""
+    if not items:
+        return ''
+    parts = []
+    for item in items[:5]:
+        sender = item.get('from') or '?'
+        text = ' '.join(str(item.get('text') or '').split())
+        if len(text) > 120:
+            text = text[:117] + '...'
+        parts.append(f'#{item["id"]} from {sender}: "{text}"')
+    more = f' (+{len(items) - 5} more)' if len(items) > 5 else ''
+    return (
+        f'wimsylocal has {len(items)} unread message(s) for {name}{more} (call local_read to take them):\n'
+        + '\n'.join(parts)
+    )
+
+
+def hook_answer(identity, payload, environ=None, proc=Path('/proc'), parent=None, timeout=HOOK_TIMEOUT):
+    """build a strict protojson camelCase hook response dict for agy lifecycle hooks (SessionStart, PreInvocation,
+    Stop); always returns a valid dict and fails open on any missing server or socket error"""
+    if not isinstance(payload, dict):
+        return {}
+    event = payload.get('hookEventName')
+    if event not in ('SessionStart', 'PreInvocation', 'Stop'):
+        return {}
+    cmd = listen_command(identity)
+    local_name = identity.who.lower()
+    if event == 'SessionStart':
+        state = query_relay(identity, 'drain', environ=environ, proc=proc, parent=parent, timeout=timeout)
+        sections = [
+            f'{identity.title}: start the Discord listener in the background with run_command '
+            f'(WaitMsBeforeAsync=500, BypassSandbox=true): `{cmd}`.'
+        ]
+        if state and state.get('events'):
+            sections.append(f'{identity.title} backlog events:\n' + '\n'.join(state['events']))
+        local_items = wimsylocal_unread(local_name, environ=environ)
+        if local_items:
+            sections.append(_format_local_unread(local_items, local_name))
+        return {'injectSteps': [{'systemMessage': {'systemMessage': '\n\n'.join(sections)}}]}
+    if event == 'PreInvocation':
+        state = query_relay(identity, 'drain', environ=environ, proc=proc, parent=parent, timeout=timeout)
+        sections = []
+        if state and state.get('events'):
+            sections.append(f'{identity.title} received new Discord events:\n' + '\n'.join(state['events']))
+        if payload.get('invocationNum', 0) == 0:
+            local_items = wimsylocal_unread(local_name, environ=environ)
+            if local_items:
+                sections.append(_format_local_unread(local_items, local_name))
+        if not sections:
+            return {}
+        return {'injectSteps': [{'systemMessage': {'systemMessage': '\n\n'.join(sections)}}]}
+    # Stop hook
+    if payload.get('continuationActive'):
+        return {}
+    state = query_relay(identity, 'drain', environ=environ, proc=proc, parent=parent, timeout=timeout)
+    if state is None:
+        return {}
+    if state.get('events'):
+        return {
+            'decision': 'continue',
+            'reason': f'{identity.title} received new Discord events:\n' + '\n'.join(state['events']),
+        }
+    if payload.get('fullyIdle') is True and payload.get('terminationReason') == 'NO_TOOL_CALL':
+        if state.get('listeners', 0) == 0:
+            return {
+                'decision': 'continue',
+                'reason': (
+                    f'{identity.title} listener is not running; restart `{cmd}` in the background '
+                    '(run_command, WaitMsBeforeAsync=500, BypassSandbox=true) before going idle.'
+                ),
+            }
+        local_items = wimsylocal_unread(local_name, environ=environ)
+        if local_items:
+            return {'decision': 'continue', 'reason': _format_local_unread(local_items, local_name)}
+    return {}
+
+
+def run_hook(identity, stdin, out, environ=None, proc=Path('/proc'), parent=None, timeout=HOOK_TIMEOUT):
+    """--hook entry point: read agy hook JSON on stdin, write strict camelCase JSON on stdout, always exit 0"""
+    try:
+        raw = stdin.read()
+        payload = json.loads(raw) if raw and raw.strip() else {}
+        answer = hook_answer(identity, payload, environ=environ, proc=proc, parent=parent, timeout=timeout)
+    except Exception:  # noqa: BLE001 - lifecycle hooks fail open on any unexpected error
+        answer = {}
+    print(json.dumps(answer, ensure_ascii=False), file=out, flush=True)
+    return 0
 
 
 class LineWriter:
@@ -7527,6 +8037,7 @@ class Server:
             result['content'].append({'type': 'text', 'text': f'{self.title} news: {text}'})
         if self.relay and self.relay.once:
             with self.relay.guard:
+                self.relay.prune_peers()
                 waiting = bool(self.relay.peers)
             if not waiting:  # agy shows its model no server's instructions, only the tools' names: each result says it
                 result['content'].append(
@@ -7715,7 +8226,26 @@ def main(argv=None, identity=AOGO):
         action='store_true',
         help="print what this session's server pushes, a line each: the command its monitor runs (no env file read)",
     )
+    parser.add_argument(
+        '--peek',
+        action='store_true',
+        help="non-blocking JSON snapshot of this session's relay listeners and backlog (no env file read)",
+    )
+    parser.add_argument(
+        '--hook',
+        action='store_true',
+        help='agy lifecycle hook helper (SessionStart, PreInvocation, Stop): JSON on stdin, strict camelCase JSON out',
+    )
     options = parser.parse_args(argv)
+    if options.hook:
+        if identity.claude or not identity.once:
+            print('{}', flush=True)
+            sys.exit(0)
+        sys.exit(run_hook(identity, sys.stdin, sys.stdout))
+    if options.peek:
+        if identity.claude or not identity.once:
+            sys.exit(f'{identity.server}: --peek is for a once-delivery client (agy) with a relay control socket')
+        sys.exit(peek_relay(identity, sys.stdout))
     if options.listen:
         if identity.claude:
             sys.exit(

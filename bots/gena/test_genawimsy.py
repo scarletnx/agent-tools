@@ -5,9 +5,12 @@ Wimsy serves, its fixed direct interval, and what agy needs: a monitor that ends
 delivery a monitor, the backlog that waits for the next, --listen ending with 0), down to the program on stdin and
 stdout. AogoWimsy's suite tests the code they share; its fake Discord serves here too."""
 
+import contextlib
+import datetime
 import io
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -76,11 +79,15 @@ class EnvFile(unittest.TestCase):
         for key in ('GENAWIMSY_GREET_HOURS', 'GENAWIMSY_GREET_PER_HOUR'):  # it greets no one
             self.assertIn(f'line 7: {key} is not a key GenaWimsy knows', self.refused(GOOD_ENV + f'{key}=24\n'))
 
-    def test_its_example_is_xujiwimsys_in_its_names_and_stops_at_the_first_empty_key(self):
-        xuji = (HERE.parent / 'xuji' / 'xujiwimsy.env.example').read_text()
-        renamed = xuji.replace('XujiWimsy', 'GenaWimsy').replace('xujiwimsy', 'genawimsy').replace('XUJI', 'GENA')
-        self.assertEqual((HERE / 'genawimsy.env.example').read_text(), renamed)
-        example = base.write_env(self.folder.name, renamed, name='example.env')
+    def test_its_example_has_only_known_keys_and_stops_at_the_first_empty_key(self):
+        text = (HERE / 'genawimsy.env.example').read_text()
+        self.assertIn('GENAWIMSY_TRACER_CHANNEL', text)
+        self.assertIn('GENAWIMSY_GAME_TAG', text)
+        self.assertIn('GENAWIMSY_BRIDGE_URL', text)
+        self.assertIn('GENAWIMSY_BRIDGE_SECRET', text)
+        for found in re.findall(r'^#?\s*(GENAWIMSY_[A-Z_]+)=', text, re.MULTILINE):
+            self.assertIn(found, aw.GENA.keys)
+        example = base.write_env(self.folder.name, text, name='example.env')
         with self.assertRaisesRegex(aw.Refused, 'GENAWIMSY_TOKEN is empty, and GenaWimsy needs it'):
             aw.read_settings(example, aw.GENA)
 
@@ -90,10 +97,71 @@ class WithGena(base.WithDiscord):
 
     def setUp(self):
         super().setUp()
+        self.agy_home = tempfile.TemporaryDirectory(prefix='ga-')
+        self.addCleanup(self.agy_home.cleanup)
+        self.now = 1_750_000_000.0
         self.settings = self.settings._replace(identity=aw.GENA)
-        self.bot = aw.Wimsy(self.settings, aw.Discord(TOKEN, self.clock, self.api, identity=aw.GENA), self.clock)
+        self.bot = aw.Wimsy(
+            self.settings,
+            aw.Discord(TOKEN, self.clock, self.api, identity=aw.GENA),
+            self.clock,
+            state=self.state,
+            environ={'AGY_CONFIG_DIR': self.agy_home.name},
+        )
+        self.bot.client_pid = None  # tests never read the host's ~/.gemini/antigravity-cli/usage/statusline.json
+        self.bot.store.now = lambda: self.now
         self.server = aw.Server(self.bot, aw.instructions(self.bot.settings), self.sent.append)
         self.assertIn('result', initialize(self.server, AGY))
+
+    def agy_status(
+        self,
+        *,
+        week_rem=0.6,
+        five_rem=0.7,
+        tp_week_rem=1.0,
+        tp_five_rem=1.0,
+        context=20.0,
+        gone=0.3,
+        age=5,
+        session='conv-1',
+        agy_pid=None,
+        model='Orchestrator (Neon)',
+        subagents=(),
+        use_reset_in_seconds=False,
+        path=None,
+        quota=None,
+    ):
+        """write an agy statusline.json (or path) matching agy's real schema"""
+        path = Path(path) if path else self.bot.statusline
+        path.parent.mkdir(parents=True, exist_ok=True)
+        resets_at = self.now + (1.0 - gone) * aw.WEEK
+        reset_iso = datetime.datetime.fromtimestamp(resets_at, datetime.UTC).strftime('%Y-%m-%dT%H:%M:%SZ')
+        week_bucket = {'remaining_fraction': week_rem}
+        if use_reset_in_seconds:
+            week_bucket['reset_in_seconds'] = resets_at - (self.now - age)
+        else:
+            week_bucket['reset_time'] = reset_iso
+        if quota is None:
+            quota = {
+                'gemini-5h': {'remaining_fraction': five_rem, 'reset_in_seconds': 3600},
+                'gemini-weekly': week_bucket,
+                '3p-5h': {'remaining_fraction': tp_five_rem},
+                '3p-weekly': {'remaining_fraction': tp_week_rem, 'reset_time': reset_iso},
+            }
+        data = {
+            'session_id': session,
+            'conversation_id': session,
+            'model': {'id': model, 'display_name': model},
+            'context_window': {'used_percentage': context},
+            'quota': quota,
+            'product': 'antigravity',
+            'subagents': list(subagents),
+        }
+        if agy_pid is not None:
+            data['agy_pid'] = agy_pid
+        path.write_text(json.dumps(data), encoding='utf-8')
+        os.utime(path, (self.now - age, self.now - age))
+        return path
 
 
 class Handshake(WithGena):
@@ -102,58 +170,53 @@ class Handshake(WithGena):
         self.assertEqual(result['serverInfo'], {'name': 'genawimsy', 'title': 'GenaWimsy', 'version': aw.VERSION})
         self.assertEqual(result['capabilities'], {'tools': {}})
 
-    def test_its_instructions_say_who_it_is_and_to_run_its_listener_as_a_background_command(self):
+    def test_its_instructions_are_full_and_say_to_run_its_listener_as_a_background_command(self):
         said = aw.instructions(self.settings)
         self.assertTrue(
             said.startswith(f'GenaWimsy is Gena on Discord. Every post is a draft its owner (Discord user {OWNER})')
         )
-        self.assertIn('/gena sets who reaches you (trust, allow, weight, tone)', said)
-        self.assertIn(
+        for expected in (
+            '/gena trust and untrust; GENAWIMSY_USERS lists who starts trusted',
+            '/gena mode says where the owner is',
+            '/gena approver:',
+            'discord_cancel takes either back by its mark',
+            'kind="mentioned", draft only',
+            f'{aw.HOURGLASS} working on it, {aw.QUESTION} unclear',
             f'Discord reaches you through a listener: at the start, run `python3 {HERE / "genawimsy.py"} --listen` in '
             'the background (run_command, WaitMsBeforeAsync 500). It ends with what came, a line each (a text cut short '
             'is whole in discord_read), which wakes you; answer, then run it again (what comes meanwhile waits). '
             "Without it, discord_wait hears a channel. The owner's DMs with GenaWimsy are the channel of a draft's link.",
-            said,
-        )
+        ):
+            self.assertIn(expected, said)
         self.assertNotIn('monitor tool, persistent', said)
         for other in ('Aogo', 'Xuji', 'xuji', '<channel>', 'wimsyaogo'):
             self.assertNotIn(other, said)
 
-    def test_its_instructions_fit_the_bound_and_too_many_ids_are_said_naming_agy(self):
-        users = frozenset(f'20539067360960960{n}' for n in range(3))
-        channels = frozenset(f'130000000000000000{n}' for n in range(4))
-        for listed in (None, channels):
-            settings = self.settings._replace(users=users, channels=listed)
-            said = aw.instructions(settings)
-            self.assertLessEqual(len(said.encode()), aw.GROK_SHOWS)
-            self.assertTrue(said.endswith('which saves them and gives their paths.'))
-            self.assertIsNone(aw.cut_by_grok(settings, said))
+    def test_grok_truncation_does_not_apply_to_agy_while_xuji_keeps_it(self):
         many = self.settings._replace(channels=frozenset(f'1300000000000000{n:03d}' for n in range(30)))
         said = aw.instructions(many)
-        self.assertEqual(
-            aw.cut_by_grok(many, said),
-            f"GenaWimsy's instructions are {len(said.encode())} bytes and agy may show its model no more than Grok "
-            'Build, the first 2048 (its own limit is not measured): the end of them (how to answer, attachments) is '
-            'lost. List fewer ids in GENAWIMSY_USERS or GENAWIMSY_CHANNELS, which take 651 bytes of them',
-        )
+        self.assertGreater(len(said.encode()), aw.GROK_SHOWS)
+        self.assertTrue(said.endswith('which saves them and gives their paths.'))
+        self.assertIsNone(aw.cut_by_grok(many, said))
         xuji = many._replace(identity=aw.XUJI)
         self.assertIn('bytes and Grok Build shows its model the first 2048: the end', aw.cut_by_grok(xuji, said))
 
-    def test_its_tools_are_xujiwimsys_in_its_own_names_with_the_unicode_emojis(self):
-        gena, xuji = aw.tool_list(aw.GENA), aw.tool_list(aw.XUJI)
-        # Xuji's less the upload of drawn emojis: Gena has none yet
+    def test_its_tools_match_aogos_less_drawn_emoji_upload_with_unicode_emojis(self):
+        gena, aogo = aw.tool_list(aw.GENA), aw.tool_list(aw.AOGO)
         self.assertEqual(
-            [tool['name'] for tool in gena], [t['name'] for t in xuji if t['name'] != 'discord_emoji_upload']
+            [tool['name'] for tool in gena], [t['name'] for t in aogo if t['name'] != 'discord_emoji_upload']
         )
         text = json.dumps(gena, ensure_ascii=False)
         for other in ('aogo', 'xuji'):
             self.assertNotIn(other, text.lower())
-        self.assertIn('GENAWIMSY_DIRECT_MINUTES (30 by default), fixed, as its client reports no quota', text)
+        self.assertIn('GENAWIMSY_DIRECT_MINUTES (30 by default), doubled for the quota at 80%', text)
+        self.assertNotIn('fixed, as its client reports no quota', text)
         tools = {tool['name']: tool for tool in gena}
         plain = [aw.EYES, aw.YES, aw.THUMBS, aw.NO, aw.HOURGLASS, aw.QUESTION]
-        self.assertEqual(tools['discord_react']['inputSchema']['properties']['emoji']['enum'], plain)  # no drawings
+        self.assertEqual(tools['discord_react']['inputSchema']['properties']['emoji']['enum'], plain)
         self.assertEqual(tools['discord_quick']['inputSchema']['properties']['emoji']['enum'], plain)
-        self.assertNotIn('discord_cancel', tools)
+        self.assertIn('discord_cancel', tools)
+        self.assertIn('discord_tracer_upload', tools)
         self.assertEqual(
             self.server.handle({'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list'})['result'], {'tools': gena}
         )
@@ -187,13 +250,14 @@ class Clients(WithGena):
 
 
 class Posting(WithGena):
-    def test_its_direct_posts_pass_the_pre_harness_and_go_at_a_fixed_interval_from_its_keys(self):
+    def test_its_direct_posts_pass_the_pre_harness_and_pace_from_agy_statusline(self):
+        self.agy_status(week_rem=0.6, five_rem=0.7, gone=0.3)  # 40% week used >= 30% gone -> 30 min base
         said = self.error('discord_post', channel=GENERAL, text='see /home/someone/WorkDir/notes.txt', direct=True)
         self.assertIn('the pre-harness keeps this text from going direct: machine-path', said)
         got = self.tool('discord_post', channel=GENERAL, text='hello', direct=True)
         self.assertEqual((got['status'], got['direct']), ('sent', 'interval'))
         said = self.error('discord_post', channel=GENERAL, text='again', direct=True)
-        self.assertIn('GENAWIMSY_DIRECT_MINUTES 30, fixed: its client reports no quota', said)
+        self.assertIn('30 min (quota 40%)', said)
 
     def test_only_the_wimsygena_reaction_lets_a_strangers_message_through(self):
         self.assertEqual(aw.GENA.wimsy, 'wimsygena')
@@ -204,18 +268,163 @@ class Posting(WithGena):
         self.fake.react(hers, 'wimsygena:600000000000000004', OWNER)
         got = self.tool('discord_read', channel=GENERAL)
         self.assertEqual([(m['id'], m['approved']) for m in got['messages']], [(mine, False), (hers, True)])
-        self.assertIn("another's when his :wimsygena: is on it", aw.instructions(self.settings))
+        self.assertIn("with the owner's :wimsygena: reaction", aw.instructions(self.settings))
 
-    def test_its_command_is_gena_and_its_help_says_who_it_is(self):
+    def test_its_command_is_gena_with_help_introduce_modes_and_mentions(self):
         ear = aw.Ear(self.bot, self.server.push, threading.Event())
         ear.hear('READY', {'user': {'id': BOT}, 'session_id': 's', 'resume_gateway_url': 'ws://127.0.0.1:9'})
         ear.hear('GUILD_CREATE', {'id': GUILD, 'channels': [], 'threads': []})
         self.assertEqual([command['name'] for command in self.fake.commands[GUILD]], ['gena'])
+        options = [opt['name'] for opt in self.fake.commands[GUILD][0]['options']]
+        for sub in ('help', 'introduce', 'mode', 'approver'):
+            self.assertIn(sub, options)
         event = {'id': '1600000000000000002', 'type': 2, 'token': 'token-1600000000000000002', 'channel_id': GENERAL}
         event['data'] = {'name': 'gena', 'options': [{'name': 'help', 'type': 1}]}
         ear.hear('INTERACTION_CREATE', dict(event, member={'user': {'id': STRANGER}}))
         said = json.dumps(self.fake.answers['1600000000000000002'], ensure_ascii=False)
         self.assertIn(f"I'm Gena, <@{OWNER}>'s AI agent here", said)
+        intro_event = dict(event, id='1600000000000000003', token='token-1600000000000000003')
+        intro_event['data'] = {'name': 'gena', 'options': [{'name': 'introduce', 'type': 1}]}
+        ear.hear('INTERACTION_CREATE', dict(intro_event, member={'user': {'id': STRANGER}}))
+        intro = self.fake.answers['1600000000000000003']['data']['content']
+        self.assertEqual(intro, aw.GENA_INTRODUCE)
+        self.assertIn('docs/agents/genawimsy.md', intro)
+        self.assertIn('Gena (GN40)', intro)
+        self.assertLessEqual(len(intro), aw.LIMIT)
+        self.assertTrue(intro.isascii(), intro)
+
+
+class AgyStatusline(WithGena):
+    """native agy statusline.json quota, context, subagents, session following, and modes pacing"""
+
+    def test_missing_stale_broken_or_other_agy_statusline_holds_interval_posts(self):
+        path = self.bot.statusline
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, f"{path} is missing: agy's status line writes it"),
+        )
+        self.agy_status(age=601)
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, f'{path} is 10 min old, 10 at most: the status line has not run since'),
+        )
+        path.write_text('{broken')
+        os.utime(path, (self.now, self.now))
+        self.assertIn('is not JSON', self.bot.pace(self.now).why)
+        self.bot.session = 'conv-mine'
+        self.agy_status(session='conv-other')
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, f"{path} is session \"conv-other\"'s, not this one's (conv-mine)"),
+        )
+        self.bot.session = None
+        self.bot.client_pid = 7336
+        self.agy_status(session='conv-other', agy_pid=9999)
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, f"{path} is agy 9999's, not this one's (7336)"),
+        )
+
+    def test_gemini_and_3p_quota_buckets_week_halving_and_stop_threshold(self):
+        # Gemini model: reads gemini-5h / gemini-weekly, ignores 3p buckets
+        self.agy_status(week_rem=0.81, five_rem=0.60, tp_week_rem=0.02, gone=0.5, model='Orchestrator (Neon)')
+        # week used = 19% < 50% gone -> halved to 15 min
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(15, 'quota 19% with 50% of the week gone x0.5'))
+        # reset_in_seconds fallback works identically when reset_time is absent
+        self.agy_status(week_rem=0.81, five_rem=0.60, gone=0.5, use_reset_in_seconds=True)
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(15, 'quota 19% with 50% of the week gone x0.5'))
+        # 5h bucket >= 80% doubles interval
+        self.agy_status(week_rem=0.70, five_rem=0.15, gone=0.2)  # 5h used = 85%
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(60, 'quota 85% x2'))
+        # >= 95% stops interval posts
+        self.agy_status(week_rem=0.70, five_rem=0.04, gone=0.2)  # 5h used = 96%
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, 'quota 96% (gemini-5h): at 95% or more no interval post goes direct'),
+        )
+        # Third-party (Claude) model: reads 3p-5h / 3p-weekly, ignores gemini buckets
+        self.agy_status(
+            week_rem=0.02,
+            five_rem=0.02,
+            tp_week_rem=0.15,
+            tp_five_rem=0.50,
+            gone=0.2,
+            model='Claude Opus 4.6',
+        )
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(60, 'quota 85% x2'))
+        self.agy_status(tp_week_rem=0.03, tp_five_rem=0.50, model='Claude Sonnet')
+        self.assertEqual(
+            self.bot.pace(self.now),
+            aw.Pace(None, 'quota 97% (3p-weekly): at 95% or more no interval post goes direct'),
+        )
+
+    def test_context_and_active_running_subagents_pacing(self):
+        # 2 running + 10 completed subagents -> only 2 active -> no agent doubling
+        subs = [{'name': 'self', 'status': 'completed'} for _ in range(10)] + [
+            {'name': 'self', 'status': 'running'} for _ in range(2)
+        ]
+        self.agy_status(week_rem=0.60, five_rem=0.70, gone=0.2, context=50.0, subagents=subs)
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(30, 'quota 40%'))
+        # 3 running subagents + high context -> 30 * 2 * 2 = 120 min
+        subs.append({'name': 'self', 'status': 'running'})
+        self.agy_status(week_rem=0.60, five_rem=0.70, gone=0.2, context=82.5, subagents=subs)
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(120, 'context 82.5% x2, 3 agents x2'))
+
+    def test_follow_session_tracks_agy_pid_across_conversations(self):
+        self.bot.client_pid = 7336
+        self.bot.session = 'conv-old'
+        old = self.bot.statusline.with_name('statusline-conv-old.json')
+        self.agy_status(session='conv-old', agy_pid=7336, age=1800, path=old)
+        new = self.bot.statusline.with_name('statusline-conv-new.json')
+        self.agy_status(session='conv-new', agy_pid=7336, week_rem=0.60, gone=0.2, age=5, path=new)
+        other = self.bot.statusline.with_name('statusline-conv-other.json')
+        self.agy_status(session='conv-other', agy_pid=9999, week_rem=0.05, age=0, path=other)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(self.bot.status_file(), new)
+            self.assertEqual(self.bot.pace(self.now), aw.Pace(30, 'quota 40%'))
+        self.assertEqual(self.bot.session, 'conv-new')
+        self.assertEqual(
+            err.getvalue(),
+            f'GenaWimsy: agy 7336 runs session conv-new now, not conv-old: the interval reads {new}\n',
+        )
+
+    def test_modes_work_with_agy_statusline_and_queue_cancel(self):
+        self.agy_status(week_rem=0.60, five_rem=0.70, gone=0.2, context=30.0)
+        ear = aw.Ear(self.bot, self.server.push, threading.Event())
+        ear.hear('READY', {'user': {'id': BOT}, 'session_id': 's', 'resume_gateway_url': 'ws://127.0.0.1:9'})
+        event = {
+            'id': '1600000000000000010',
+            'type': 2,
+            'token': 'tok-10',
+            'channel_id': GENERAL,
+            'member': {'user': {'id': OWNER}},
+            'data': {
+                'name': 'gena',
+                'options': [{'name': 'mode', 'type': 1, 'options': [{'name': 'mode', 'value': 'trabalho'}]}],
+            },
+        }
+        ear.hear('INTERACTION_CREATE', event)
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(10, 'mode trabalho, quota 40%'))
+        self.assertEqual((self.state / aw.LINE_FILE).read_text().strip(), 'gena: trabalho')
+        # First direct post goes; second is queued and can be cancelled via discord_cancel
+        first = self.tool('discord_post', channel=GENERAL, text='one', direct=True)
+        self.assertEqual(first['status'], 'sent')
+        queued = self.tool('discord_post', channel=GENERAL, text='two', direct=True)
+        self.assertEqual(queued['status'], 'queued')
+        cancelled = self.tool('discord_cancel', mark=queued['mark'])
+        self.assertEqual(cancelled['status'], 'cancelled')
+        # High context away -> 20 min
+        self.agy_status(week_rem=0.60, five_rem=0.70, gone=0.2, context=85.0)
+        self.assertEqual(self.bot.pace(self.now), aw.Pace(20, 'mode trabalho, context 85% x2'))
+
+    def test_mentions_allow_mentioned_stranger_to_reply(self):
+        self.assertTrue(aw.GENA.mentions)
+        self.agy_status(week_rem=0.60, five_rem=0.70, gone=0.2)
+        post = self.tool('discord_post', channel=GENERAL, text=f'hey <@{STRANGER}> check this', direct=True)
+        reply = self.fake.say(GENERAL, STRANGER, 'got it!', reply_to=post['message'])
+        got = self.tool('discord_read', channel=GENERAL)
+        self.assertIn(reply, [m['id'] for m in got['messages']])
 
 
 class Monitors(WithGena):
@@ -305,6 +514,287 @@ class Monitors(WithGena):
             relay.deliver(Gone())
         self.assertEqual(relay.backlog, ['notice: kept'])
         self.assertIn('monitors: one is gone before its delivery (Broken pipe); 1 lines wait', self.logs)
+
+    def test_once_relay_batches_burst_events_into_one_delivery(self):
+        self.relay.batch = 0.08
+        lines = self.monitor()
+        self.assertEqual(self.relay.send('message: first'), 1)
+        self.assertEqual(self.relay.send('message: second'), 1)
+        self.assertEqual(self.relay.send('message: third'), 1)
+        got = [line.rstrip('\n') for line in lines]
+        self.assertEqual(got, ['message: first', 'message: second', 'message: third'])
+        self.assertEqual(self.relay.peers, [])
+        self.assertEqual(self.relay.backlog, [])
+
+    def test_once_relay_flush_keeps_batch_in_backlog_if_peer_died(self):
+        relay = aw.Relay(self.relay.path.parent, 4343, once=True, batch=0.05)
+
+        class Gone:
+            def sendall(self, data):
+                raise BrokenPipeError(32, 'Broken pipe')
+
+            def close(self):
+                pass
+
+        relay.peers = [Gone()]
+        relay.send('message: one')
+        relay.send('message: two')
+        relay.flush()
+        self.assertEqual(relay.peers, [])
+        self.assertEqual(relay.backlog, ['message: one', 'message: two'])
+
+    def test_synchronous_draft_approval_does_not_kill_listener_while_timed_out_draft_wakes_it(self):
+        # Use a real sleep-able clock so verdict() waits in a background thread while Ear.drafted fires
+        real_clock = aw.Clock()
+        self.bot.clock = real_clock
+        self.bot.discord.clock = real_clock
+        ear = aw.Ear(self.bot, self.server.push, threading.Event())
+        ear.hear('READY', {'user': {'id': BOT}, 'session_id': 's', 'resume_gateway_url': 'ws://127.0.0.1:9'})
+        listener = self.monitor()
+        result = []
+        worker = threading.Thread(
+            target=lambda: result.append(self.tool('discord_post', channel=GENERAL, text='sync draft', wait=10)),
+            daemon=True,
+        )
+        worker.start()
+        until(lambda: bool(self.bot.draft_waiters), 'discord_post registering draft waiter')
+        draft_id = next(iter(self.bot.draft_waiters))
+        dm = self.bot.dm()
+        self.fake.react(draft_id, YES, OWNER)
+        ear.hear(
+            'MESSAGE_REACTION_ADD',
+            {'channel_id': dm, 'message_id': draft_id, 'user_id': OWNER, 'emoji': {'id': None, 'name': YES}},
+        )
+        worker.join(5)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]['status'], 'sent')
+        # Listener is STILL connected and received NO duplicate draft: event!
+        self.assertEqual(len(self.relay.peers), 1)
+        self.assertEqual(self.relay.backlog, [])
+        self.assertEqual(self.relay.pending, [])
+        # Now test a draft whose wait timed out (wait=0): later approval DOES wake and close the listener
+        waiting = self.tool('discord_post', channel=GENERAL, text='async draft', wait=0)
+        self.assertEqual(waiting['status'], 'waiting')
+        self.assertEqual(self.bot.draft_waiters, {})
+        async_id = waiting['draft']
+        self.fake.react(async_id, YES, OWNER)
+        ear.hear(
+            'MESSAGE_REACTION_ADD',
+            {'channel_id': dm, 'message_id': async_id, 'user_id': OWNER, 'emoji': {'id': None, 'name': YES}},
+        )
+        line = listener.readline()
+        self.assertIn(f'draft: The owner approved draft {async_id}: posted as ', line)
+        self.assertEqual(listener.readline(), '')
+        self.assertEqual(self.relay.peers, [])
+
+
+class HooksAndPeek(unittest.TestCase):
+    """non-blocking --peek and --hook (SessionStart, PreInvocation, Stop) with strict protojson camelCase output"""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix='gh-')
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.proc = self.root / 'proc'
+        for pid, parent in ((300, 200), (200, 1)):
+            (self.proc / str(pid)).mkdir(parents=True)
+            (self.proc / str(pid) / 'stat').write_text(f'{pid} (sh) S {parent} {pid} 0 0 -1\n')
+        self.state_home = self.root / 'state'
+        self.environ = {'XDG_RUNTIME_DIR': str(self.root), 'XDG_STATE_HOME': str(self.state_home)}
+        self.stop = threading.Event()
+        self.addCleanup(self.stop.set)
+        self.relay = aw.Relay(self.root / 'genawimsy', 200, once=True, batch=0.05)
+        self.relay.start(self.stop, None)
+
+    def hook(self, payload, timeout=1.0):
+        return aw.hook_answer(aw.GENA, payload, environ=self.environ, proc=self.proc, parent=300, timeout=timeout)
+
+    def write_local_message(self, msg_id=1, sender='aogo', to='gena', text='ping from aogo'):
+        folder = self.state_home / 'wimsylocal'
+        folder.mkdir(parents=True, exist_ok=True)
+        item = {'id': msg_id, 'at': '2026-12-11T00:00:00Z', 'from': sender, 'to': to, 'text': text}
+        with open(folder / 'messages.jsonl', 'a', encoding='utf-8') as out:
+            out.write(json.dumps(item) + '\n')
+
+    def test_peek_reports_listeners_and_backlog_and_disconnected_when_stopped(self):
+        self.relay.send('message: queued one')
+        out = io.StringIO()
+        code = aw.peek_relay(aw.GENA, out, environ=self.environ, proc=self.proc, parent=300, timeout=1.0)
+        self.assertEqual(code, 0)
+        got = json.loads(out.getvalue())
+        self.assertEqual(
+            got, {'connected': True, 'listeners': 0, 'backlog': 1, 'dropped': 0, 'events': ['message: queued one']}
+        )
+        # peek does NOT drain backlog
+        self.assertEqual(self.relay.backlog, ['message: queued one'])
+        # when server is absent -> exit 1, connected False
+        out2 = io.StringIO()
+        code2 = aw.peek_relay(
+            aw.GENA, out2, environ={'XDG_RUNTIME_DIR': str(self.root / 'empty')}, proc=self.proc, parent=300
+        )
+        self.assertEqual(code2, 1)
+        self.assertEqual(json.loads(out2.getvalue()), {'connected': False})
+
+    def test_session_start_injects_strict_camel_case_reminder_and_backlog(self):
+        self.relay.send('message: waiting before start')
+        self.write_local_message(1, 'aogo', 'gena', 'hello gena')
+        ans = self.hook({'hookEventName': 'SessionStart', 'conversationId': 'c1'})
+        self.assertEqual(set(ans), {'injectSteps'})
+        self.assertEqual(len(ans['injectSteps']), 1)
+        step = ans['injectSteps'][0]
+        self.assertEqual(set(step), {'systemMessage'})
+        self.assertEqual(set(step['systemMessage']), {'systemMessage'})
+        msg = step['systemMessage']['systemMessage']
+        self.assertIn(aw.listen_command(aw.GENA), msg)
+        self.assertIn('message: waiting before start', msg)
+        self.assertIn('wimsylocal has 1 unread message(s) for gena', msg)
+        self.assertEqual(self.relay.backlog, [])  # drained
+
+    def test_pre_invocation_is_silent_when_empty_and_drains_backlog_once(self):
+        self.assertEqual(self.hook({'hookEventName': 'PreInvocation', 'invocationNum': 0}), {})
+        self.relay.send('message: mid-turn ping')
+        ans = self.hook({'hookEventName': 'PreInvocation', 'invocationNum': 2})
+        self.assertEqual(set(ans), {'injectSteps'})
+        msg = ans['injectSteps'][0]['systemMessage']['systemMessage']
+        self.assertIn('message: mid-turn ping', msg)
+        # Second invocation is silent again
+        self.assertEqual(self.hook({'hookEventName': 'PreInvocation', 'invocationNum': 3}), {})
+        # wimsylocal unread is injected on invocationNum == 0 only (not spammed on follow-up tool calls)
+        self.write_local_message(1, 'aogo', 'gena', 'local ping')
+        ans0 = self.hook({'hookEventName': 'PreInvocation', 'invocationNum': 0})
+        self.assertIn('local ping', ans0['injectSteps'][0]['systemMessage']['systemMessage'])
+        self.assertEqual(self.hook({'hookEventName': 'PreInvocation', 'invocationNum': 1}), {})
+
+    def test_stop_continues_on_backlog_or_missing_listener_and_respects_continuation_active(self):
+        # 1. Unread backlog -> continue with events
+        self.relay.send('message: arrived right before stop')
+        ans = self.hook(
+            {
+                'hookEventName': 'Stop',
+                'fullyIdle': True,
+                'continuationActive': False,
+                'terminationReason': 'NO_TOOL_CALL',
+            }
+        )
+        self.assertEqual(set(ans), {'decision', 'reason'})
+        self.assertEqual(ans['decision'], 'continue')
+        self.assertIn('message: arrived right before stop', ans['reason'])
+        self.assertEqual(self.relay.backlog, [])
+        # 2. continuationActive=True -> NEVER loops even with backlog and 0 listeners
+        self.relay.send('message: should not loop')
+        self.assertEqual(
+            self.hook(
+                {
+                    'hookEventName': 'Stop',
+                    'fullyIdle': True,
+                    'continuationActive': True,
+                    'terminationReason': 'NO_TOOL_CALL',
+                }
+            ),
+            {},
+        )
+        # Drain it first so next checks test listener presence
+        self.relay.backlog.clear()
+        # 3. 0 listeners + fullyIdle + NO_TOOL_CALL -> continue asking to restart --listen
+        ans = self.hook(
+            {
+                'hookEventName': 'Stop',
+                'fullyIdle': True,
+                'continuationActive': False,
+                'terminationReason': 'NO_TOOL_CALL',
+            }
+        )
+        self.assertEqual(set(ans), {'decision', 'reason'})
+        self.assertEqual(ans['decision'], 'continue')
+        self.assertIn(aw.listen_command(aw.GENA), ans['reason'])
+        # 4. fullyIdle=False or USER_CANCELED -> allow normal stop
+        self.assertEqual(
+            self.hook(
+                {
+                    'hookEventName': 'Stop',
+                    'fullyIdle': False,
+                    'continuationActive': False,
+                    'terminationReason': 'NO_TOOL_CALL',
+                }
+            ),
+            {},
+        )
+        self.assertEqual(
+            self.hook(
+                {
+                    'hookEventName': 'Stop',
+                    'fullyIdle': True,
+                    'continuationActive': False,
+                    'terminationReason': 'USER_CANCELED',
+                }
+            ),
+            {},
+        )
+        # 5. Live listener connected -> allow normal stop
+        conn = socket.socket(socket.AF_UNIX)
+        conn.connect(str(self.relay.path))
+        self.addCleanup(conn.close)
+        until(lambda: len(self.relay.peers) == 1, 'listener connecting')
+        self.assertEqual(
+            self.hook(
+                {
+                    'hookEventName': 'Stop',
+                    'fullyIdle': True,
+                    'continuationActive': False,
+                    'terminationReason': 'NO_TOOL_CALL',
+                }
+            ),
+            {},
+        )
+        # 6. Once listener closes/dies while idle, prune_peers detects it and Stop asks to restart!
+        conn.close()
+        ans_after_close = self.hook(
+            {
+                'hookEventName': 'Stop',
+                'fullyIdle': True,
+                'continuationActive': False,
+                'terminationReason': 'NO_TOOL_CALL',
+            }
+        )
+        self.assertEqual(ans_after_close.get('decision'), 'continue')
+        self.assertIn(aw.listen_command(aw.GENA), ans_after_close.get('reason', ''))
+
+    def test_hook_fails_open_when_server_missing_or_stdin_malformed(self):
+        out = io.StringIO()
+        code = aw.run_hook(
+            aw.GENA,
+            io.StringIO('not-valid-json{'),
+            out,
+            environ={'XDG_RUNTIME_DIR': str(self.root / 'none'), 'XDG_STATE_HOME': str(self.state_home)},
+            proc=self.proc,
+            parent=300,
+        )
+        self.assertEqual((code, json.loads(out.getvalue())), (0, {}))
+        out2 = io.StringIO()
+        code2 = aw.run_hook(
+            aw.GENA,
+            io.StringIO(json.dumps({'hookEventName': 'Stop', 'fullyIdle': True, 'terminationReason': 'NO_TOOL_CALL'})),
+            out2,
+            environ={'XDG_RUNTIME_DIR': str(self.root / 'none'), 'XDG_STATE_HOME': str(self.state_home)},
+            proc=self.proc,
+            parent=300,
+        )
+        self.assertEqual((code2, json.loads(out2.getvalue())), (0, {}))
+
+    def test_sample_hooks_json_matches_agy_flat_event_schema(self):
+        data = json.loads((HERE / 'hooks.json').read_text(encoding='utf-8'))
+        self.assertIn('genawimsy', data)
+        spec = data['genawimsy']
+        self.assertEqual(set(spec), {'SessionStart', 'PreInvocation', 'Stop'})
+        for event_name in ('SessionStart', 'PreInvocation', 'Stop'):
+            handlers = spec[event_name]
+            self.assertIsInstance(handlers, list)
+            self.assertEqual(len(handlers), 1)
+            self.assertEqual(handlers[0]['type'], 'command')
+            self.assertIn('genawimsy.py --hook', handlers[0]['command'])
+            self.assertIsInstance(handlers[0]['timeout'], int)
+            self.assertNotIn('matcher', handlers[0])
+            self.assertNotIn('hooks', handlers[0])
 
 
 class Listener(unittest.TestCase):
@@ -405,6 +895,34 @@ class Stdio(unittest.TestCase):
         self.assertEqual(lines[0], 'message: DraVee (1) in channel 2, message 3: "oi Gena"')
         self.assertTrue(lines[1].startswith('GenaWimsy: once you have answered, start this listener again: python3 '))
         self.assertEqual(proc.stderr.read(), b'')
+
+    def test_peek_and_hook_subprocesses_against_live_relay(self):
+        runtime = tempfile.TemporaryDirectory(prefix='ghs-')
+        state_home = tempfile.TemporaryDirectory(prefix='gst-')
+        self.addCleanup(runtime.cleanup)
+        self.addCleanup(state_home.cleanup)
+        stop = threading.Event()
+        relay = aw.Relay(Path(runtime.name) / 'genawimsy', os.getpid(), once=True, batch=0.05)
+        relay.start(stop, None)
+        self.addCleanup(stop.set)
+        relay.send('message: DraVee (1) in channel 2, message 9: "hook test"')
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime.name, XDG_STATE_HOME=state_home.name)
+        # --peek
+        peek_proc = self.start('--peek', environ=env)
+        self.assertEqual(peek_proc.wait(5), 0)
+        peek_out = json.loads(peek_proc.stdout.read().decode())
+        self.assertTrue(peek_out['connected'])
+        self.assertEqual(peek_out['backlog'], 1)
+        # --hook PreInvocation drains the event
+        hook_proc = self.start('--hook', environ=env)
+        hook_proc.stdin.write(json.dumps({'hookEventName': 'PreInvocation', 'invocationNum': 1}).encode())
+        hook_proc.stdin.close()
+        self.assertEqual(hook_proc.wait(5), 0)
+        hook_out = json.loads(hook_proc.stdout.read().decode())
+        self.assertEqual(set(hook_out), {'injectSteps'})
+        self.assertIn('hook test', hook_out['injectSteps'][0]['systemMessage']['systemMessage'])
+        self.assertEqual(hook_proc.stderr.read(), b'')
+        self.assertEqual(relay.backlog, [])
 
 
 if __name__ == '__main__':
