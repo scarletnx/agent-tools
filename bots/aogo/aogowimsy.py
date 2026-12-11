@@ -594,6 +594,7 @@ GENA = Identity(
     program='gena/genawimsy.py',
     client='agy',
     once=True,
+    bridge=True,
 )
 ROOT = Path(__file__).resolve().parent.parent  # the repository's root, which Identity.program starts from
 IDENTITIES = (AOGO, XUJI, GENA)
