@@ -2,27 +2,16 @@
 
 Each tool's entry: its arguments, what it refuses, and its gate test. `--help` on each says the rest.
 
-## Code checks
+## Code and repo checks
 
-These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
-
-- `tools/check-messages.py [--rev REV] [--rule vague|no-subject|long] REPO` lists the messages (logs, errors, the CLI's
-  and the UI's text) that hide a value ("left as it was", "ignored": exit 1), name nothing, or run long; `--all` lists
-  every message. Gate test `tools/test-check-messages.sh`.
-- `tools/check-set-globals.py --base REV WORKTREE | FILE.c...` lists the file-scope `static` variables of the .c files
-  a worktree changed (or of the files named) that are written and never read: the CI's clang stops every job on one
-  (`-Werror,-Wunused-but-set-global`), and a local clang without that warning lets it through. A variable read only
-  inside a platform's `#if` and set outside it is named too, with that block. It reads the text, so each line is a
-  candidate to read; exit 1 when there is one. Gate test `tools/test-check-set-globals.sh`.
-- `tools/check-silent.py [--rev REV] [--rule R] [--area A] [--count] [--strict] REPO` lists where the code goes on in
-  silence after something did not hold: a failed call's answer dropped, a `switch` default that takes an unknown value
-  as another with no message, a setting's value clamped with no message. Each finding is a place to read, not a
-  verdict; the ones judged right go in an exceptions file (`--except`). Gate test `tools/test-check-silent.sh`.
-- `tools/doc-index.py [--check] FILE...` puts an `## Index` of a doc's sections under its title (GitHub's anchors; a
-  second run changes nothing). Gate test `tools/test-doc-index.sh`.
-- `tools/qualify-includes.py [--check] [--build TREE] REPO` rewrites every local `#include` of src/, tests/ and tools/ to
-  its path from src/; a name two headers share is taken from TREE's ninja dependencies, else refused. Rerun it after
-  rebasing a branch over the include cleanup. Gate test `tools/test-qualify-includes.sh`.
+- `tools/doc-index.py [--check] [--min N] FILE...` puts an `## Index` of a Markdown document's sections under its title
+  (GitHub's anchors; a second run changes nothing). Gate test `tools/test-doc-index.sh`.
+- `tools/dup-scan.py TREE [--min-share R] [--min-grams N] [--only PATH...]` scans `.lisp` files under `TREE/src`
+  (excluding `gen/`) for near-duplicate 8-gram token runs across areas (leads to read, not verdicts). Gate test
+  `tools/test-dup-scan.sh`.
+- `tools/test-bots.sh` runs the unit test suites of every package in `bots/` (`aogo`, `gena`, `xuji`, `local`).
+- `tools/test-no-title-ids.sh` refuses any real-shaped title ID in tracked files (allowing only the made-up test ID
+  `0100aaaabbbb0000`).
 
 ## Git and GitHub
 
@@ -30,12 +19,10 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
   old committer date, a resolved conflict or an amend is a change); `--from OLD` gives someone else's rebased commits
   their original committer and message back, and `--rebased-by "NAME <ADDRESS>"` adds that trailer to the commits whose
   change differs. Gate test `tools/test-patch-dates.sh`.
-- `tools/triage.py PLAN` puts triage labels and issue types on existing issues and pull requests (`NUMBER | TYPE or - |
-  LABELS` a line), only adding, never twice (`--dry-run`). Gate test `tools/test-triage.sh`.
-- `tools/gh-activity.py [--org ORG] [--days N] [--apply DIR | --restore FILE]` lists who in a GitHub org went quiet (no
-  commit, issue or pull request in N days, 30 by default), with each one's top permission; `--apply` takes a quiet
-  member's or outside collaborator's write back to read and puts them in the team "inactive", owners never (their
-  verdict says it is the owner's call), saving what they had for `--restore`. Gate test `tools/test-gh-activity.sh`.
+- `tools/gh.sh [--env] [GH ARGS...]` runs `gh` with the active desktop session's D-Bus keyring when `plasmashell` runs,
+  or falls back to a plain-token config (`GH_CONFIG_DIR=~/.config/gh-plain`) when headless; `--env` prints shell exports.
+- `tools/ready-after-tests.sh PR TREE NAMES [--wait FILE PATTERN]... [--body FILE] [--repo OWNER/REPO]` waits for a
+  build/test run to finish green and then marks a draft pull request Ready for review (for repos without GitHub CI).
 
 ## The machine
 
@@ -93,6 +80,12 @@ These read a ScarletNX tree (a checkout, or a revision of it) and run no build.
   clock every 30 s. The person's word (`set present|away`, for HOURS, by default 2 for present and 12 for away) wins
   over the signals until it ends; it lives in `PRESENCE_STATE_DIR/state` (`~/.local/state/presence` by default). Gate
   test `tools/test-presence.sh` (a fake /proc, /sys and clock: `PRESENCE_PROC`, `PRESENCE_SYS`, `PRESENCE_NOW`).
+- `tools/replace-live.sh NEW TARGET` replaces a running script atomically by rename on the same filesystem so running
+  shells keep the old inode; refuses symlinks, non-regular files and cross-filesystem moves. Gate test
+  `tools/test-replace-live.sh`.
+- `tools/ctest-split.sh` runs a ctest selection across all CPUs: plain tests at `-jN`, `RUN_SERIAL` correctness tests
+  side by side in separate `ctest` processes, and benchmark/measurement tests alone at the end. Gate test
+  `tools/test-ctest-split.sh`.
 
 ## Profiling charts
 
@@ -107,8 +100,8 @@ files it reads.
 
 ### A ScarletNX run folder
 
-The folder `tools/snx-profile-run.sh` writes, for runs with no overlay layer (our A/B runs of the renderer). The
-tools read it as they read a run of `game-profile.sh`, and name the frame source they used.
+For runs with no overlay layer, the tools read the run folder's files below (falling back to `perf:` lines via
+`tools/runlog.py` when `frames.txt` is absent) and name the frame source they used.
 
 | File | What it holds |
 | --- | --- |
@@ -119,13 +112,6 @@ tools read it as they read a run of `game-profile.sh`, and name the frame source
 | `prog.txt` | the runtime's path, then `code PATH` of its game module |
 | `meta.txt` | the command, date, kernel, CPU, governor, load average, perf's rate, whether the runtime went into the build-id cache, the exit code |
 | `perf-script.txt.zst`, `switches.txt.zst`, `map/`, `fgx/`, `blame/`, `analyze.txt` | what the analysis derives: `fgx.py report` with no /proc files (`- -`), then `frame-blame.py`; `analyze.txt` says how each step ended |
-
-- `tools/snx-profile-run.sh RUN [--freq HZ] [--runtime PATH] [--code PATH] [--src DIR] [--buildid-dir DIR] -- CMD...`
-  runs one game command under perf into the run folder RUN, puts the runtime into perf's build-id cache (so a later
-  copy of another runtime to its path keeps its symbols), and analyzes it. Run it from the game's folder, as the game
-  command needs. Exit code: CMD's. Refuses a folder that holds a perf.data, a command with no `--` before it, a bad
-  `--freq`, a runtime that is no file. Gate test `tools/test-snx-profile-run.sh` (with `bash`, not a game; it skips
-  the recording where perf cannot record).
 
 A way to use them, on two runs to compare (a change against main, one setting on and off):
 
@@ -166,12 +152,6 @@ grows with the rate.
   comes). Gate test `tools/test-frame-blame.sh`.
 - `tools/fgx.py report|srcmap|compile ...` where the samples go: each one's category (game code, the runtime's parts,
   system libraries by their caller), the folded stacks (fgx/all.folded) and a report. Gate test `tools/test-fgx.sh`.
-- `tools/snx-log.py [--from S] [--to S] LOG...` the numbers of ScarletNX game logs of an A/B comparison, a row a run and
-  a row a build (`PREFIX-N-BUILD.log`): the median fps of the `perf:` lines in the window, the frames over 50 ms, the
-  renderer thread's ms a present, the ns a draw of each `draw_timing` phase (resolved there and made ahead apart), the
-  1-minute load from LOG's `.load`, FATAL lines and crashes; each build's median and spread, and the runs' order
-  (A B B A). Refuses a missing log, a window with no `perf:` line, a bad `--from` or `--to`. Gate test
-  `tools/test-snx-log.sh`.
 - `tools/frame-chart.py [--window S E | --frames F L] [--limit FPS] [--memory CSV] [--hist] --out FILE.png LABEL=RUN...`
   a game's frame times, a series a run: each frame on one scale, the percentile curve and the table (p50 to p99.9,
   frames over 50 and 100 ms; `--limit` adds the slowest second's fps). Colours from `tools/chart_style.py` (validated,
@@ -183,7 +163,7 @@ grows with the rate.
 ## A/B tables and charts
 
 The table and the chart of an A/B, the report that [RFC 0003](../docs/rfc/0003-performance-reports.md) asks a pull
-request to carry, from the runs' own files: each run's `report.jsonl` (Amberlith's or amberlith's) or ctest's log.
+request to carry, from the runs' own files: each run's `report.jsonl` (Amberlith's) or ctest's log.
 As with the charts above, a baseline to start from, not a rule: the thresholds below are where these tools start
 listing a case, and a question that needs another cut gets one (a pull request with its test).
 
@@ -216,18 +196,21 @@ tools/ab-chart.py amberlith DIR LABEL 3 main pr --out other.png   # the chart ag
 - `tools/amberlith-diff.py OURS.jsonl REF.jsonl... [--cases]` our failures split by the result of the first reference
   that has the case (eden, a console), the ones no reference passes (check the probe first) and the ones a reference
   fails and we pass. Gate test `tools/test-amberlith-table.sh`.
+- `tools/ctest-ab.sh LABEL ROUNDS REGEX ARM:SLUG ARM:SLUG [ARM:SLUG...] [--out DIR]` runs interleaved `-j1` ctest A/B
+  rounds across build trees under `lock.sh gpu-measure`, then generates the table and chart via `tools/ab-report.py ctest`.
+  Gate test `tools/test-ctest-ab.sh`.
 
-## Claude Code
+## Status line (Claude Code and agy)
 
-- `tools/statusline.sh` is Claude Code's status line (`"statusLine": {"type": "command", "command": ".../statusline.sh"}`
-  in settings.json): one line with the model, the context used and the 5-hour and 7-day quota, then, when they are
-  there, the task line an agent keeps (`STATUSLINE_PROGRESS`), the builds running (`STATUSLINE_BUILD_OUT`), the
-  machine lock's line (`STATUSLINE_LOCK`, lock.sh beside it by default) and the bots' mode lines (`STATUSLINE_BOT_LINE`,
-  files with a colon between two). `STATUSLINE_DETAIL=1` gives two lines instead: the model, the folder, the git branch (`*`
-  with tracked changes) and `STATUSLINE_ACCOUNT`, a label written to no file; then a context bar, the session's time and
-  cost, the lines added and removed, the 5-hour quota when above 0 (and the 7-day one with `STATUSLINE_WEEK=1`), and the
-  rest. `STATUSLINE_COLOR=1` colors them (the
-  context green, yellow from 50% and red from 75%). It saves the JSON Claude Code sends (`STATUSLINE_DIR`, `$CLAUDE_CONFIG_DIR/usage`
-  by default), the last one and one per session, and a short `usage.json` for bots that report the quota
-  (`STATUSLINE_USAGE`, `~/.local/state/claude/usage.json`); a broken input replaces nothing. Gate test
+- `tools/statusline.sh` is the unified status line for Claude Code and Antigravity CLI (`agy`) (`"statusLine": {"type": "command", "command": ".../statusline.sh"}`
+  in settings.json): one line with the model, the context used and the quota/rate limits (Claude Code 5-hour/7-day or
+  `agy` per-model quota), then, when present, the task line an agent keeps (`STATUSLINE_PROGRESS`), the builds running
+  (`STATUSLINE_BUILD_OUT`), the machine lock's line (`STATUSLINE_LOCK`, `lock.sh` beside it by default) and the bots'
+  mode lines (`STATUSLINE_BOT_LINE`, files separated by `:`). `STATUSLINE_DETAIL=1` gives two lines instead: the model,
+  the folder, the git branch (`*` with tracked changes) and `STATUSLINE_ACCOUNT`, a label written to no file; then a
+  context bar, the session's time, cost and lines added/removed (when present), quota (`STATUSLINE_WEEK=1` adds the
+  7-day quota), and the rest. `STATUSLINE_COLOR=1` colors them (context green, yellow from 50% and red from 75%). It
+  saves the incoming JSON (`STATUSLINE_DIR`: `$CLAUDE_CONFIG_DIR/usage` for Claude Code, or
+  `~/.gemini/antigravity-cli/usage` for `agy`), the latest and one per session, plus a short `usage.json` for bots
+  (`STATUSLINE_USAGE`: `~/.local/state/{claude,agy}/usage.json`); a broken input replaces nothing. Gate test
   `tools/test-statusline.sh`.

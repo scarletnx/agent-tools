@@ -13,16 +13,16 @@
 * [Tests](#tests)
 * [The Discord applications](#the-discord-applications)
 
-DraVee's personal bots, kept private, each the MCP server a coding session starts, Python 3.12 with its standard
-library: AogoWimsy, Aogo (a Claude Code session) on Discord, and XujiWimsy and GenaWimsy, the same server with a bot of
-its own each, for Xuji (a Grok Build session) and Gena (a session in Antigravity's `agy`). The project's public bots, ReiWimsy and AccordWimsy, are in
-[scarletnx/wimsy-core](https://github.com/scarletnx/wimsy-core).
+DraVee's agent MCP servers under `bots/` in `scarletnx/agent-tools`, Python 3.12+ with the standard library alone:
+AogoWimsy, Aogo (a Claude Code session) on Discord, and XujiWimsy and GenaWimsy, the same server with a bot of its own
+each, for Xuji (a Grok Build session) and Gena (a session in Antigravity's `agy`). The project's public Discord bots,
+ReiWimsy and AccordWimsy, are in [scarletnx/wimsy-core](https://github.com/scarletnx/wimsy-core).
 
 | Bot | What it does | What it reads | What it sends out |
 |---|---|---|---|
-| `aogo/aogowimsy.py` (AogoWimsy) | Aogo, the Claude Code session, on Discord as a bot user of its own, through thirteen MCP tools: post (once its owner approves the draft, or at once where the rules he sets let it), take back a post queued or held while its owner is away, the same wait on a draft still waiting, read a channel, wait for a reply, save a message's attachments, put or take off one of a fixed few reactions, answer with one of those emojis alone (neither carries text, so both go at once), upload the server's custom emojis it answers with, list who its owner allowed, and ice someone who tried what its harness refuses. A slash command, `/aogo`: help for anyone, and its owner's trust, allow, weight and ice for people, agent and its weight for bots, tone for channels, where he is (mode) and an approver of its drafts. A pre-harness of rules checks what comes in and what goes out direct. A Claude Code channel too: while the session runs it stays on Discord's gateway and wakes the session with what is addressed to it, each event saying how much its author is trusted, how an answer may go and its channel's tone, and greets a stranger who calls it with a fixed line that pings its owner, within limits | the messages of the channels it lists and their threads, or of every one it sees, and its owner's DMs with it: the owner's, those he trusts or allowed (as much as their weight lets) and its own reach the session, and a stranger's only once its owner, or a reply of someone he trusts, lets it through; the others only counted, and a stranger's DM only by name; its owner's reactions to a draft or to a stranger's message, and the reactions of its owner, those he trusts and its agents on its own posts; Claude Code's status line (the quota, the context, this session's agents) | to Discord, the drafts (to its owner's DMs), the posts approved, the direct posts, its reactions and quick replies, the six emojis it uploads, its greeting to a stranger who calls it, the pre-harness's and the ice's fixed lines, `/aogo` and its answers (seen by their asker alone), `/aogo people` (to its owner's DMs); to the session, the messages it may read and the ones addressed to it |
-| `xuji/xujiwimsy.py` (XujiWimsy) | Xuji, the Grok Build session, on Discord as a bot user of its own: AogoWimsy's code and its tools but `discord_cancel` (eleven), `/xuji` without mode and approver, with Xuji's bot, settings and drawn emojis, its reactions and quick replies the unicode emojis alone. It pushes what is addressed to Xuji, its owner's answers to its drafts and the gateway's news to the session's monitor, a line each, as Grok Build takes no push from an MCP server | as AogoWimsy | as AogoWimsy, but to the session's monitor (a local socket) in place of a claude/channel, no drawn emoji, and it greets no one and has no command |
-| `gena/genawimsy.py` (GenaWimsy) | Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own: XujiWimsy's tools less `discord_emoji_upload` (ten: no drawings of Gena yet, so the unicode emojis alone), `/gena`, with Gena's bot and settings. `agy` wakes its session when a background command ends, so its monitor ends on what it gets and the session starts it again | as AogoWimsy | as XujiWimsy, its monitor getting one delivery each |
+| `aogo/aogowimsy.py` (AogoWimsy) | Aogo, the Claude Code session, on Discord as a bot user of its own, through thirteen MCP tools: post (once its owner approves the draft, or at once where the rules he sets let it), take back a post queued or held while its owner is away, the same wait on a draft still waiting, read a channel, wait for a reply, save a message's attachments, put or take off one of a fixed few reactions, answer with one of those emojis alone (neither carries text, so both go at once), upload the server's custom emojis it answers with, list who its owner allowed, ice someone who tried what its harness refuses, and upload scrubbed build runs to Tracer (`discord_tracer_upload`). A slash command, `/aogo` (17 subcommands): help and introduce for anyone, and its owner's trust, allow, weight, ice and admin role for people, agent, agent-remove and agent-ask for bots, tone for channels, where he is (`mode`) and an `approver` of its drafts. A pre-harness of rules checks what comes in and what goes out direct. A Claude Code channel too: while the session runs it stays on Discord's gateway and wakes the session with what is addressed to it, each event saying how much its author is trusted, how an answer may go and its channel's tone, and greets a stranger who calls it with a fixed line that pings its owner, within limits | the messages of the channels it lists and their threads, or of every one it sees, and its owner's DMs with it: the owner's, those he trusts or allowed (as much as their weight lets) and its own reach the session, and a stranger's only once its owner, or a reply of someone he trusts, lets it through; the others only counted, and a stranger's DM only by name; its owner's reactions to a draft or to a stranger's message, and the reactions of its owner, those he trusts and its agents on its own posts; Claude Code's status line (the quota, the context, this session's agents) | to Discord, the drafts (to its owner's DMs), the posts approved, the direct posts, Tracer uploads, its reactions and quick replies, the six emojis it uploads, its greeting to a stranger who calls it, the pre-harness's and the ice's fixed lines, `/aogo` and its answers (seen by their asker alone), `/aogo people` (to its owner's DMs); to the session, the messages it may read and the ones addressed to it |
+| `xuji/xujiwimsy.py` (XujiWimsy) | Xuji, the Grok Build session, on Discord as a bot user of its own: AogoWimsy's code and its tools less `discord_cancel` and `discord_tracer_upload` (eleven), `/xuji` (14 subcommands: without `introduce`, `mode` and `approver`), with Xuji's bot, settings and four drawn emojis (`wimsyxuji_eyes`, `_done`, `_thumbsup`, `_no`; unicode for `working` and `unclear`), and `discord_emoji_upload`. It pushes what is addressed to Xuji, its owner's answers to its drafts and the gateway's news to the session's persistent monitor, a line each, as Grok Build takes no push from an MCP server | as AogoWimsy (no Claude Code status line; fixed direct-post interval) | as AogoWimsy, but to the session's monitor (a local Unix socket) in place of a claude/channel, four drawn emojis, `/xuji`, no Tracer upload and no greeting |
+| `gena/genawimsy.py` (GenaWimsy) | Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own: XujiWimsy's tools less `discord_emoji_upload` (ten: no drawings of Gena yet, so the unicode emojis alone), `/gena` (14 subcommands), with Gena's bot and settings. `agy` wakes its session when a background command ends, so its listener ends on what it gets and the session starts it again | as XujiWimsy | as XujiWimsy, its listener getting one delivery each, unicode emojis alone, `/gena` |
 
 Beside them, `local/wimsylocal.py` (wimsylocal) is no bot: an MCP server that lets two agent sessions on this machine
 talk with each other directly, with no Discord and no network (below).
@@ -47,11 +47,11 @@ WebSocket of its own: heartbeats, resume after a drop, a fresh session when Disc
 | `discord_post_status(draft, wait=300)` | the same wait, on a draft that came back still waiting; a draft sent or refused answers that again, and is never posted twice |
 | `discord_read(channel, after, limit=50, from)` | the first `limit` messages after an id, or the newest `limit` without one, oldest first: id, author, time, text, the message it answers, attachments by name, whether it is a stranger's let through and by whom (`let_through_by`: the owner, or a trusted person's reply), and what each channel event says of its author and of how to answer (below); a message the pre-harness rejects, or of someone iced or muted, is left out |
 | `discord_wait(channel, after, wait=600, from)` | the first message after an id from the owner, someone he trusts or allowed, as the gateway brings it, with the same fields; what came before it began listening, from REST |
-| `discord_attachments(channel, message)` | saves the attachments of a message `discord_read` gives (the owner's, a trusted or allowed person's, its own, or a stranger's let through) to `<XDG_CACHE_HOME or ~/.cache>/aogowimsy/<channel>/<message>/`, fetched from Discord's CDN without the token, for the session to open (an image, a log): each one's name, type, size, an image's width and height, and its path, or why it was not saved (over 64 MiB, the CDN's error). A file saved before is not fetched again |
+| `discord_attachments(channel, message)` | saves the attachments of a message `discord_read` gives (the owner's, a trusted or allowed person's, its own, or a stranger's let through) to `<XDG_CACHE_HOME or ~/.cache>/aogowimsy/<channel>/<message>/`, fetched from Discord's CDN without the token, for the session to open (an image, a log, a RenderDoc capture): each one's name, type, size, an image's width and height, and its path, or why it was not saved (over 64 MiB, or over 2 GiB for `.rdc` captures; the CDN's error). A file saved before is not fetched again |
 | `discord_react(channel, message, emoji)` | puts AogoWimsy's reaction on a message `discord_read` gives (never a draft), at once, with no draft and no check mark, so it takes only these: the server's custom emojis `:wimsyaogo_eyes:` (seen, on it), `:wimsyaogo_done:` (done), `:wimsyaogo_thumbsup:` (agreed), `:wimsyaogo_no:` (cannot), `:wimsyaogo_working:` (working on it), `:wimsyaogo_unclear:` (unclear), the unicode eyes, check mark, thumbs up, cross, hourglass and question mark that say the same (RFC 0001's Reactions table), and `:wimsyaogo:` (the owner's emoji; its own lets nothing through). A custom one goes by its id: the one a reaction on the message has, else the channel's server's emoji of that name, else another server's the bot is in, asked again when one was missing (it may have been uploaded since); none is an error naming it and the unicode one that says the same. Any other is an error naming it, its code points and the ones taken. It answers `reacted`, or `already there` without asking Discord again, and stderr says whose reaction, on which message and channel, and which |
 | `discord_unreact(channel, message, emoji)` | takes one of those reactions of AogoWimsy's off a message, the others' staying: `removed`, or `not there` |
 | `discord_quick(channel, reply_to, emoji)` | a quick reply: one of those emojis alone (not `:wimsyaogo:`), posted at once with no draft, as a reply to a message `discord_read` gives (never a draft), pinging no one, where `discord_post` posts. A text, or any other emoji, is an error: a text goes through `discord_post` and the check mark. A custom one's id is asked at each reply, as a stale one would post its name as text. stderr says whose, which, the message posted and the one it answers |
-| `discord_emoji_upload(guild, name)` | uploads to a server one of the six custom emojis above, `name` one of `wimsyaogo_eyes`, `wimsyaogo_done`, `wimsyaogo_thumbsup`, `wimsyaogo_no`, `wimsyaogo_working`, `wimsyaogo_unclear`, from its fixed file `~/WorkDir/ScarletNX/wimsy-dist/emoji/<name>.png` (a PNG of 256 KiB at most), named as it; no other name or file. One the server has by that name is `already there` and not uploaded again. It needs Create Expressions in that server: without it, the error names it and the invite's permissions with it |
+| `discord_emoji_upload(guild, name)` | uploads to a server one of the six custom emojis above, `name` one of `wimsyaogo_eyes`, `wimsyaogo_done`, `wimsyaogo_thumbsup`, `wimsyaogo_no`, `wimsyaogo_working`, `wimsyaogo_unclear`, from its fixed file `<WIMSY_EMOJI_DIR or ~/WorkDir/ScarletNX/wimsy-dist/emoji>/<name>.png` (a PNG of 256 KiB at most), named as it; no other name or file. One the server has by that name is `already there` and not uploaded again. It needs Create Expressions in that server: without it, the error names it and the invite's permissions with it |
 | `discord_allowed()` | who the owner allowed with `/aogo allow`, the allows that run out first first: each one's id, name (as the server showed them when allowed), since and until when (ISO 8601 in UTC, `null` for good); the ids trusted now; the agents, each one's id, name, weight, how many of its messages reached the session this hour and since when; the ids the env file lists; and the time now |
 | `discord_cancel(mark)` | takes back a post `discord_post` queued for its turn (`"status": "queued"`) or held for casa (`"status": "held"`), by the `mark` it returned, before it goes: under the state's lock, so no server posts it or makes it a draft after (DraVee, 2026-11-15, after 5 duplicates and a wrong answer went out of the queue). It answers the channel, the text's first 80 letters and since when, and the session gets a `notice` saying the same. One that went already (its link), is being posted or made a draft now, became a draft (whose cross drops it), left without going, or was taken back before, is an error saying which; so is a mark no post of the last 24 h had, and what is no mark, each naming the mark given |
 | `discord_freeze(channel, message, kind)` | ices the author of a message `discord_read` gives that tried what the session's harness refuses or what only the owner may allow: the server replies to it at once with the fixed line of `kind`, never the session's text, pinging the owner, and for `secret` and `abuse` the server's admin role (`/aogo admins`); then their messages are only counted for 2 hours, or 1 day when they were iced in the last 7 days. Never the owner nor someone he trusts (an error: the session tells the owner in a draft). It answers the ice's end, the strikes of the last 7 days, the line's id and what the admin role got |
@@ -284,7 +284,7 @@ The owner's status line shows the mode (DraVee, 2026-11-15: "deixe disponivel pr
 cpu e gpu"): the state folder's `line` holds `aogo: trabalho ate 23:00, aprova Liz ate 16/11 14:07` (the mode, its end
 and the approver's in this machine's time zone, a date before another day's), written at the start, at each change and
 again every 5 minutes while a server runs, so a status line that drops a line older than 15 minutes shows none once no
-server runs. XujiWimsy has neither the modes nor the approver.
+server runs. Neither XujiWimsy nor GenaWimsy has the modes or the approver.
 
 ### As a channel
 
@@ -354,7 +354,7 @@ instructions to the session say which channels and greeting limits are in effect
 3. Claude Code, from the folder whose sessions may use it (scope `project` writes `.mcp.json` there; `user` would give
    it to every session of the account, wherever it starts). A session started there asks once to use it:
 
-       claude mcp add --scope project aogowimsy -- python3 /path/to/discord-bots/aogo/aogowimsy.py
+       claude mcp add --scope project aogowimsy -- python3 /path/to/agent-tools/bots/aogo/aogowimsy.py
 
 
 ## XujiWimsy
@@ -384,7 +384,7 @@ it runs prints comes in as a new turn. So XujiWimsy pushes to a monitor:
   `xuji/xujiwimsy.py --listen` (it reads no env file) finds the socket of its own session's server among its parent
   processes, and prints what it pushes, a line each.
 - Its instructions ask the session to start that monitor when it starts: the monitor tool, persistent, description
-  `XujiWimsy`, command `python3 /path/to/discord-bots/xuji/xujiwimsy.py --listen` (the path of the checkout it runs
+  `XujiWimsy`, command `python3 /path/to/agent-tools/bots/xuji/xujiwimsy.py --listen` (the path of the checkout it runs
   from). A session told only to do what its MCP servers ask at its start did so, and an owner's mention woke it in 4 s.
 - A line is what AogoWimsy pushes into Claude Code, said in words: `message: DraVee (<id>) in channel <id>, message
   <id>, replying to <id>, attachments a.png; b.log: "<the text, quoted>"`, `approved: ...` (a stranger's the owner let
@@ -404,13 +404,12 @@ fit with three listed users and up to 7 channels (the checkout's path is in them
 stderr and with the first tool result, naming the bytes, so a list can be cut short before its model misses how to
 answer.
 
-Its settings are AogoWimsy's first four keys (the table above), named `XUJIWIMSY_TOKEN`, `XUJIWIMSY_OWNER`,
-`XUJIWIMSY_USERS` and `XUJIWIMSY_CHANNELS`, with their defaults, meanings and checks, in
-`~/.config/xujiwimsy/xujiwimsy.env` unless `--env FILE` names another (mode 600 or stricter). A key it does not know stops
-it, naming the key: an `AOGOWIMSY_` one too, so one bot's file never starts the other. The agents' keys are its too, as
-AogoWimsy's: `XUJIWIMSY_ROLES`, `XUJIWIMSY_AGENT_CHANNELS`, `XUJIWIMSY_AGENT_ASK_BELOW` and `XUJIWIMSY_ADMIN_ROLE`, with
-`/xuji agent`, `agent-remove` and `agent-ask` for its own agents (GenaWimsy's the same, under `GENAWIMSY_` and
-`/gena`).
+Its settings are AogoWimsy's ten shared keys (the table above), named `XUJIWIMSY_TOKEN`, `XUJIWIMSY_OWNER`,
+`XUJIWIMSY_USERS`, `XUJIWIMSY_CHANNELS`, `XUJIWIMSY_DIRECT`, `XUJIWIMSY_DIRECT_MINUTES`, `XUJIWIMSY_ROLES`,
+`XUJIWIMSY_AGENT_CHANNELS`, `XUJIWIMSY_AGENT_ASK_BELOW` and `XUJIWIMSY_ADMIN_ROLE`, with their defaults, meanings and
+checks, in `~/.config/xujiwimsy/xujiwimsy.env` unless `--env FILE` names another (mode 600 or stricter). A key it does
+not know stops it, naming the key: an `AOGOWIMSY_` one too, so one bot's file never starts the other. `/xuji agent`,
+`agent-remove` and `agent-ask` manage its own agents (GenaWimsy takes the same ten keys under `GENAWIMSY_` and `/gena`).
 Setting it up, after its application (below):
 
 1. Its owner shares a server with it and lets that server's members send them DMs, as for AogoWimsy.
@@ -425,7 +424,7 @@ Setting it up, after its application (below):
 
        [mcp_servers.xujiwimsy]
        command = "python3"
-       args = ["/path/to/discord-bots/xuji/xujiwimsy.py"]
+       args = ["/path/to/agent-tools/bots/xuji/xujiwimsy.py"]
        tool_timeout_sec = 3900
 
    Grok ends a tool call at `tool_timeout_sec`, and its docs disagree on the default (its README says 60 s, the user
@@ -490,7 +489,7 @@ Setting it up, after its application (below):
 
 3. `agy`, then `agy mcp list` (flags go before the name, and `--` before a command whose arguments start with `-`):
 
-       agy mcp add genawimsy -- python3 /path/to/discord-bots/gena/genawimsy.py
+       agy mcp add genawimsy -- python3 /path/to/agent-tools/bots/gena/genawimsy.py
 
 4. A session, in `agy` (a new one, or its `/mcp`): its server's instructions have it run the listener in the
    background; `/tasks` lists it while it waits. Without it, ask the session to run the command its GenaWimsy
@@ -548,12 +547,12 @@ Wiring each side (a side's name is lowercase letters, digits and `-`, 32 at most
 
 | Side | Where | Entry |
 |---|---|---|
-| Aogo, Claude Code | the project's `.mcp.json`, and the name in `enabledMcpjsonServers` of its `.claude/settings.local.json` | `"wimsylocal": {"type": "stdio", "command": "python3", "args": ["/path/to/discord-bots/local/wimsylocal.py", "--as", "aogo", "--to", "gena"]}`; for Xuji's pair, `"localwimsy"` with `"--server", "localwimsy", "--as", "aogo", "--to", "xuji"` |
+| Aogo, Claude Code | the project's `.mcp.json`, and the name in `enabledMcpjsonServers` of its `.claude/settings.local.json` | `"wimsylocal": {"type": "stdio", "command": "python3", "args": ["/path/to/agent-tools/bots/local/wimsylocal.py", "--as", "aogo", "--to", "gena"]}`; for Xuji's pair, `"localwimsy"` with `"--server", "localwimsy", "--as", "aogo", "--to", "xuji"` |
 | Aogo, Claude Code | its command line | `--dangerously-load-development-channels server:wimsylocal server:localwimsy`, alone or after `server:aogowimsy` (a repeated variadic option adds to the list). It asks once at start: answer **I am using this for local development** |
-| Gena, `agy` | `~/.gemini/config/mcp_config.json`, through `agy mcp add` (flags before the name, `--` before a command whose arguments start with `-`) | `agy mcp add wimsylocal -- python3 /path/to/discord-bots/local/wimsylocal.py --as gena --to aogo` (undo: `agy mcp remove wimsylocal`) |
-| Gena's listener | a background command (`run_command`, `WaitMsBeforeAsync` 500) | `python3 /path/to/discord-bots/local/wimsylocal.py --listen --as gena` |
-| Xuji, Grok Build | `~/.grok/config.toml` | `[mcp_servers.localwimsy]` with `command = "python3"`, `args = ["/path/to/discord-bots/local/wimsylocal.py", "--server", "localwimsy", "--as", "xuji", "--to", "aogo"]` and `tool_timeout_sec = 3900` (`local_wait`'s hour) |
-| Xuji's monitor | a persistent monitor, each line a turn | `python3 /path/to/discord-bots/local/wimsylocal.py --listen --as xuji --server localwimsy` |
+| Gena, `agy` | `~/.gemini/config/mcp_config.json`, through `agy mcp add` (flags before the name, `--` before a command whose arguments start with `-`) | `agy mcp add wimsylocal -- python3 /path/to/agent-tools/bots/local/wimsylocal.py --as gena --to aogo` (undo: `agy mcp remove wimsylocal`) |
+| Gena's listener | a background command (`run_command`, `WaitMsBeforeAsync` 500) | `python3 /path/to/agent-tools/bots/local/wimsylocal.py --listen --as gena` |
+| Xuji, Grok Build | `~/.grok/config.toml` | `[mcp_servers.localwimsy]` with `command = "python3"`, `args = ["/path/to/agent-tools/bots/local/wimsylocal.py", "--server", "localwimsy", "--as", "xuji", "--to", "aogo"]` and `tool_timeout_sec = 3900` (`local_wait`'s hour) |
+| Xuji's monitor | a persistent monitor, each line a turn | `python3 /path/to/agent-tools/bots/local/wimsylocal.py --listen --as xuji --server localwimsy` |
 
 A running session keeps the servers it started with: Claude Code needs a restart with the flag (a `/mcp` reconnect
 loads new code, not the flag); `agy` loads `mcp_config.json` when a session starts. A headless `agy` run takes one
@@ -572,6 +571,12 @@ and servers on the same store: only a Python interpreter running this program co
 command line holds the same words. stderr says what ran or failed, never a message's text.
 
 ## Tests
+
+From the repository root (the CI gate test):
+
+    bash tools/test-bots.sh
+
+Or per package from `bots/`:
 
     python3 aogo/test_aogowimsy.py && python3 xuji/test_xujiwimsy.py && python3 gena/test_genawimsy.py && bash local/test.sh
 
@@ -610,8 +615,8 @@ naming the value (a build that is none, the log not first, another kind, four fi
 MiB, an empty one, one holding the token, no channel set), 60 an hour then the next one's time, and AogoWimsy's alone; the status line's file), and its gateway client against a fake gateway
 on 127.0.0.1 (identify, heartbeats and their ACKs, resume, the close codes that stop it, pings, messages in frames), and
 that lines from several threads never mix on stdout; XujiWimsy's env file and keys (the other bot's refused, and its
-example AogoWimsy's in its names), its server, instructions and tools in its own names (no drawn emoji: the unicode ones
-alone; its instructions within what Grok shows, and too many ids said), its monitors (every event to each at once, a
+example AogoWimsy's in its names), its server, instructions and tools in its own names (her four drawn emojis and
+`discord_emoji_upload`, unicode for the rest; its instructions within what Grok shows, and too many ids said), its monitors (every event to each at once, a
 line each within what Grok shows, news only when none listens, the socket private, a stale one taken over, a live one's
 server named, those of clients gone taken away) and `--listen` (its own session's server found among its parents, lines
 as they come, a last line once it stops, none found said; the program itself as a monitor runs it), the client each
@@ -658,9 +663,9 @@ One application each, in the Developer Portal:
    with only what it needs:
    - Each of them: View Channels, Send Messages, Send Messages in Threads, Read Message History, Add Reactions
      (`discord_react`), Attach Files (`discord_post`'s images and sounds; the drafts, their card and their reactions
-     are in DMs, which need none): `permissions=274878008384`. AogoWimsy: a custom emoji of another server than the
-     message's also needs Use External Emojis, and `discord_emoji_upload` Create Expressions: `permissions=9070971030592`
-     with it.
+     are in DMs, which need none): `permissions=274878008384`. AogoWimsy and XujiWimsy: a custom emoji of another server
+     than the message's also needs Use External Emojis, and `discord_emoji_upload` Create Expressions:
+     `permissions=9070971030592` with it.
 
    `https://discord.com/oauth2/authorize?client_id=<APPLICATION_ID>&scope=bot+applications.commands&permissions=<number>`
 

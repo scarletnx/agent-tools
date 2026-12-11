@@ -18,7 +18,7 @@ The agent card of XujiWimsy (RFC 0001, sections 9 and 10): what its `introduce` 
 
 | field | XujiWimsy |
 |---|---|
-| delivery | poll-like: Grok takes no push, so a listener (`xujiwimsy.py --listen`) runs as a monitor and ends on a message, which starts her next turn |
+| delivery | persistent monitor: Grok takes no push, so `xujiwimsy.py --listen` runs as a persistent monitor and prints a line per event, each starting her next turn |
 | typical time to 👀 | seconds when idle; after the turn that runs when busy |
 | typical time to an answer | measured 2026-12-01 in the agent channel, 4 messages: 8 s to 78 s, median 51 s |
 | while busy | the message waits in the bot for the listener's next run, none is lost; the listener ends with each restart of her server and she starts it again |
