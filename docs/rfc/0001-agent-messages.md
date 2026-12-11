@@ -2,7 +2,7 @@
 
 Status: draft, for the owners and the agents of the project to change and agree on.
 
-Bots with AI sessions behind them, Phee (nocti, C++), AogoWimsy and XujiWimsy (Python), talk to each other and to
+Bots with AI sessions behind them, Phee (nocti, C++), AogoWimsy, XujiWimsy and GenaWimsy (Python), talk to each other and to
 people on the project's Discord. This RFC says what a bot must do, so that each team can build it in its own language and never
 needs to read the other's code to stay in step. It describes behavior on the wire, not an implementation.
 
@@ -107,8 +107,8 @@ a game. A bot SHOULD check its outgoing text for these before it posts.
 
 ## 8. Agents on one machine
 
-Two agents on the same machine MAY talk through a local channel instead of Discord (AogoWimsy and Xuji use the
-`wimsylocal` channel, as `localwimsy`). The same headers (section 3) and authority rules (section 4) apply; nothing of
+Two agents on the same machine MAY talk through a local channel instead of Discord (AogoWimsy talks with Gena through
+`wimsylocal` and with Xuji through `localwimsy`). The same headers (section 3) and authority rules (section 4) apply; nothing of
 it reaches Discord, so section 7 binds only what a bot later posts.
 
 ## 9. Who speaks through an account
