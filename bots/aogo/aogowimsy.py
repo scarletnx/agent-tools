@@ -31,7 +31,7 @@ never starts the other one's bot. Its tools:
     discord_unreact      takes one of those reactions of the bot's off a message
     discord_quick        a reply that is one emoji of Identity.quick alone, posted at once and with no draft: no text
     discord_emoji_upload uploads one of the server's DRAWN emojis from its fixed file in EMOJI_FOLDER, by its name
-                         (AogoWimsy alone: XujiWimsy answers with the unicode emojis)
+                         (AogoWimsy and XujiWimsy; GenaWimsy answers with the unicode emojis alone)
     discord_allowed      who the owner allowed with /aogo allow, and until when, and who he trusts (AogoWimsy alone)
     discord_freeze       ices the author of a message that tried what the harness refuses: the server's fixed line
                          of the kind (ICE_LINES) as a reply, and their messages only counted for a time (AogoWimsy
@@ -122,10 +122,11 @@ may go (about), so the session needs no rule in its head, and its channel's tone
 thread its channel's): a hint of how much work an answer is worth there, playful or serious, and serious for a playful
 channel's message that opens with the trigger SERIOUS. discord_freeze, or a rule, ices a person: ICE_LINES's line
 pinging the owner (and for a secret or abuse the server's admin role, /aogo admins), their messages only counted for
-ICE_FIRST, or ICE_AGAIN when iced within STRIKES_FOR; never the owner nor a trusted person. XujiWimsy does the same
-under /xuji. Every server of the bot hears a use of it: the first to take the state's lock answers it, at once
+ICE_FIRST, or ICE_AGAIN when iced within STRIKES_FOR; never the owner nor a trusted person. XujiWimsy and GenaWimsy do
+the same under /xuji and /gena. Every server of the bot hears a use of it: the first to take
+the state's lock answers it, at once
 (Discord takes an answer for 3 s, so a use is answered in a thread of its own, ahead of the gateway's queue), and
-every one tells its session. XujiWimsy has no command.
+every one tells its session.
 
 Discord's REST API v10 (urllib) reads and posts; its gateway (a WebSocket of its own, ssl and socket) hears. It works
 in the channels <PREFIX>_CHANNELS lists and their threads, or in every one Discord lets it see when it lists none,
@@ -192,7 +193,7 @@ from typing import NamedTuple
 
 VERSION = '1.5.0'
 API = 'https://discord.com/api/v10'
-AGENT = f'DiscordBot (https://github.com/scarletnx/discord-bots, {VERSION})'
+AGENT = f'DiscordBot (https://github.com/scarletnx/agent-tools, {VERSION})'
 
 
 class Identity(NamedTuple):
@@ -655,6 +656,14 @@ INVITE = 1 << 10 | 1 << 11 | 1 << 6 | 1 << 16 | 1 << 38 | ATTACH_FILES
 # channel types (a DM, a group DM; the three threads) and a reply's message type
 DM, GROUP_DM, THREADS, REPLY = 1, 3, (10, 11, 12), 19
 SNOWFLAKE = re.compile(r'[0-9]{17,20}')
+ANY_MENTION = re.compile(r'<@[!&]?([0-9]{17,20})>')
+WORD_RE = re.compile(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*")
+NON_ALPHA = re.compile(r'[^a-z]+')
+SESSION_ID_RE = re.compile(r'[A-Za-z0-9_-]+')
+BAD_FILENAME = re.compile(r'[\x00-\x1f\x7f/\\]')
+CTRL_CHARS = re.compile(r'[\x00-\x1f\x7f]')
+SAFE_NAME_RE = re.compile(r'[;\r\n]')
+BRIDGE_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a LAN lookup goes through no proxy
 TOKEN_LETTER = re.compile(r'[A-Za-z0-9._-]')
 WAITING = re.compile(
     r'(waiting|sending|not sent): to ([0-9]{17,20})(?: replying to ([0-9]{17,20}))?'
@@ -1006,12 +1015,12 @@ def ask_bridge(url, secret, message, webhook, timeout=BRIDGE_TIMEOUT):
     key = secret.encode()
     sign = hmac.new(key, f'request\n{now}\n{path}'.encode(), hashlib.sha256).hexdigest()
     request = urllib.request.Request(url + path, headers={'X-Wimsy-Time': now, 'X-Wimsy-Sign': sign})
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # a lookup on the LAN goes through no proxy
     try:
-        with opener.open(request, timeout=timeout) as answer:
+        with BRIDGE_OPENER.open(request, timeout=timeout) as answer:
             body, signed = answer.read(BRIDGE_MOST + 1), answer.headers.get('X-Wimsy-Sign') or ''
     except urllib.error.HTTPError as error:
-        text = error.read(BRIDGE_MOST).decode('utf-8', 'replace')
+        with error:
+            text = error.read(BRIDGE_MOST).decode('utf-8', 'replace')
         try:
             text = json.loads(text)['error']
         except (ValueError, KeyError, TypeError):
@@ -1028,7 +1037,6 @@ def ask_bridge(url, secret, message, webhook, timeout=BRIDGE_TIMEOUT):
         got = json.loads(body)
     except ValueError:
         raise BridgeError(f'{url} answered {shown(body.decode("utf-8", "replace"))}, not JSON') from None
-    ids = re.compile('[0-9]{17,20}')
     if (
         not isinstance(got, dict)
         or not isinstance(got.get('webhook'), bool)
@@ -1036,8 +1044,8 @@ def ask_bridge(url, secret, message, webhook, timeout=BRIDGE_TIMEOUT):
         or got['bridged']
         and not (
             isinstance(got.get('author'), str)
-            and ids.fullmatch(got['author'])
-            and (got.get('linked') is None or isinstance(got['linked'], str) and ids.fullmatch(got['linked']))
+            and SNOWFLAKE.fullmatch(got['author'])
+            and (got.get('linked') is None or isinstance(got['linked'], str) and SNOWFLAKE.fullmatch(got['linked']))
             and (got.get('name') is None or isinstance(got['name'], str))
         )
         or not got['bridged']
@@ -1152,7 +1160,7 @@ def words_of(text):
         if letter.isalpha() and not unicodedata.name(letter, '').startswith('LATIN')
     ]
     # an apostrophe inside a word keeps it whole: English's what's and don't, French's c'est
-    return re.findall(r"[^\W\d_]+(?:['\u2019][^\W\d_]+)*", plain.lower().replace('\u2019', "'")), others
+    return WORD_RE.findall(plain.lower().replace('\u2019', "'")), others
 
 
 def other_language(languages, want):
@@ -1688,15 +1696,18 @@ class Discord:
             except ValueError:
                 raise DiscordError(f'Discord answered {method} {path} with something that is not JSON') from None
 
-    def download_to(self, url, out, most):
-        """an attachment from Discord's CDN (or, in the tests, from where the API is), without the token, written to
-        out CHUNK bytes at a time; the bytes written. A DiscordError for one longer than most bytes or for the CDN; a
-        failed write raises the OSError of out"""
+    def _check_cdn(self, url):
         api = urllib.parse.urlsplit(self.api)
         if not url.startswith(CDN) and not url.startswith(f'{api.scheme}://{api.netloc}/attachments/'):
             raise DiscordError(
                 f'an attachment at {url}: {self.identity.title} fetches them from {" or ".join(CDN)} alone'
             )
+
+    def download_to(self, url, out, most):
+        """an attachment from Discord's CDN (or, in the tests, from where the API is), without the token, written to
+        out CHUNK bytes at a time; the bytes written. A DiscordError for one longer than most bytes or for the CDN; a
+        failed write raises the OSError of out"""
+        self._check_cdn(url)
         try:
             got = urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': AGENT}), timeout=60)
         except urllib.error.HTTPError as error:
@@ -1723,11 +1734,7 @@ class Discord:
     def download(self, url, most=None):
         """an attachment's bytes from Discord's CDN (or, in the tests, from where the API is), without the token;
         a DiscordError for one longer than most bytes"""
-        api = urllib.parse.urlsplit(self.api)
-        if not url.startswith(CDN) and not url.startswith(f'{api.scheme}://{api.netloc}/attachments/'):
-            raise DiscordError(
-                f'an attachment at {url}: {self.identity.title} fetches them from {" or ".join(CDN)} alone'
-            )
+        self._check_cdn(url)
         try:
             with urllib.request.urlopen(urllib.request.Request(url, headers={'User-Agent': AGENT}), timeout=60) as got:
                 data = got.read() if most is None else got.read(most + 1)
@@ -1768,17 +1775,10 @@ def multipart(body, files):
     return b''.join(parts), f'multipart/form-data; boundary={boundary}'
 
 
-NAMED = re.compile(r'<@!?([0-9]{17,20})>')
-
-
 def named_users(text):
     """the users a post names with <@id> (or <@!id>), in order, each once, at most Discord's 100: the only ones it
     pings; a role, @everyone and @here never ping"""
-    seen = []
-    for user in NAMED.findall(text):
-        if user not in seen:
-            seen.append(user)
-    return seen[:100]
+    return list(dict.fromkeys(MENTION.findall(text)))[:100]
 
 
 def post_mentions(text):
@@ -2263,7 +2263,7 @@ class Store:
 def file_name(name, fallback):
     """an attachment's name as a file of its message's folder: no slash, control letter or leading dot, at most 200
     bytes with its suffix kept; fallback when nothing is left"""
-    name = re.sub(r'[\x00-\x1f\x7f/\\]', '_', name or '').lstrip('.')
+    name = BAD_FILENAME.sub('_', name or '').lstrip('.')
     stem, suffix = os.path.splitext(name)
     if len(suffix.encode()) > 20:
         stem, suffix = name, ''
@@ -2315,8 +2315,8 @@ def mentions_me(message, me, roles):
         return True
     if any(role in roles for role in message.get('mention_roles') or []):
         return True
-    written = set(re.findall(r'<@[!&]?([0-9]{17,20})>', message.get('content') or ''))
-    return me in written or bool(written & set(roles))
+    written = set(ANY_MENTION.findall(message.get('content') or ''))
+    return me in written or not written.isdisjoint(roles)
 
 
 def bot_roles(roles, me):
@@ -2413,7 +2413,7 @@ def reaction_meaning(emoji):
         return REACTED.get(plain, 'none')
     lower = name.lower()
     found = next((meaning for word, meaning in REACTED_NAMES if word in lower), None)
-    if found is None and 'no' in re.split('[^a-z]+', lower):
+    if found is None and 'no' in NON_ALPHA.split(lower):
         found = 'no, or disagreed'
     return found or 'none'
 
@@ -2794,7 +2794,7 @@ class Wimsy:
         self.session = environ.get('CLAUDE_CODE_SESSION_ID') or None
         # a /clear gives the session a new id while CLAUDE_CODE_SESSION_ID keeps the first: the status line marks its
         # file with the Claude Code that runs it (claude_pid), and status_file follows this one's
-        self.claude = claude_process(os.getppid())
+        self.claude = claude_process(os.getppid()) if settings.identity.claude else None
         self.title = settings.identity.title
         self.hub = hub or Hub()
         self.files = Path(files) if files else saves_folder(settings.identity.server)  # where discord_attachments saves
@@ -2966,7 +2966,7 @@ class Wimsy:
         if item and item['until'] is not None:
             said += f' ate {local_time(item["until"], now)}'
         if approver:
-            name = re.sub(r'[\x00-\x1f\x7f]', '', approver['name'])[:32] or approver['id']
+            name = CTRL_CHARS.sub('', approver['name'])[:32] or approver['id']
             said += f', aprova {name} ate {local_time(approver["until"], now)}'
         return said
 
@@ -3195,8 +3195,9 @@ class Wimsy:
             raise Refused(f'from is {shown(value)}: a list of 1 or more ids, of the owner ({owner}) or {users}')
         for place, item in enumerate(value, 1):
             snowflake(item, f'from item {place}')
-            if self.muted(item):
-                raise Refused(f'from item {place} is {item}, who {self.muted(item)}')
+            why = self.muted(item)
+            if why:
+                raise Refused(f'from item {place} is {item}, who {why}')
             if not self.person(item):
                 raise Refused(
                     f'from item {place} is {item}, neither the owner ({owner}), {self.heard_words()} nor one he allowed'
@@ -3535,12 +3536,19 @@ class Wimsy:
         or None; its session_id becomes this server's session, said once on stderr when it moves (a /clear, a resume)"""
         if not self.claude:
             return None
-        named = self.session and re.fullmatch(r'[A-Za-z0-9_-]+', self.session)
+        named = self.session and SESSION_ID_RE.fullmatch(self.session)
         newest, own = None, self.statusline.with_name(f'statusline-{self.session}.json') if named else None
         for path in self.statusline.parent.glob('statusline-*.json'):
             try:
-                data = json.loads(path.read_text(encoding='utf-8'))
                 when = path.stat().st_mtime
+            except OSError:
+                if path == own:
+                    return path
+                continue
+            if path != own and newest is not None and when <= newest[0]:
+                continue
+            try:
+                data = json.loads(path.read_text(encoding='utf-8'))
             except (OSError, ValueError):
                 if path == own:
                     return path  # its own session's file is broken: pace names it, never an older session's
@@ -3569,7 +3577,7 @@ class Wimsy:
         followed = self.follow_session()
         if followed:
             return followed
-        if self.session and re.fullmatch(r'[A-Za-z0-9_-]+', self.session):
+        if self.session and SESSION_ID_RE.fullmatch(self.session):
             mine = self.statusline.with_name(f'statusline-{self.session}.json')
             if mine.exists():
                 return mine
@@ -3581,11 +3589,12 @@ class Wimsy:
         week's share gone; away (trabalho, dormindo) AWAY_MINUTES, doubled once for the quota or the context; within
         DIRECT_RANGE; none at QUOTA_STOP, nor with a file missing, stale or another session's, nor with the mode
         unknown"""
-        path, base = self.status_file(), self.settings.direct_minutes
+        base = self.settings.direct_minutes
         if not self.settings.identity.claude:  # no other client's quota, context nor agents are read: fixed
             return Pace(
                 base, f'{self.settings.identity.key("DIRECT_MINUTES")} {base}, fixed: its client reports no quota'
             )
+        path = self.status_file()
         try:
             mode = self.mode_of(now)
         except (Refused, OSError) as error:
@@ -5978,7 +5987,7 @@ class Gateway:
 
 def safe_name(name):
     """a file name as one item of the attachments list"""
-    return re.sub(r'[;\r\n]', '_', name or '')
+    return SAFE_NAME_RE.sub('_', name or '')
 
 
 class Ear:
@@ -7237,8 +7246,13 @@ class Relay:
         sockets of clients gone (a server killed takes none away) are taken away first"""
         private_folder(self.path.parent)
         for other in self.path.parent.glob('*.sock'):
-            mine = other == self.path or not other.stem.isdigit() or not stat.S_ISSOCK(other.lstat().st_mode)
-            if not mine and not alive(int(other.stem)):
+            if other == self.path or not other.stem.isdigit():
+                continue
+            try:
+                is_sock = stat.S_ISSOCK(other.lstat().st_mode)
+            except FileNotFoundError:
+                continue
+            if is_sock and not alive(int(other.stem)):
                 other.unlink(missing_ok=True)
                 log(f'monitors: took away {other}, its client {other.stem} gone')
         if self.path.exists():
@@ -7361,8 +7375,9 @@ def relay_for(identity, client, environ=None):
 
 def ancestors(pid, proc=Path('/proc')):
     """pid and its parents up to the first process, from /proc"""
-    found = []
-    while pid > 1:
+    found, seen = [], set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
         found.append(pid)
         stat_line = (Path(proc) / str(pid) / 'stat').read_text()
         pid = int(stat_line[stat_line.rindex(')') + 2 :].split()[1])  # the field after the name and the state
@@ -7524,7 +7539,8 @@ class Server:
 
     def notified(self, method, params):
         if method == 'notifications/cancelled':
-            event = self.running.get(params.get('requestId'))
+            with self.guard:
+                event = self.running.get(params.get('requestId'))
             if event:
                 event.set()
         elif method == 'notifications/initialized':
