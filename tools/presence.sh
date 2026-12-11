@@ -25,7 +25,7 @@ SESSION_COMMS="plasmashell kwin_x11 kwin_wayland ksmserver" # whose environment 
 # process Steam starts each game under (the Steam client itself stays in the tray and says nothing).
 GAME_RE='^((r?eden|yuzu|citron|sudachi|suyu|torzu)(-cli|-cmd|-qt)?|ryujinx|azahar|citra(-qt)?|lime3ds|dolphin-emu'
 GAME_RE+='|pcsx2(-qt)?|rpcs3|ppsspp(sdl|qt)?|retroarch|cemu|mgba(-qt)?|melonds|duckstation(-qt)?|xemu|shadps4|vita3k'
-GAME_RE+='|flycast|edenprobe|reaper|gamescope|0[01][0-9a-f]{13,14})$'
+GAME_RE+='|flycast|amberlith|reaper|gamescope|0[01][0-9a-f]{13,14})$'
 # Theirs, so no long suite, but no presence: a recording, or their own ScarletNX (its launcher, a recompile)
 BUSY_RE='^(obs|gpu-screen-reco|scarletnx)$'
 AGENT_ENV_RE='^(CLAUDECODE|AI_AGENT|GROK_SESSION_ID)=' # set in every command an agent runs

@@ -74,7 +74,7 @@ check "chart: the panels in seconds, the test apart first, then the longest; no 
   panel 2: crashes: main 0.32  pr 0.32 s; not apart
   panel 3: fast_test: main 0.02  pr 0.02 s; not apart" ] && ! has "memory" "$out"'
 CH ctest "$T/ab" ab 3 main pr --suites s
-check "chart: --suites is refused for ctest" '[ $rc = 2 ] && has "--suites is edenprobe'"'"'s" "$err"'
+check "chart: --suites is refused for ctest" '[ $rc = 2 ] && has "--suites is amberlith'"'"'s" "$err"'
 rm "$T/ab/pr-r3.log"
 out=$(python3 "$TOOLS/ab-report.py" ctest "$T/ab" ab 3 main pr 2>&1) rc=$? err=
 check "a run with no log is listed" 'has "runs that left no file (1):" "$out" && has "pr round 3: $T/ab/pr-r3.log: No such file or directory" "$out"'

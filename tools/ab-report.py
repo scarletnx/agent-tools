@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
 """ab-report.py: the table of an A/B run, every arm against the first, from the files its runs left.
 
-    tools/ab-report.py edenprobe DIR LABEL ROUNDS ARM [ARM...]   DIR/ARM-rR/run-1/report.jsonl and mem.txt
+    tools/ab-report.py amberlith DIR LABEL ROUNDS ARM [ARM...]   DIR/ARM-rR/run-1/report.jsonl and mem.txt
     tools/ab-report.py ctest DIR LABEL ROUNDS ARM [ARM...]       DIR/ARM-rR.log, ctest's output
 (one ARM alone: its medians, runs and memory, with nothing to compare)
 
-For each timed case (edenprobe: a case with `us`; ctest: a test's seconds) the median of each arm's runs and every run.
+For each timed case (amberlith: a case with `us`; ctest: a test's seconds) the median of each arm's runs and every run.
 "apart" when an arm's runs and the first arm's runs do not overlap (the slowest of one faster than the fastest of the
-other), listed for cases whose median is 1 ms or more (edenprobe) or 0.2 s or more (ctest), with the change against
+other), listed for cases whose median is 1 ms or more (amberlith) or 0.2 s or more (ctest), with the change against
 the first arm. Results that differ between the arms are listed, and so is every run that left no file: a missing run
-is said, never skipped quietly. edenprobe adds the game process's peak RSS, VRAM and GTT (the median of each run's
+is said, never skipped quietly. amberlith adds the game process's peak RSS, VRAM and GTT (the median of each run's
 peak, from the sampler's mem.txt, and mem-launch-N.txt of a launch run-nro.sh made again after a crash) and, on the
 table's third line, the fps_limit each run had in effect as its game's settings line in run.log says it: Amberlith's
-and edenprobe's runs have none (0), and a run with a limit is said under it. Writes DIR/LABEL.txt and DIR/LABEL.csv
+and amberlith's runs have none (0), and a run with a limit is said under it. Writes DIR/LABEL.txt and DIR/LABEL.csv
 and prints the table.
-Then tools/ab-chart.py draws DIR/LABEL.png from the CSV (every case's runs as dots, edenprobe's memory against each
+Then tools/ab-chart.py draws DIR/LABEL.png from the CSV (every case's runs as dots, amberlith's memory against each
 run's clock), and the table's second line names it: "chart: DIR/LABEL.png", or "chart: not drawn" with ab-chart's
-words and the exit 1. ScarletNX's workspace runners (edenprobe-ab.sh, ctest-ab.sh) leave this layout; runs made
+words and the exit 1. ScarletNX's workspace runners (amberlith-ab.sh, ctest-ab.sh) leave this layout; runs made
 another way are read when they leave it too. Run by hand to redo a table and its chart. Gate test tools/test-ab-report.sh.
 
 Exit: 0 done; 1 no run left anything to read, or the chart was not drawn; 2 refused (usage)."""
@@ -44,7 +44,7 @@ def pct(new, old):
     return f"{(new - old) / old * 100:+.0f}%" if old else "n/a"
 
 
-def read_edenprobe(path):
+def read_amberlith(path):
     """{(suite, name): case} of a report.jsonl."""
     out = {}
     with open(path, encoding="utf-8", errors="replace") as f:
@@ -109,10 +109,10 @@ def table(kind, d, label, n, arms):
     missing = []
     for a in arms:
         for r in range(1, n + 1):
-            path = os.path.join(d, f"{a}-r{r}", "run-1", "report.jsonl") if kind == "edenprobe" else \
+            path = os.path.join(d, f"{a}-r{r}", "run-1", "report.jsonl") if kind == "amberlith" else \
                 os.path.join(d, f"{a}-r{r}.log")
             try:
-                runs[a].append(read_edenprobe(path) if kind == "edenprobe" else read_ctest(path))
+                runs[a].append(read_amberlith(path) if kind == "amberlith" else read_ctest(path))
             except OSError as e:
                 missing.append(f"  {a} round {r}: {path}: {e.strerror}")
                 runs[a].append({})
@@ -123,10 +123,10 @@ def table(kind, d, label, n, arms):
     for a in arms:
         for x in runs[a]:
             keys += [k for k in x if k not in keys]
-    unit, floor = ("ms", 1.0) if kind == "edenprobe" else ("s", 0.2)
+    unit, floor = ("ms", 1.0) if kind == "amberlith" else ("s", 0.2)
     rows, far, diff, partial, failed = [], [], [], [], []
     for k in keys:
-        if kind == "edenprobe":
+        if kind == "amberlith":
             v = {a: [x[k]["us"] / 1000 for x in runs[a] if k in x and "us" in x[k]] for a in arms}
             res = {a: sorted({str(x[k].get("result", "?")) for x in runs[a] if k in x}) for a in arms}
             name = f"{k[0]:10} {k[1]}"
@@ -145,17 +145,17 @@ def table(kind, d, label, n, arms):
             continue
         m = {a: statistics.median(v[a]) for a in arms}
         seps = [a for a in arms[1:] if apart(v[first], v[a])]
-        head = [k[0], k[1]] if kind == "edenprobe" else [k]
+        head = [k[0], k[1]] if kind == "amberlith" else [k]
         rows.append(head + [f"{m[a]:.3f}" for a in arms] + [" ".join(f"{x:.3f}" for x in v[a]) for a in arms] +
                     [" ".join(seps)])
         if seps and max(m.values()) >= floor:
             far.append(f"  {name[:100]}: " + "  ".join(f"{a} {m[a]:.2f}" for a in arms) + "  apart: " +
                        ", ".join(f"{a} {pct(m[a], m[first])}" for a in seps))
-    head = (["suite", "case"] if kind == "edenprobe" else ["test"]) + [f"{a} median {unit}" for a in arms] + \
+    head = (["suite", "case"] if kind == "amberlith" else ["test"]) + [f"{a} median {unit}" for a in arms] + \
         [f"{a} runs {unit}" for a in arms] + [f"apart from {first}"]
     with open(os.path.join(d, f"{label}.csv"), "w", newline="") as f:
         csv.writer(f).writerows([head] + rows)
-    out = [f"{label}: {n} rounds of {', '.join(arms)}, {len(rows)} timed {'cases' if kind == 'edenprobe' else 'tests'};"
+    out = [f"{label}: {n} rounds of {', '.join(arms)}, {len(rows)} timed {'cases' if kind == 'amberlith' else 'tests'};"
            f" medians in {unit}; apart = no overlap with {first}'s runs ({floor:g} {unit} or more)"]
     if kind == "ctest":
         sums = {}
@@ -172,7 +172,7 @@ def table(kind, d, label, n, arms):
     if partial:
         out += [f"cases some runs lack ({len(partial)}):"] + partial
     out += [f"runs that left no file ({len(missing)}):"] + (missing or ["  none"])
-    if kind == "edenprobe":
+    if kind == "amberlith":
         fps = {a: [fps_in_effect(os.path.join(d, f"{a}-r{r}", "run-1")) for r in range(1, n + 1)] for a in arms}
         out.insert(1, "fps_limit in effect, as each run's game settings line says (0 = no limit): " +
                    " | ".join(f"{a} {' '.join(fps[a])}" for a in arms))
@@ -206,8 +206,8 @@ def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__)
         return 0
-    if len(argv) < 5 or argv[0] not in ("edenprobe", "ctest"):
-        print("usage: tools/ab-report.py edenprobe|ctest DIR LABEL ROUNDS ARM [ARM...] (--help)", file=sys.stderr)
+    if len(argv) < 5 or argv[0] not in ("amberlith", "ctest"):
+        print("usage: tools/ab-report.py amberlith|ctest DIR LABEL ROUNDS ARM [ARM...] (--help)", file=sys.stderr)
         return 2
     kind, d, label, n, arms = argv[0], argv[1], argv[2], argv[3], argv[4:]
     if not os.path.isdir(d):

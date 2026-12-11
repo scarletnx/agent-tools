@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate test of tools/ab-report.py and tools/ab-chart.py, edenprobe and ctest, on A/B folders made up here in the
+# Gate test of tools/ab-report.py and tools/ab-chart.py, amberlith and ctest, on A/B folders made up here in the
 # layout ScarletNX's runners leave (DIR/ARM-rR/run-1/ report.jsonl, mem.txt, mem.csv, run.log; DIR/ARM-rR.log for
 # ctest): the table (apart, results that differ, peak memory, each run's fps_limit, missing runs), the chart and its
 # text twin, and every refusal naming what it refused. No GPU, no game, no build.
@@ -13,7 +13,7 @@ check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "${out:-}
 has() { grep -qF -- "$1" <<<"$2"; }
 png() { [ "$(head -c 8 "$1" 2>/dev/null | od -An -tx1 | tr -d " \n")" = 89504e470d0a1a0a ]; }
 
-# one edenprobe run as edenprobe-run.sh leaves it: ARM BUILD K DIR [FPS]; pr slows one case and breaks another; the
+# one amberlith run as amberlith-run.sh leaves it: ARM BUILD K DIR [FPS]; pr slows one case and breaks another; the
 # sampler's peaks (mem.txt) and samples (mem.csv), and the runtime's settings line in run.log
 run() {
     local arm=$1 build=$2 k=$3 dir=$4 fps=${5:-0} d slow res rss
@@ -41,8 +41,8 @@ for k in 1 2 3; do run main main $k "$T/ab"; run pr pr $k "$T/ab"; done
 R() { out=$(python3 -I "$TOOLS/ab-report.py" "$@" 2>&1); rc=$?; }
 C() { out=$(python3 -I "$TOOLS/ab-chart.py" "$@" 2>"$T/err"); rc=$?; err=$(cat "$T/err"); }
 
-# --- ab-report.py edenprobe
-R edenprobe "$T/ab" ab 3 main pr
+# --- ab-report.py amberlith
+R amberlith "$T/ab" ab 3 main pr
 txt=$(cat "$T/ab/ab.txt" 2>/dev/null)
 check "report: the case pr slows down is apart, with its change" '[ $rc = 0 ] && has "apart (1):" "$txt" && has "slower in pr: main 5.02  pr 9.02  apart: pr +80%" "$txt"'
 check "report: the result that differs" 'has "results that differ (1):" "$txt" && has "breaks in pr: main pass, pr fail" "$txt"'
@@ -51,21 +51,21 @@ check "report: nothing missing, and the CSV has every timed case" 'has "runs tha
 check "report: the table's second line names its chart, a PNG" '[ "$(sed -n 2p "$T/ab/ab.txt")" = "chart: $T/ab/ab.png" ] && png "$T/ab/ab.png"'
 check "report: the third, every run's fps_limit in effect, 0 in each, and no line of runs with a limit" '[ "$(sed -n 3p "$T/ab/ab.txt")" = "fps_limit in effect, as each run'"'"'s game settings line says (0 = no limit): main 0 0 0 | pr 0 0 0" ] && ! grep -q "not 0 in" "$T/ab/ab.txt"'
 run free main 1 "$T/paced"; run capped main 1 "$T/paced" 60
-R edenprobe "$T/paced" paced 1 free capped
+R amberlith "$T/paced" paced 1 free capped
 check "report: a run with a limit is said under the fps_limit line" '[ "$(sed -n 3p "$T/paced/paced.txt")" = "fps_limit in effect, as each run'"'"'s game settings line says (0 = no limit): free 0 | capped 60" ] && sed -n 4p "$T/paced/paced.txt" | grep -q "^  not 0 in 1 run(s), capped-r1: a limit (game = the game'"'"'s pace) paces those runs'"'"' timed cases"'
 for k in 1 2 3; do run pr pr $k "$T/one"; done
-R edenprobe "$T/one" one 3 pr
+R amberlith "$T/one" one 3 pr
 check "report: one arm alone, its medians and memory, nothing to compare" '[ $rc = 0 ] && has "apart (0):" "$(cat "$T/one/one.txt")" && has "none (one arm: nothing to compare)" "$(cat "$T/one/one.txt")" && has "rss   pr 800 [800 800 800]" "$(cat "$T/one/one.txt")"'
-R edenprobe "$T/ab" ab 3 a b c d e f g h i
+R amberlith "$T/ab" ab 3 a b c d e f g h i
 check "report: 9 arms are refused before anything, the palette holds 8" '[ $rc = 2 ] && has "9 arms: the chart'"'"'s palette holds 8" "$out"'
 mkdir -p "$T/stub" && cp "$TOOLS/ab-report.py" "$T/stub/" && printf 'import sys\nprint("boom", file=sys.stderr)\nsys.exit(3)\n' >"$T/stub/ab-chart.py"
-out=$(python3 "$T/stub/ab-report.py" edenprobe "$T/ab" ab 3 main pr 2>&1) rc=$?
+out=$(python3 "$T/stub/ab-report.py" amberlith "$T/ab" ab 3 main pr 2>&1) rc=$?
 check "report: a chart not drawn is said on the table's second line, with ab-chart's words, and exits 1" '[ $rc = 1 ] && [ "$(sed -n 2p "$T/ab/ab.txt")" = "chart: not drawn: tools/ab-chart.py exited 3: boom" ]'
 
-# --- ab-chart.py edenprobe
-python3 -I "$TOOLS/ab-report.py" edenprobe "$T/ab" ab 3 main pr >/dev/null 2>&1
-(cd / && C edenprobe "$T/ab" ab 3 main pr --out "$T/ab/again.png")
-C edenprobe "$T/ab" ab 3 main pr --out "$T/ab/again.png"
+# --- ab-chart.py amberlith
+python3 -I "$TOOLS/ab-report.py" amberlith "$T/ab" ab 3 main pr >/dev/null 2>&1
+(cd / && C amberlith "$T/ab" ab 3 main pr --out "$T/ab/again.png")
+C amberlith "$T/ab" ab 3 main pr --out "$T/ab/again.png"
 check "chart: under python3 -I from another folder, it finds chart_style.py beside it" '[ $rc = 0 ] && png "$T/ab/again.png" && [ "$(sed -n 1p <<<"$out")" = "chart: $T/ab/again.png" ]'
 check "chart: the overview holds every case, each run of pr against main's median and main's own runs" 'has "  overview pr: 3 cases, 9 runs of pr against main'"'"'s median, 9 of main against its own, 1 apart medians, 0 past the axis" "$out"'
 check "chart: the panels, the case apart first with its change, then the longest" '[ "$(grep "^  panel" <<<"$out")" = "  panel 1: s/slower in pr: main 5.02  pr 9.02 ms; apart: pr +80%
@@ -76,7 +76,7 @@ mkdir -p "$T/order"
 printf '%s\n' 'suite,case,main median ms,pr median ms,main runs ms,pr runs ms,apart from main' \
     's,long,50.000,50.500,49.5 50 50.5,50 50.5 51,' 's,bigapart,5.000,6.000,4.9 5 5.1,5.9 6 6.1,pr' \
     's,smallapart,0.500,0.900,0.49 0.5 0.51,0.89 0.9 0.91,pr' 's,mid,3.000,3.000,2.9 3 3.1,2.9 3 3.1,' >"$T/order/order.csv"
-C edenprobe "$T/order" order 3 main pr
+C amberlith "$T/order" order 3 main pr
 check "chart: the panels, apart of 1 ms or more first, then apart below it, then the rest longest first" '[ $rc = 0 ] && [ "$(grep "^  panel" <<<"$out" | cut -d: -f2)" = " s/bigapart
  s/smallapart
  s/long
@@ -85,36 +85,36 @@ check "chart: the panels, apart of 1 ms or more first, then apart below it, then
 run new main 1 "$T/rl"
 printf 't,rss_mib,cpu_pct,vram_mib,gtt_mib,gpu_pct,dev_busy_pct\n0.5,800,50,900,,,\n1.0,900,50,1800,,,\n' >"$T/rl/new-r1/run-1/mem-launch-2.csv"
 printf 'suite,case,new median ms,new runs ms,apart from new\ns,steady,1.000,1.000,\n' >"$T/rl/rl.csv"
-C edenprobe "$T/rl" rl 1 new
+C amberlith "$T/rl" rl 1 new
 check "chart: a run's second launch follows its first on the run's clock" '[ $rc = 0 ] && has "  memory new round 1: 2 launches, 4 samples over 2.0 s; RSS peak 900" "$out" && has "  overview new: nothing to draw (one run a case)" "$out" && png "$T/rl/rl.png"'
 rm "$T/rl/new-r1/run-1/mem.csv" "$T/rl/new-r1/run-1/mem-launch-2.csv"
-C edenprobe "$T/rl" rl 1 new
+C amberlith "$T/rl" rl 1 new
 check "chart: a run with no mem.csv is said, in the chart and its text" '[ $rc = 0 ] && has "  memory new round 1: no mem.csv" "$out" && has "  memory rss_mib: 0 of 1 runs" "$out"'
-C edenprobe "$T/ab" ab 3 main pr --suites t --out "$T/ab/t.png"
+C amberlith "$T/ab" ab 3 main pr --suites t --out "$T/ab/t.png"
 check "chart: --suites keeps those suites: suite t has no timed case, and says so" '[ $rc = 0 ] && has "  panels: no timed case in suites t" "$out" && ! has "  panel 1" "$out"'
-C edenprobe "$T/ab" ab 3 main other
+C amberlith "$T/ab" ab 3 main other
 check "chart: a table whose header is not these arms' is refused, both named" '[ $rc = 2 ] && has "$T/ab/ab.csv'"'"'s header is suite,case,main median ms,pr median ms,main runs ms,pr runs ms,apart from main, not this A/B'"'"'s suite,case,main median ms,other median ms" "$err"'
 mkdir -p "$T/notable"
-C edenprobe "$T/notable" ab 3 main pr
+C amberlith "$T/notable" ab 3 main pr
 check "chart: no table to draw from is exit 1, with the path" '[ $rc = 1 ] && has "no table to draw: $T/notable/ab.csv: No such file or directory (tools/ab-report.py writes it first)" "$err"'
-C edenprobe "$T/ab" ab 3 a b c d e f g h i
+C amberlith "$T/ab" ab 3 a b c d e f g h i
 check "chart: 9 arms are refused, the palette holds 8" '[ $rc = 2 ] && has "9 arms: a chart'"'"'s palette holds 8" "$err"'
-C edenprobe "$T/ab" ab 3 main pr --out "$T/ab/x.svg"
+C amberlith "$T/ab" ab 3 main pr --out "$T/ab/x.svg"
 check "chart: an --out that is not .png is refused by name" '[ $rc = 2 ] && has "--out $T/ab/x.svg: the chart is written as PNG" "$err"'
-C edenprobe "$T/ab" ab 3 main pr --width 3
+C amberlith "$T/ab" ab 3 main pr --width 3
 check "chart: an unknown option is refused by name" '[ $rc = 2 ] && has "unknown option '"'"'--width'"'"'" "$err"'
 
-# --- ab-report.py edenprobe, runs that left nothing
+# --- ab-report.py amberlith, runs that left nothing
 rm "$T/ab/pr-r2/run-1/report.jsonl"
-R edenprobe "$T/ab" ab 3 main pr
+R amberlith "$T/ab" ab 3 main pr
 check "report: a run that left no file is listed, never skipped quietly" '[ $rc = 0 ] && has "runs that left no file (1):" "$out" && has "pr round 2: $T/ab/pr-r2/run-1/report.jsonl: No such file or directory" "$out" && has "cases some runs lack (3):" "$out"'
 mv "$T/ab/pr-r3/run-1/run.log" "$T/ab/pr-r3/run-1/run.log.gone"
-R edenprobe "$T/ab" ab 3 main pr
+R amberlith "$T/ab" ab 3 main pr
 check "report: a run with no run.log is ? in the fps_limit line, and listed as a run not known to be 0" 'has "(0 = no limit): main 0 0 0 | pr 0 0 ?" "$out" && has "  not 0 in 1 run(s), pr-r3: " "$out" && has "and ? is a run whose run.log has no settings line" "$out"'
-R edenprobe "$T/nowhere" ab 3 main pr
+R amberlith "$T/nowhere" ab 3 main pr
 check "report: a DIR that is not there is refused" '[ $rc = 2 ] && has "DIR $T/nowhere is not a folder" "$out"'
 mkdir -p "$T/empty"
-R edenprobe "$T/empty" ab 3 main pr
+R amberlith "$T/empty" ab 3 main pr
 check "report: no run read at all is an error" '[ $rc = 1 ] && has "no run of ab left anything to read" "$out"'
 
 # --- ctest: DIR/ARM-rR.log, ctest's own output; pr slows one test, one crashes in every arm
@@ -143,7 +143,7 @@ check "ctest chart: the panels in seconds, the test apart first, then the longes
   panel 2: crashes: main 0.32  pr 0.32 s; not apart
   panel 3: fast_test: main 0.02  pr 0.02 s; not apart" ] && ! has "memory" "$out"'
 C ctest "$T/ct" ab 3 main pr --suites s
-check "ctest chart: --suites is refused for ctest" '[ $rc = 2 ] && has "--suites is edenprobe'"'"'s" "$err"'
+check "ctest chart: --suites is refused for ctest" '[ $rc = 2 ] && has "--suites is amberlith'"'"'s" "$err"'
 rm "$T/ct/pr-r3.log"
 R ctest "$T/ct" ab 3 main pr
 check "ctest: a run with no log is listed" 'has "runs that left no file (1):" "$out" && has "pr round 3: $T/ct/pr-r3.log: No such file or directory" "$out"'

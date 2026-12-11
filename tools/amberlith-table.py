@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""edenprobe-table.py NAME=REPORT[,REPORT...] ... [--suite SUITE] [--differ] [--details] [--mark REGEX=TEXT]...
-[--csv OUT]: edenprobe's (Amberlith's) cases side by side, one column per NAME (an emulator, a console, a build, a
+"""amberlith-table.py NAME=REPORT[,REPORT...] ... [--suite SUITE] [--differ] [--details] [--mark REGEX=TEXT]...
+[--csv OUT]: amberlith's (Amberlith's) cases side by side, one column per NAME (an emulator, a console, a build, a
 branch): each case's result (pass, fail, skip, crashed; a/b when the NAME's reports disagree) and its time in ms (the
 median of the reports' `us`). A case a NAME lacks shows '-'. The cases in the order of the first NAME's first report,
 then any the others add. --suite keeps one suite (tex8k, the 8K texture cases, was the first use); without it every
@@ -10,7 +10,7 @@ case either way. --details prints under each case shown what each NAME's report 
 one once), and adds a `NAME detail` column to the CSV. --mark REGEX=TEXT, once per mark, writes [TEXT] after every
 case whose suite/name matches REGEX (the CSV's `note` column): what a reader must know before reading the row, such
 as a column run with no renderer. --csv OUT writes the same rows. Compare with eden's references:
-tools/edenprobe-diff.py; time A/B rounds: tools/edenprobe-ab.sh. Exit 0 done, 1 a report could not be read, 2 refused
+tools/amberlith-diff.py; time A/B rounds: tools/amberlith-ab.sh. Exit 0 done, 1 a report could not be read, 2 refused
 (usage)."""
 
 import csv
@@ -46,7 +46,7 @@ def main(argv):
         a = argv[k]
         if a in ("--csv", "--suite", "--mark"):
             if k + 1 >= len(argv):
-                print(f"edenprobe-table: {a} needs a value", file=sys.stderr)
+                print(f"amberlith-table: {a} needs a value", file=sys.stderr)
                 return 2
             v = argv[k + 1]
             if a == "--csv":
@@ -56,12 +56,12 @@ def main(argv):
             else:
                 pattern, eq, text = v.partition("=")
                 if not pattern or not eq or not text:
-                    print(f"edenprobe-table: --mark {v!r} is not REGEX=TEXT", file=sys.stderr)
+                    print(f"amberlith-table: --mark {v!r} is not REGEX=TEXT", file=sys.stderr)
                     return 2
                 try:
                     marks.append((re.compile(pattern), text))
                 except re.error as e:
-                    print(f"edenprobe-table: --mark {v!r}: {pattern!r} is no regular expression: {e}", file=sys.stderr)
+                    print(f"amberlith-table: --mark {v!r}: {pattern!r} is no regular expression: {e}", file=sys.stderr)
                     return 2
             k += 2
             continue
@@ -74,16 +74,16 @@ def main(argv):
             k += 1
             continue
         if a.startswith("--"):
-            print(f"edenprobe-table: unknown option {a} (--help)", file=sys.stderr)
+            print(f"amberlith-table: unknown option {a} (--help)", file=sys.stderr)
             return 2
         name, _, paths = a.partition("=")
         if not name or not paths:
-            print(f"edenprobe-table: {a!r} is not NAME=REPORT[,REPORT...]", file=sys.stderr)
+            print(f"amberlith-table: {a!r} is not NAME=REPORT[,REPORT...]", file=sys.stderr)
             return 2
         cols.append((name, paths.split(",")))
         k += 1
     if not cols:
-        print("edenprobe-table: no NAME=REPORT given", file=sys.stderr)
+        print("amberlith-table: no NAME=REPORT given", file=sys.stderr)
         return 2
     read = []
     for name, paths in cols:
@@ -92,7 +92,7 @@ def main(argv):
             try:
                 reps.append(cases(p, suite))
             except OSError as e:
-                print(f"edenprobe-table: {name}: cannot read {p}: {e.strerror}", file=sys.stderr)
+                print(f"amberlith-table: {name}: cannot read {p}: {e.strerror}", file=sys.stderr)
                 return 1
         read.append((name, reps))
     order = []
@@ -104,7 +104,7 @@ def main(argv):
                     seen.add(n)
                     order.append(n)
     if not order:
-        print(f"edenprobe-table: no case{' of suite ' + suite if suite else ''} in the reports given", file=sys.stderr)
+        print(f"amberlith-table: no case{' of suite ' + suite if suite else ''} in the reports given", file=sys.stderr)
         return 1
     # One row per case: its key, its result and time per NAME, then its details per NAME and its note
     rows = []

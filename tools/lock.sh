@@ -516,7 +516,7 @@ level_of() { # PID: in lv, the level of the request PID belongs to (its nearest 
 gives_way() { # MINE THEIRS RANK [SINCE PID STATE]: does this request, of kind MINE, give way to one of kind THEIRS at
     # rank RANK? A shared one gives way to an exclusive one of its rank or higher; an exclusive one to a higher rank, and
     # to an exclusive one of its own rank that asked first (SINCE, then PID) and does not defer. The kernel hands a freed
-    # lock to any of its waiters, so without that an urgent edenprobe waited from 13:50 behind urgent jobs that asked
+    # lock to any of its waiters, so without that an urgent amberlith waited from 13:50 behind urgent jobs that asked
     # after it (2026-11-18): the one the kernel picks gives the lock back to the first, which takes it
     if [ "$1" = shared ]; then [ "$2" = exclusive ] && [ "$3" -ge "$mine" ]; return; fi
     [ "$3" -gt "$mine" ] && return 0

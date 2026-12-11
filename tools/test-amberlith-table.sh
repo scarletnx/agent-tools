@@ -1,5 +1,5 @@
 #!/bin/bash
-# Gate test of tools/edenprobe-table.py and tools/edenprobe-diff.py on made-up reports (Amberlith's and edenprobe's
+# Gate test of tools/amberlith-table.py and tools/amberlith-diff.py on made-up reports (Amberlith's and amberlith's
 # report.jsonl): cases side by side by their median, the CSV, the reference split of our failures, and every refusal
 # naming what it refused.
 set -u
@@ -26,8 +26,8 @@ p1=$T/pr-1.jsonl; rep "$p1" 12000 fail # first of pr's reports and far from the 
 p2=$T/pr-2.jsonl; rep "$p2" 9000 fail
 p3=$T/pr-3.jsonl; rep "$p3" 9000 fail
 
-# --- edenprobe-table.py
-out=$(python3 -I "$TOOLS/edenprobe-table.py" --suite s main="$m" pr="$p1,$p2,$p3" --csv "$T/t.csv" 2>&1) rc=$?
+# --- amberlith-table.py
+out=$(python3 -I "$TOOLS/amberlith-table.py" --suite s main="$m" pr="$p1,$p2,$p3" --csv "$T/t.csv" 2>&1) rc=$?
 want="    main main ms      pr   pr ms  case
     pass     1.0    pass     1.0  steady
     pass     5.0    pass     9.0  slower in pr
@@ -36,16 +36,16 @@ main: pass 3
 pr: fail 1, pass 2"
 check "table: one suite side by side, a NAME's reports by their median, the counts at the end" '[ $rc = 0 ] && [ "$out" = "$want" ]'
 check "table: the CSV holds the same rows" '[ "$(cat "$T/t.csv")" = $'"'"'case,main,main ms,pr,pr ms\r\nsteady,pass,1.0,pass,1.0\r\nslower in pr,pass,5.0,pass,9.0\r\nbreaks in pr,pass,2.0,fail,2.0\r'"'"' ]'
-out=$(python3 -I "$TOOLS/edenprobe-table.py" main="$m" pr="$p2" 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-table.py" main="$m" pr="$p2" 2>&1) rc=$?
 check "table: without --suite every case, as suite/name" '[ $rc = 0 ] && has "t/untimed" "$out" && has "s/breaks in pr" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-table.py" main 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-table.py" main 2>&1) rc=$?
 check "table: an argument that is not NAME=REPORT is refused" '[ $rc = 2 ] && has "'"'"'main'"'"' is not NAME=REPORT" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-table.py" main="$T/gone.jsonl" 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-table.py" main="$T/gone.jsonl" 2>&1) rc=$?
 check "table: a report that cannot be read is an error with its path" '[ $rc = 1 ] && has "main: cannot read $T/gone.jsonl: No such file or directory" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-table.py" --suite nosuch main="$m" 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-table.py" --suite nosuch main="$m" 2>&1) rc=$?
 check "table: a suite no report has is an error" '[ $rc = 1 ] && has "no case of suite nosuch" "$out"'
 
-# --- edenprobe-diff.py: ours against two references; the first that has a case gives its result
+# --- amberlith-diff.py: ours against two references; the first that has a case gives its result
 ref1=$T/ref1.jsonl ref2=$T/ref2.jsonl
 printf '%s\n' '{"type":"case","suite":"s","name":"breaks in pr","result":"pass","us":1}' '{"type":"summary","pass":1}' >"$ref1"
 printf '%s\n' '{"type":"case","suite":"s","name":"breaks in pr","result":"fail","us":1}' \
@@ -53,17 +53,17 @@ printf '%s\n' '{"type":"case","suite":"s","name":"breaks in pr","result":"fail",
     '{"type":"case","suite":"t","name":"lost","result":"fail","us":1}' '{"type":"summary","pass":0,"fail":3}' >"$ref2"
 printf '%s\n' '{"type":"case","suite":"t","name":"lost","result":"fail","us":1}' >"$T/ours-lost.jsonl"
 cat "$p2" "$T/ours-lost.jsonl" >"$T/ours.jsonl"
-out=$(python3 -I "$TOOLS/edenprobe-diff.py" "$T/ours.jsonl" "$ref1" "$ref2" --cases 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-diff.py" "$T/ours.jsonl" "$ref1" "$ref2" --cases 2>&1) rc=$?
 check "diff: each report's summary and mode, ours first" '[ $rc = 0 ] && has "$T/ours.jsonl" "$out" && has "mode: quick, from the mode file" "$out"'
 check "diff: our failures split by the first reference that has the case" 'has "our failures: 2; a reference passes 1, none passes 1" "$out"'
 check "diff: a failure no reference passes is listed to check the probe first" 'has "failed here and in no reference (check the probe before the emulator):" "$out" && has "fail    t: lost" "$out"'
 check "diff: a case a reference fails and we pass" 'has "a reference fails, we pass:" "$out" && has "  s: steady" "$out"'
 check "diff: --cases lists ours only" 'has "ours only (a reference passes):" "$out" && has "  s: breaks in pr" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-diff.py" "$T/ours.jsonl" "$T/gone.jsonl" 2>&1) rc=$?
-check "diff: a report that cannot be read is an error with its path" '[ $rc = 1 ] && has "edenprobe-diff: cannot read $T/gone.jsonl: No such file or directory" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-diff.py" "$T/ours.jsonl" "$ref1" --case 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-diff.py" "$T/ours.jsonl" "$T/gone.jsonl" 2>&1) rc=$?
+check "diff: a report that cannot be read is an error with its path" '[ $rc = 1 ] && has "amberlith-diff: cannot read $T/gone.jsonl: No such file or directory" "$out"'
+out=$(python3 -I "$TOOLS/amberlith-diff.py" "$T/ours.jsonl" "$ref1" --case 2>&1) rc=$?
 check "diff: an option it does not know is refused by name" '[ $rc = 2 ] && has "unknown option '"'"'--case'"'"' (the one option is --cases)" "$out"'
-out=$(python3 -I "$TOOLS/edenprobe-diff.py" "$T/ours.jsonl" 2>&1) rc=$?
+out=$(python3 -I "$TOOLS/amberlith-diff.py" "$T/ours.jsonl" 2>&1) rc=$?
 check "diff: one report alone is refused, with the usage" '[ $rc = 2 ] && has "OURS.jsonl REF.jsonl" "$out"'
 
-[ "$fail" = 0 ] && echo "test-edenprobe-table: all ok" || { echo "test-edenprobe-table: FAILED"; exit 1; }
+[ "$fail" = 0 ] && echo "test-amberlith-table: all ok" || { echo "test-amberlith-table: FAILED"; exit 1; }

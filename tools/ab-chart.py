@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """ab-chart.py: the chart of an A/B run, so its timed cases are seen run by run and not as medians alone.
 
-    tools/ab-chart.py edenprobe|ctest DIR LABEL ROUNDS ARM [ARM...] [--suites S,S...] [--out FILE.png]
+    tools/ab-chart.py amberlith|ctest DIR LABEL ROUNDS ARM [ARM...] [--suites S,S...] [--out FILE.png]
 
-It reads the table tools/ab-report.py wrote, DIR/LABEL.csv (every timed case, each arm's runs), and for edenprobe the
+It reads the table tools/ab-report.py wrote, DIR/LABEL.csv (every timed case, each arm's runs), and for amberlith the
 sampler's DIR/ARM-rR/run-1/mem.csv (and mem-launch-N.csv of a launch run-nro.sh made again). One PNG, DIR/LABEL.png
 unless --out names another, of three parts, each chart on one axis:
   overview  every timed case of the table as a column of dots: x the first arm's median (log), y each run of another
@@ -15,7 +15,7 @@ unless --out names another, of three parts, each chart on one axis:
             name, the median as a line, the medians and apart or not under the name. First the cases apart, 12 at
             most: those of 1 ms (0.2 s) or more by their change, then the shorter ones by theirs; then the longest
             of the rest; 20 panels in all, every other case is in the overview and the CSV
-  memory    edenprobe: RSS, VRAM and GTT of the game process (MiB) against each run's clock, a line per run in its
+  memory    amberlith: RSS, VRAM and GTT of the game process (MiB) against each run's clock, a line per run in its
             arm's colour; a run's later launches follow its first
 --suites keeps those suites (the answer for an area that is a suite). The medians stay in the tables
 (LABEL.txt, the area's answer); this is their picture. Stdout: "chart: FILE", then a line per part and per panel, the
@@ -50,8 +50,8 @@ def pct(new, old):
 
 def read_table(path, kind, arms, keep):
     """[(name, suite, medians, runs, apart arms)] of ab-report's CSV, the header checked against the arms"""
-    unit = "ms" if kind == "edenprobe" else "s"
-    want = (["suite", "case"] if kind == "edenprobe" else ["test"]) + [f"{a} median {unit}" for a in arms] + \
+    unit = "ms" if kind == "amberlith" else "s"
+    want = (["suite", "case"] if kind == "amberlith" else ["test"]) + [f"{a} median {unit}" for a in arms] + \
         [f"{a} runs {unit}" for a in arms] + [f"apart from {arms[0]}"]
     try:
         with open(path, newline="") as f:
@@ -60,12 +60,12 @@ def read_table(path, kind, arms, keep):
         fail(1, f"no table to draw: {path}: {e.strerror} (tools/ab-report.py writes it first)")
     if not rows or rows[0] != want:
         fail(2, f"{path}'s header is {','.join(rows[0]) if rows else 'empty'}, not this A/B's {','.join(want)}")
-    k, h = len(arms), (2 if kind == "edenprobe" else 1)
+    k, h = len(arms), (2 if kind == "amberlith" else 1)
     out = []
     for n, r in enumerate(rows[1:], 2):
         if len(r) != h + 2 * k + 1:
             fail(2, f"{path} line {n} has {len(r)} fields, not {h + 2 * k + 1}")
-        suite = r[0] if kind == "edenprobe" else ""
+        suite = r[0] if kind == "amberlith" else ""
         if keep and suite not in keep:
             continue
         try:
@@ -73,7 +73,7 @@ def read_table(path, kind, arms, keep):
             runs = [[float(x) for x in r[h + k + i].split()] for i in range(k)]
         except ValueError:
             fail(2, f"{path} line {n} holds a time that is not a number: {','.join(r)}")
-        out.append((r[1] if kind == "edenprobe" else r[0], suite, med, runs, r[-1].split()))
+        out.append((r[1] if kind == "amberlith" else r[0], suite, med, runs, r[-1].split()))
     return out
 
 
@@ -134,8 +134,8 @@ def main(argv):
         else:
             rest.append(argv[i])
             i += 1
-    if len(rest) < 5 or rest[0] not in ("edenprobe", "ctest"):
-        fail(2, "usage: tools/ab-chart.py edenprobe|ctest DIR LABEL ROUNDS ARM [ARM...] [--suites S,S] [--out FILE.png]")
+    if len(rest) < 5 or rest[0] not in ("amberlith", "ctest"):
+        fail(2, "usage: tools/ab-chart.py amberlith|ctest DIR LABEL ROUNDS ARM [ARM...] [--suites S,S] [--out FILE.png]")
     kind, d, label, n, arms = rest[0], rest[1], rest[2], rest[3], rest[4:]
     if not os.path.isdir(d):
         fail(2, f"DIR {d} is not a folder")
@@ -146,12 +146,12 @@ def main(argv):
         fail(2, f"an arm is named twice: {' '.join(arms)}")
     if len(arms) > len(SERIES):
         fail(2, f"{len(arms)} arms: a chart's palette holds {len(SERIES)} (tools/chart_style.py); split the A/B")
-    if keep and kind != "edenprobe":
-        fail(2, "--suites is edenprobe's: ctest's tests have no suite")
+    if keep and kind != "amberlith":
+        fail(2, "--suites is amberlith's: ctest's tests have no suite")
     out = out or os.path.join(d, f"{label}.png")
     if not out.endswith(".png"):
         fail(2, f"--out {out}: the chart is written as PNG, name it .png")
-    unit, floor = ("ms", 1.0) if kind == "edenprobe" else ("s", 0.2)
+    unit, floor = ("ms", 1.0) if kind == "amberlith" else ("s", 0.2)
     rows = read_table(os.path.join(d, f"{label}.csv"), kind, arms, keep)
     k, first = len(arms), arms[0]
     color = {a: SERIES[i] for i, a in enumerate(arms)}
@@ -196,13 +196,13 @@ def main(argv):
 
     setup(plt)
     mems = {}
-    if kind == "edenprobe":
+    if kind == "amberlith":
         for a in arms:
             for r in range(1, n + 1):
                 mems[(a, r)] = read_mem(os.path.join(d, f"{a}-r{r}", "run-1"))
     prow = max(1, math.ceil(len(shown) / COLS))
     parts = [("overview", 3.1 if o[1] else 0.4) for o in over] + [("cases", 0.55 + 2.15 * prow)] + \
-        ([("memory", 2.0)] * len(MEM) if kind == "edenprobe" else [])
+        ([("memory", 2.0)] * len(MEM) if kind == "amberlith" else [])
     fig = plt.figure(figsize=(11, 0.5 + sum(h for _, h in parts)), dpi=110, layout="constrained")
     fig.get_layout_engine().set(h_pad=0.12, hspace=0.04)
     subs = fig.subfigures(len(parts), 1, height_ratios=[h for _, h in parts])
@@ -332,7 +332,7 @@ def main(argv):
     if not shown:
         summary.append("  panels: no timed case" + (f" in suites {', '.join(sorted(keep))}" if keep else ""))
 
-    if kind == "edenprobe":
+    if kind == "amberlith":
         sampled = [key for key, (rws, _) in mems.items() if rws]
         missing = [f"{a} round {r}" for (a, r), (_, nl) in mems.items() if not nl]
         empty = [f"{a} round {r}" for (a, r), (rws, nl) in mems.items() if nl and not rws]

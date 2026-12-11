@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Compare an edenprobe report from ScarletNX against reference reports (eden, a console).
+"""Compare an amberlith report from ScarletNX against reference reports (eden, a console).
 
-    tools/edenprobe-diff.py OURS.jsonl REF.jsonl [REF.jsonl ...] [--cases]
+    tools/amberlith-diff.py OURS.jsonl REF.jsonl [REF.jsonl ...] [--cases]
 
 A case's reference result is the first reference report that has the case. Prints the summary
 of each report, then our failures per suite split by the reference's result, then the cases we
 fail that no reference passes (the ones where the probe itself may be what is wrong), then the
 cases a reference fails and we pass. --cases also lists every one of our failures that a
 reference passes. This reads, it does not judge: exit 0 done, 1 a report could not be read, 2 refused (usage).
-Amberlith's reports read the same. Gate test tools/test-edenprobe-diff.sh.
+Amberlith's reports read the same. Gate test tools/test-amberlith-diff.sh.
 """
 import collections
 import json
@@ -38,7 +38,7 @@ def main(argv):
     paths = [a for a in argv if a != "--cases"]
     unknown = [a for a in paths if a.startswith("--")]
     if unknown:
-        print(f"edenprobe-diff: unknown option {unknown[0]!r} (the one option is --cases)", file=sys.stderr)
+        print(f"amberlith-diff: unknown option {unknown[0]!r} (the one option is --cases)", file=sys.stderr)
         return 2
     if len(paths) < 2:
         print(__doc__.strip(), file=sys.stderr)
@@ -46,7 +46,7 @@ def main(argv):
     try:
         ours, *refs = [load(p) for p in paths]
     except OSError as e:
-        print(f"edenprobe-diff: cannot read {e.filename}: {e.strerror}", file=sys.stderr)
+        print(f"amberlith-diff: cannot read {e.filename}: {e.strerror}", file=sys.stderr)
         return 1
     for p, (_, summary, mode) in zip(paths, [ours, *refs]):
         counts = {k: v for k, v in (summary or {}).items() if k != "type"}
