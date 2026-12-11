@@ -2111,5 +2111,5 @@ done
 wait
 for c in $cases; do cat "$R/$c.out"; done
 grep -q '^FAIL' "$R"/*.out && fail=1
-rm -r "$R"
+rm -rf "$R"
 [ "$fail" = 0 ] && echo "machine-lock: passed" || { echo "machine-lock: FAILED"; exit 1; }
