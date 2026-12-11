@@ -23,6 +23,10 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   or falls back to a plain-token config (`GH_CONFIG_DIR=~/.config/gh-plain`) when headless; `--env` prints shell exports.
 - `tools/ready-after-tests.sh PR TREE NAMES [--wait FILE PATTERN]... [--body FILE] [--repo OWNER/REPO]` waits for a
   build/test run to finish green and then marks a draft pull request Ready for review (for repos without GitHub CI).
+- `tools/ci-dispatch.py normalize|dispatch|status|matrix ...` multi-backend CI job dispatcher, webhook payload
+  normalizer, unified matrix planner, and commit status reporter for GitHub Actions, Forgejo Actions
+  (`git.scarletnx.dev`), and LAN self-hosted runners (RFC 0004); paired with `ci/workflows/dispatch-build.yml`. Refuses
+  unsafe refs, invalid targets/repos, and missing token env vars by name. Gate test `tools/test-ci-dispatch.sh`.
 
 ## The machine
 

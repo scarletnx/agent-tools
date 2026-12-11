@@ -1,0 +1,219 @@
+# Reusable multi-forge CI dispatch workflow template (RFC 0004).
+# Modeled on Eden-CI/Workflow, hardened against shell/GITHUB_ENV injection,
+# with a single unified matrix planner and shallow exact-SHA checkouts.
+
+name: "[Wimsy] Dispatched Build"
+
+on:
+  repository_dispatch:
+    types: [pull_request, main, nightly, tag, manual]
+  workflow_dispatch:
+    inputs:
+      build_id:
+        description: "Build type (pull_request, main, nightly, tag, manual, test)"
+        type: choice
+        default: manual
+        options: [pull_request, main, nightly, tag, manual, test]
+      source_host:
+        description: "Source forge host (e.g. github.com or git.scarletnx.dev)"
+        type: string
+        default: github.com
+      source_repo:
+        description: "Source repository (owner/name)"
+        type: string
+        required: true
+      source_ref:
+        description: "Commit SHA, branch, or tag to build"
+        type: string
+        default: main
+      source_branch:
+        description: "Branch name"
+        type: string
+        default: main
+      targets:
+        description: "Optional comma-separated target subset (e.g. linux-x64,android-a64)"
+        type: string
+        default: ""
+      payload_json:
+        description: "Optional canonical Wimsy JSON manifest (RFC 0004)"
+        type: string
+        default: ""
+
+concurrency:
+  group: wimsy-${{ github.event.action || inputs.build_id || 'manual' }}-${{ github.event.client_payload.pr_number || inputs.source_ref || github.ref_name }}
+  cancel-in-progress: ${{ (github.event.action || inputs.build_id) == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Normalize & Plan Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      manifest_json: ${{ steps.normalize.outputs.manifest_json }}
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      source_forge: ${{ steps.normalize.outputs.source_forge }}
+      source_repo: ${{ steps.normalize.outputs.source_repo }}
+      source_ref: ${{ steps.normalize.outputs.source_ref }}
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Normalize dispatch payload (injection-safe via env)
+        id: normalize
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_ACTION: ${{ github.event.action }}
+          CLIENT_PAYLOAD: ${{ toJSON(github.event.client_payload) }}
+          INPUT_BUILD_ID: ${{ inputs.build_id }}
+          INPUT_SOURCE_HOST: ${{ inputs.source_host }}
+          INPUT_SOURCE_REPO: ${{ inputs.source_repo }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_SOURCE_BRANCH: ${{ inputs.source_branch }}
+          INPUT_TARGETS: ${{ inputs.targets }}
+          INPUT_PAYLOAD_JSON: ${{ inputs.payload_json }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "repository_dispatch" ]; then
+            BUILD_ID="$EVENT_ACTION"
+            printf '%s' "$CLIENT_PAYLOAD" > raw-payload.json
+          elif [ -n "$INPUT_PAYLOAD_JSON" ]; then
+            BUILD_ID="${INPUT_BUILD_ID:-manual}"
+            printf '%s' "$INPUT_PAYLOAD_JSON" > raw-payload.json
+          else
+            BUILD_ID="${INPUT_BUILD_ID:-manual}"
+            python3 - <<'PY' > raw-payload.json
+          import json, os
+          print(json.dumps({
+              "host": os.environ["INPUT_SOURCE_HOST"],
+              "repo": os.environ["INPUT_SOURCE_REPO"],
+              "ref": os.environ["INPUT_SOURCE_REF"],
+              "branch": os.environ["INPUT_SOURCE_BRANCH"],
+              "targets": os.environ["INPUT_TARGETS"],
+          }))
+          PY
+          fi
+          python3 tools/ci-dispatch.py normalize \
+            --source manifest \
+            --build-id "$BUILD_ID" \
+            --in raw-payload.json \
+            --out-json manifest.json \
+            --github-env "$GITHUB_ENV" >/dev/null
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          m = json.load(open("manifest.json", encoding="utf-8"))
+          print("manifest_json=" + json.dumps(m, separators=(",", ":")))
+          print("source_forge=" + m["source_forge"])
+          print("source_repo=" + m["repo"])
+          print("source_ref=" + m["ref"])
+          PY
+
+      - name: Plan unified matrix
+        id: matrix
+        run: |
+          set -euo pipefail
+          BACKEND="${WIMSY_BACKEND:-github}"
+          ARGS=(--build-id "$WIMSY_BUILD_ID" --backend "$BACKEND" --github-output "$GITHUB_OUTPUT")
+          if [ -n "${WIMSY_TARGETS:-}" ]; then
+            ARGS+=(--targets "$WIMSY_TARGETS")
+          fi
+          if [ -f ci/workflows/dispatch-config.json ]; then
+            ARGS+=(--config ci/workflows/dispatch-config.json)
+          fi
+          python3 tools/ci-dispatch.py matrix "${ARGS[@]}"
+
+      - name: Report pending commit status
+        if: ${{ vars.WIMSY_REPORT_STATUS == 'true' }}
+        env:
+          FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if printf '%s' "$WIMSY_REF" | grep -Eq '^[0-9a-fA-F]{7,64}$'; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            API_ARGS=()
+            if [ "$WIMSY_SOURCE_FORGE" = "forgejo" ]; then
+              API_ARGS+=(--api-url "https://${WIMSY_SOURCE_HOST}/api/v1")
+            fi
+            python3 tools/ci-dispatch.py status \
+              --forge "$WIMSY_SOURCE_FORGE" \
+              --repo "$WIMSY_SOURCE_REPO" \
+              --sha "$WIMSY_REF" \
+              --state pending \
+              --url "$RUN_URL" \
+              "${API_ARGS[@]}"
+          fi
+
+  build:
+    name: "Build (${{ matrix.target }})"
+    needs: [plan]
+    runs-on: ${{ matrix.runs_on }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    env:
+      MANIFEST_JSON: ${{ needs.plan.outputs.manifest_json }}
+      TARGET_NAME: ${{ matrix.target }}
+      TARGET_OS: ${{ matrix.os }}
+      TARGET_ARCH: ${{ matrix.arch }}
+      TARGET_COMPILER: ${{ matrix.compiler }}
+    steps:
+      - name: Shallow checkout of exact source SHA
+        run: |
+          set -euo pipefail
+          eval "$(python3 - <<'PY'
+          import json, os, shlex
+          m = json.loads(os.environ["MANIFEST_JSON"])
+          print("CLONE_URL=" + shlex.quote(m["clone_url"]))
+          print("BUILD_REF=" + shlex.quote(m["ref"]))
+          PY
+          )"
+          mkdir -p src
+          git -C src init -q
+          git -C src remote add origin "$CLONE_URL"
+          git -C src fetch --depth 1 origin "$BUILD_REF"
+          git -C src checkout --detach FETCH_HEAD
+
+      - name: Build and test target
+        run: |
+          echo "Building target=$TARGET_NAME os=$TARGET_OS arch=$TARGET_ARCH compiler=$TARGET_COMPILER"
+          # Project-specific build/test script hooks in here (e.g. ./ci/build-target.sh "$TARGET_NAME").
+
+  finalize:
+    name: Report Final Status
+    needs: [plan, build]
+    if: ${{ always() && vars.WIMSY_REPORT_STATUS == 'true' }}
+    runs-on: ubuntu-24.04
+    env:
+      MANIFEST_JSON: ${{ needs.plan.outputs.manifest_json }}
+      BUILD_RESULT: ${{ needs.build.result }}
+      FORGEJO_TOKEN: ${{ secrets.FORGEJO_TOKEN }}
+      GITHUB_TOKEN: ${{ secrets.CUSTOM_GITHUB_TOKEN }}
+    steps:
+      - name: Checkout workflow repo
+        uses: actions/checkout@v4
+
+      - name: Report final commit status
+        run: |
+          set -euo pipefail
+          eval "$(python3 - <<'PY'
+          import json, os, shlex
+          m = json.loads(os.environ["MANIFEST_JSON"])
+          print("FORGE=" + shlex.quote(m["source_forge"]))
+          print("HOST=" + shlex.quote(m["host"]))
+          print("REPO=" + shlex.quote(m["repo"]))
+          print("REF=" + shlex.quote(m["ref"]))
+          PY
+          )"
+          if printf '%s' "$REF" | grep -Eq '^[0-9a-fA-F]{7,64}$'; then
+            RUN_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            API_ARGS=()
+            if [ "$FORGE" = "forgejo" ]; then
+              API_ARGS+=(--api-url "https://${HOST}/api/v1")
+            fi
+            python3 tools/ci-dispatch.py status \
+              --forge "$FORGE" \
+              --repo "$REPO" \
+              --sha "$REF" \
+              --state "${BUILD_RESULT:-failure}" \
+              --url "$RUN_URL" \
+              "${API_ARGS[@]}"
+          fi
