@@ -1,6 +1,6 @@
 # RFC 0004: unified CI job dispatch via Wimsy
 
-Status: draft, for DraVee and the ScarletNX maintainers/agents to review and adopt.
+Status: accepted (DraVee, 2026-12-11) — reference implementation in `agent-tools` (`tools/ci-dispatch.py`) and unified Go `wimsy-core` (`internal/ci`, `internal/fluxer`).
 
 ## 1. Purpose
 
@@ -80,28 +80,45 @@ Validation rules (enforced by `tools/ci-dispatch.py` and `wimsy-core`):
 ## 5. Integration into unified Go `wimsy-core`
 
 `scarletnx/wimsy-core` already provides Active-Standby HA (`devola`/`zero`), SQLite persistence, GitHub + Forgejo
-clients, Discord `/wimsy` slash commands, and HTTP MCP (`/mcp`). Integrating CI dispatch adds:
+clients, Discord `/wimsy` slash commands, and HTTP MCP (`/mcp`). Integrating CI dispatch and Fluxer adds:
 
 1. **Webhook ingress (`POST /webhooks/ci`):**
    - Verifies HMAC-SHA256 signatures (`X-Hub-Signature-256` for GitHub, `X-Forgejo-Signature` for Forgejo) using
      `crypto/hmac` + `subtle.ConstantTimeCompare`.
    - Checks `ci_jobs` by `idempotency_key` before dispatching so failover/retries never double-run builds.
+   - Handles `workflow_run` completion events to update live CI build cards and attach GitHub Releases metadata.
 2. **SQLite tables (replicated in HA `Snapshot`):**
-   - `ci_pipelines(id, source_forge, source_repo, event_kind, backend, target_repo, workflow, default_targets, enabled)`
-   - `ci_jobs(id, idempotency_key, pipeline_id, build_id, source_repo, ref, pr_number, backend, state, run_url, discord_channel_id, discord_message_id, created_at, updated_at)`
-3. **Discord `/wimsy` commands & bindings (live-configurable, no restart):**
-   - `/wimsy ci status [repo]` — show active and recent CI jobs + runner availability.
-   - `/wimsy ci run <repo> [ref] [build_id] [targets] [backend]` — manually dispatch a build from Discord.
-   - `/wimsy ci pipeline add|remove|list` — manage source -> target dispatch pipelines.
+   - `ci_pipelines(name, source_forge, source_repo, event_kind, backend, target_repo, workflow, dispatch_mode, default_targets, artifact_host, enabled, created_at)`
+   - `ci_jobs(id, idempotency_key, pipeline_name, build_id, source_forge, source_repo, ref, branch, pr_number, pr_title, backend, target_repo, targets, artifact_host, state, run_id, run_url, release_url, triggered_by, platform, channel_id, message_id, created_at, updated_at)`
+   - `ci_acl(user_id, display_name, granted_by, created_at)` — per-person allowlist (NOT per-role).
+   - `account_links(fluxer_id, discord_id, created_at)` — unified Discord <-> Fluxer identity mapping for ACLs and failover.
+3. **Per-person permissions (owner-default):**
+   - Everything is configurable live. By default only the owner (`464275051307335700`, DraVee — and any Fluxer account
+     linked to that ID) may run or manage CI commands.
+   - The owner grants or revokes access per individual user ID (`/wimsy ci allow <user_id>` / `/wimsy ci revoke <user_id>`),
+     never by role.
+4. **Discord `/wimsy` commands & bindings (live-configurable, no restart):**
+   - `/wimsy ci status [repo]` — show active and recent CI jobs.
+   - `/wimsy ci run [repo] [ref] [build_id] [targets] [backend]` — manually dispatch a build (defaults to
+     `scarletnx/xspe` in channels `1560798248484999310` and `1560833104715710554`, multi-repo configurable; defaults
+     to GitHub Actions and GitHub Releases).
    - `/wimsy ci cancel <job_id>` — cancel an in-flight workflow or LAN job.
-   - `/wimsy channel bind <channel> kind:ci_builds [repo]` — post and update live CI build cards (status, per-target
-     outcomes, run link, release link) in the bound channel.
-   - `/wimsy command set ci true|false` — enable/disable automatic and manual CI dispatch live.
-4. **HTTP MCP tools (`POST /mcp`):**
-   - `ci_dispatch(repo, ref, build_id?, targets?, backend?)` — trigger a configured pipeline.
+   - `/wimsy ci pipeline-add` / `/wimsy ci pipeline-remove` — manage source -> target dispatch pipelines.
+   - `/wimsy ci allow <user_id>` / `/wimsy ci revoke <user_id>` — owner-only per-person CI ACL management.
+   - `/wimsy ci config` — show active pipelines, per-person ACLs, backend/artifact defaults, and Fluxer transport state.
+   - `/wimsy channel bind <channel> kind:ci_builds [repo]` — post and update live CI build cards in Discord (and Fluxer).
+   - `/wimsy command set ci true|false` — enable/disable CI dispatch live.
+5. **Patch-less Fluxer transport & Discord-down failover (`internal/fluxer`):**
+   - Native Go Fluxer REST v1 + WebSocket Gateway client using standard `net/http` + `gorilla/websocket` — zero patches
+     to `discordgo` or `fluxcord`.
+   - Runs independently alongside Discord in `wimsy-core`: all commands work from Fluxer via `!wimsy ...` with the same
+     per-person ACLs (resolved through `account_links`), and CI cards, status alerts, and commands continue operating
+     seamlessly on Fluxer if Discord is offline or disabled.
+6. **HTTP MCP tools (`POST /mcp`):**
+   - `ci_dispatch(repo?, ref?, build_id?, targets?, backend?, channel_id?)` — trigger a configured pipeline.
    - `ci_jobs(repo?, limit?)` — list recent dispatched jobs and their outcomes.
    - `ci_pipelines()` — inspect configured dispatch rules.
-5. **Commit status write-back:**
+7. **Commit status write-back:**
    - Every job posts `pending` on start and final `success`/`failure`/`error` (mapping `cancelled` -> `error` on
      Forgejo, `failure` on GitHub) plus `release` -> `success` when artifacts publish.
 
@@ -113,12 +130,13 @@ clients, Discord `/wimsy` slash commands, and HTTP MCP (`/mcp`). Integrating CI 
 - `ci/workflows/dispatch-build.yml` — reusable workflow template using `tools/ci-dispatch.py` safely.
 - `ci/workflows/dispatch-config.example.json` — sample target/runner matrix for GitHub, Forgejo, and LAN runners.
 
-## 7. Open questions for sign-off
+## 7. Finalized decisions (DraVee, 2026-12-11)
 
-1. **Primary dispatch backend for `xspe`:** should PR builds default to Forgejo Actions on `git.scarletnx.dev`
-   (self-hosted runners on `zero`/`devola`/`popola`), GitHub Actions, or dual-dispatch (fast Linux/Android on LAN,
-   Windows/macOS on GitHub)?
-2. **Who may run `/wimsy ci run` in Discord:** admins only (`WIMSY_ADMIN_ROLE_IDS`, matching `/wimsy repo` and
-   `/wimsy sync`), or a separate configurable CI role so trusted contributors/agents can trigger PR builds?
-3. **Artifact hosting:** Forgejo Releases on `git.scarletnx.dev` alone, GitHub Releases, or Backblaze B2 mirror for
-   nightlies/tags?
+1. **Default backend & repositories:** GitHub Actions is the default dispatch backend for now (Forgejo Actions and
+   self-hosted LAN runners remain configurable per pipeline/command). Discord channels `1560798248484999310` and
+   `1560833104715710554` default to `scarletnx/xspe`, with full multi-repo configurability.
+2. **Permissions & Fluxer:** owner-only by default (`464275051307335700`), with per-person `allow`/`revoke` by user ID
+   (no role-based grants). Commands work identically from Fluxer via a patch-less native Go transport, enabling
+   seamless failover to Fluxer if Discord goes offline.
+3. **Artifact hosting:** GitHub Releases by default (Forgejo Releases and Backblaze B2 remain configurable optional
+   backends).
