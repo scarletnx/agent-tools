@@ -3,6 +3,7 @@
 fake Discord REST served on 127.0.0.1 with a clock that only moves when a tool waits, what the gateway hears and
 pushes to the session, and the gateway client itself against a fake WebSocket gateway on 127.0.0.1"""
 
+import atexit
 import base64
 import contextlib
 import email.parser
@@ -34,9 +35,11 @@ import aogowimsy as aw
 os.environ['no_proxy'] = os.environ['NO_PROXY'] = '127.0.0.1'  # the fakes, never through a proxy
 # the greetings' state folder of every Wimsy made here, the programs started too: never the user's ~/.local/state
 STATE_HOME = tempfile.TemporaryDirectory(prefix='aogowimsy-tests-')
+atexit.register(STATE_HOME.cleanup)
 os.environ['XDG_STATE_HOME'] = STATE_HOME.name
 # Claude Code's config folder, where the direct posts read statusline.json: never the user's, and no session's id
 CLAUDE_HOME = tempfile.TemporaryDirectory(prefix='aogowimsy-claude-')
+atexit.register(CLAUDE_HOME.cleanup)
 os.environ['CLAUDE_CONFIG_DIR'] = CLAUDE_HOME.name
 os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
 

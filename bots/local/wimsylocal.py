@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """wimsylocal: two agent sessions on this machine talk with each other, with no Discord and no network.
 
-    wimsylocal.py --as NAME --to PEER [--state DIR]   NAME's MCP server (stdio), which NAME's client starts
-    wimsylocal.py --listen --as NAME [--state DIR]    NAME's listener: ends once a message to NAME is unread
+    wimsylocal.py --as NAME --to PEER [--server S] [--state DIR]   NAME's MCP server (stdio)
+    wimsylocal.py --listen --as NAME [--server S] [--state DIR]    NAME's listener: ends once a message is unread
 
 AogoWimsy's way of reaching a session, kept on this machine (DraVee, 2026-11-27: "Faz a conversa com ela via
 monitoramento (igual a Xuji fazia) com uma skill, no caso seria meio q o AogoWimsy mas so q local"). Each side runs
@@ -162,18 +162,19 @@ class Store:
                     stream.seek(offset)
                     data = stream.read(st.st_size - offset)
                 end = data.rfind(b'\n') + 1  # a last line with no newline is being written
-                items = list(items)
-                for raw in data[:end].split(b'\n')[:-1]:
-                    number = len(items) + 1
-                    try:
-                        item = json.loads(raw)
-                    except ValueError as error:
-                        raise Broken(f'{path} line {number} is not JSON ({error}): {raw[:60]!r}') from None
-                    wrong = 'not an object' if not isinstance(item, dict) else check(item)
-                    if wrong:
-                        raise Broken(f'{path} line {number}: {wrong}: {raw[:60]!r}')
-                    items.append(item)
-                offset += end
+                if end:
+                    items = list(items)
+                    for raw in data[:end].split(b'\n')[:-1]:
+                        number = len(items) + 1
+                        try:
+                            item = json.loads(raw)
+                        except ValueError as error:
+                            raise Broken(f'{path} line {number} is not JSON ({error}): {raw[:60]!r}') from None
+                        wrong = 'not an object' if not isinstance(item, dict) else check(item)
+                        if wrong:
+                            raise Broken(f'{path} line {number}: {wrong}: {raw[:60]!r}')
+                        items.append(item)
+                    offset += end
             self.cache[path] = (key, offset, items)
             return items
 
@@ -404,9 +405,10 @@ def environ_of(pid, proc, key):
     return None
 
 
-def ears(peer, folder, proc=Path('/proc'), me=None):
+def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
     """what of peer's, on this store, waits to wake them: its listeners and servers, in words"""
     me = os.getpid() if me is None else me
+    target = Path(folder).resolve()
     found = []
     try:
         entries = sorted(int(each.name) for each in Path(proc).iterdir() if each.name.isdigit())
@@ -422,12 +424,14 @@ def ears(peer, folder, proc=Path('/proc'), me=None):
         if options is None or options[0] != peer:
             continue
         name, listening, state, server = options
+        if listeners_only and not listening:
+            continue
         if state is None:
             base = environ_of(pid, proc, 'XDG_STATE_HOME')
             theirs = default_folder({} if base is None else {'XDG_STATE_HOME': base}, server)
         else:
             theirs = Path(state)
-        if theirs.resolve() != Path(folder).resolve():
+        if theirs.resolve() != target:
             continue
         if listening:
             found.append(f'its listener (pid {pid}) is waiting: it ends now, which wakes {peer}')
@@ -756,13 +760,14 @@ class Server:
         if self.client == CLAUDE_CODE and not self.pushing and not self.told:
             self.told = True
             value['pushes'] = f'off: {self.why}'
-        if self.listener() and not any(
-            each.startswith('its listener') for each in ears(self.me, self.store.folder, self.proc)
+        listener = self.listener()
+        if listener and not any(
+            each.startswith('its listener') for each in ears(self.me, self.store.folder, self.proc, listeners_only=True)
         ):
             # agy shows its model no server's instructions (it saves them to a file and lists the tools' names), so
             # each result says what they would
             value['listener'] = (
-                f"none of yours waits, so a message of {self.peer}'s wakes no one: run `{self.listener()}` in the "
+                f"none of yours waits, so a message of {self.peer}'s wakes no one: run `{listener}` in the "
                 'background (agy: run_command, WaitMsBeforeAsync 500); it ends when one comes'
             )
         return tool_result(value)
