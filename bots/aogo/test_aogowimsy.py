@@ -4296,10 +4296,10 @@ class TracerUpload(Statused):
         self.now += 3601
         self.assertEqual(self.upload(build='main', files=[str(self.run_log)])['left'], aw.UPLOADS_PER_HOUR - 1)
 
-    def test_it_is_aogowimsys_alone(self):
+    def test_it_is_aogowimsy_and_genawimsys_not_xujis(self):
         self.assertIn('discord_tracer_upload', [t['name'] for t in aw.tool_list(aw.AOGO)])
+        self.assertIn('discord_tracer_upload', [t['name'] for t in aw.tool_list(aw.GENA)])
         self.assertNotIn('discord_tracer_upload', [t['name'] for t in aw.tool_list(aw.XUJI)])
-        self.assertNotIn('discord_tracer_upload', [t['name'] for t in aw.tool_list(aw.GENA)])
 
 
 class Direct(Statused):
@@ -6944,12 +6944,11 @@ class Introduce(Owned):
         self.assertEqual(self.pushes, [])
         self.assertFalse((self.state / 'helps.json').exists())  # not help: no greeting's limit
 
-    def test_xuji_and_gena_have_no_card_so_no_introduce(self):
-        for identity in (aw.XUJI, aw.GENA):
-            with self.subTest(identity=identity.title):
-                self.assertNotIn('introduce', aw.subcommands(identity))
-                names = [option['name'] for option in aw.command_list(identity)[0]['options']]
-                self.assertNotIn('introduce', names)
+    def test_xuji_has_no_card_while_gena_has_introduce(self):
+        self.assertNotIn('introduce', aw.subcommands(aw.XUJI))
+        self.assertNotIn('introduce', [option['name'] for option in aw.command_list(aw.XUJI)[0]['options']])
+        self.assertIn('introduce', aw.subcommands(aw.GENA))
+        self.assertIn('introduce', [option['name'] for option in aw.command_list(aw.GENA)[0]['options']])
 
 
 class Instructions(WithDiscord):

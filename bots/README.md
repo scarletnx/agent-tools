@@ -22,7 +22,7 @@ ReiWimsy and AccordWimsy, are in [scarletnx/wimsy-core](https://github.com/scarl
 |---|---|---|---|
 | `aogo/aogowimsy.py` (AogoWimsy) | Aogo, the Claude Code session, on Discord as a bot user of its own, through thirteen MCP tools: post (once its owner approves the draft, or at once where the rules he sets let it), take back a post queued or held while its owner is away, the same wait on a draft still waiting, read a channel, wait for a reply, save a message's attachments, put or take off one of a fixed few reactions, answer with one of those emojis alone (neither carries text, so both go at once), upload the server's custom emojis it answers with, list who its owner allowed, ice someone who tried what its harness refuses, and upload scrubbed build runs to Tracer (`discord_tracer_upload`). A slash command, `/aogo` (17 subcommands): help and introduce for anyone, and its owner's trust, allow, weight, ice and admin role for people, agent, agent-remove and agent-ask for bots, tone for channels, where he is (`mode`) and an `approver` of its drafts. A pre-harness of rules checks what comes in and what goes out direct. A Claude Code channel too: while the session runs it stays on Discord's gateway and wakes the session with what is addressed to it, each event saying how much its author is trusted, how an answer may go and its channel's tone, and greets a stranger who calls it with a fixed line that pings its owner, within limits | the messages of the channels it lists and their threads, or of every one it sees, and its owner's DMs with it: the owner's, those he trusts or allowed (as much as their weight lets) and its own reach the session, and a stranger's only once its owner, or a reply of someone he trusts, lets it through; the others only counted, and a stranger's DM only by name; its owner's reactions to a draft or to a stranger's message, and the reactions of its owner, those he trusts and its agents on its own posts; Claude Code's status line (the quota, the context, this session's agents) | to Discord, the drafts (to its owner's DMs), the posts approved, the direct posts, Tracer uploads, its reactions and quick replies, the six emojis it uploads, its greeting to a stranger who calls it, the pre-harness's and the ice's fixed lines, `/aogo` and its answers (seen by their asker alone), `/aogo people` (to its owner's DMs); to the session, the messages it may read and the ones addressed to it |
 | `xuji/xujiwimsy.py` (XujiWimsy) | Xuji, the Grok Build session, on Discord as a bot user of its own: AogoWimsy's code and its tools less `discord_cancel` and `discord_tracer_upload` (eleven), `/xuji` (14 subcommands: without `introduce`, `mode` and `approver`), with Xuji's bot, settings and four drawn emojis (`wimsyxuji_eyes`, `_done`, `_thumbsup`, `_no`; unicode for `working` and `unclear`), and `discord_emoji_upload`. It pushes what is addressed to Xuji, its owner's answers to its drafts and the gateway's news to the session's persistent monitor, a line each, as Grok Build takes no push from an MCP server | as AogoWimsy (no Claude Code status line; fixed direct-post interval) | as AogoWimsy, but to the session's monitor (a local Unix socket) in place of a claude/channel, four drawn emojis, `/xuji`, no Tracer upload and no greeting |
-| `gena/genawimsy.py` (GenaWimsy) | Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own: XujiWimsy's tools less `discord_emoji_upload` (ten: no drawings of Gena yet, so the unicode emojis alone), `/gena` (14 subcommands), with Gena's bot and settings. `agy` wakes its session when a background command ends, so its listener ends on what it gets and the session starts it again | as XujiWimsy | as XujiWimsy, its listener getting one delivery each, unicode emojis alone, `/gena` |
+| `gena/genawimsy.py` (GenaWimsy) | Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own: AogoWimsy's tools less `discord_emoji_upload` (twelve: includes `discord_cancel` and `discord_tracer_upload`, unicode emojis alone until Gena is drawn), `/gena` (17 subcommands: includes `introduce`, `mode` and `approver`), mentions, and Fluxer bridge identity lookup, with Gena's bot and settings. `agy` wakes its session when a background command ends, so its listener batches burst events briefly and ends on delivery, paired with non-blocking `agy` lifecycle hooks (`--hook`) and status peek (`--peek`) | as AogoWimsy, reading `agy`'s status line (`~/.gemini/antigravity-cli/usage/statusline.json`: quota, context, running subagents) | as AogoWimsy, but to the session's listener and hooks over its local Unix sockets in place of a claude/channel, unicode emojis alone, `/gena`, no greeting |
 
 Beside them, `local/wimsylocal.py` (wimsylocal) is no bot: an MCP server that lets two agent sessions on this machine
 talk with each other directly, with no Discord and no network (below).
@@ -281,10 +281,10 @@ The copy goes first: one their DMs refuse leaves the post held (`"status": "held
 draft behind, and the ear tries again at each look, the error said once. With no approver, it is held as above.
 
 The owner's status line shows the mode (DraVee, 2026-11-15: "deixe disponivel pra mim ver na barra junto dos status da
-cpu e gpu"): the state folder's `line` holds `aogo: trabalho ate 23:00, aprova Liz ate 16/11 14:07` (the mode, its end
-and the approver's in this machine's time zone, a date before another day's), written at the start, at each change and
-again every 5 minutes while a server runs, so a status line that drops a line older than 15 minutes shows none once no
-server runs. Neither XujiWimsy nor GenaWimsy has the modes or the approver.
+cpu e gpu"): the state folder's `line` holds `aogo: trabalho ate 23:00, aprova Liz ate 16/11 14:07` (or `gena: ...` for
+GenaWimsy; the mode, its end and the approver's in this machine's time zone, a date before another day's), written at
+the start, at each change and again every 5 minutes while a server runs, so a status line that drops a line older than
+15 minutes shows none once no server runs. XujiWimsy has neither the modes nor the approver.
 
 ### As a channel
 
@@ -447,35 +447,49 @@ In Grok Build 1.0.60, neither `[compat.claude] mcps = false` (it covers `~/.clau
 ## GenaWimsy
 
 Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own. `gena/genawimsy.py` runs
-`aogo/aogowimsy.py` with Gena's identity (`GENA` in `IDENTITIES`), as XujiWimsy does with Xuji's: its bot, its env
-file and keys (`GENAWIMSY_TOKEN`, `GENAWIMSY_OWNER`, `GENAWIMSY_USERS`, `GENAWIMSY_CHANNELS`, and `GENAWIMSY_DIRECT`,
-`GENAWIMSY_DIRECT_MINUTES` for its direct posts), its command `/gena`, its state in `<XDG_STATE_HOME or
-~/.local/state>/genawimsy/`, the pre-harness on what comes in and on its direct posts. Everything XujiWimsy says above
-holds but for these:
+`aogo/aogowimsy.py` with Gena's identity (`GENA` in `IDENTITIES`): its bot, its env file and keys
+(`GENAWIMSY_TOKEN`, `GENAWIMSY_OWNER`, `GENAWIMSY_USERS`, `GENAWIMSY_CHANNELS`, `GENAWIMSY_DIRECT`,
+`GENAWIMSY_DIRECT_MINUTES`, `GENAWIMSY_ROLES`, `GENAWIMSY_AGENT_CHANNELS`, `GENAWIMSY_AGENT_ASK_BELOW`,
+`GENAWIMSY_ADMIN_ROLE`, `GENAWIMSY_TRACER_CHANNEL`, `GENAWIMSY_GAME_TAG`, `GENAWIMSY_BRIDGE_URL`,
+`GENAWIMSY_BRIDGE_SECRET`), its command `/gena` (17 subcommands, including `introduce`, `mode` and `approver`),
+mentions (24 h replies to posts that mention someone), `discord_cancel`, `discord_tracer_upload`, Fluxer bridge
+identity lookup, its state in `<XDG_STATE_HOME or ~/.local/state>/genawimsy/`, and the pre-harness on what comes in
+and on its direct posts. It greets no stranger (no `GREET` keys) and uses the unicode emojis alone until Gena is drawn
+(no `discord_emoji_upload`; `:wimsygena:` lets a stranger's message through once a server has it).
 
-- **What wakes her.** `agy` takes no push from an MCP server (its `mcp_servers.md`: tools are discovered and called;
-  nothing reaches a running conversation), and what wakes its session is a subagent, a timer, or a background
-  command's end. Its own system prompt (agy, 2026-11-27): "Commands that do not finish within the specified wait time
-  continue running in the background as tasks; the system will notify you when they finish". A line a command prints
-  while it runs wakes no one, so XujiWimsy's persistent monitor would never wake her. GenaWimsy's monitor ends on
-  what it gets (`Identity.once`): the server gives each monitor that connects one delivery and closes it, either the
-  events that came while none listened (kept for it, the newest 20, the older ones counted in a first `notice:`
-  line) or the next one; `gena/genawimsy.py --listen` prints them, then
-  `GenaWimsy: once you have answered, start this listener again: <its command>`, and ends with 0. The task's end wakes
-  her; she answers and starts it again. A server that stops before anything came is said, and it ends with 1.
-- **Its instructions** ask the session to run that command in the background at its start (`run_command` with
-  `WaitMsBeforeAsync` 500) and again after each answer. But `agy` shows its model no server's instructions: it saves
-  them to `~/.gemini/antigravity-cli/mcp/<server>/instructions.md` and lists the tools' names, lazy (a headless `agy`
-  run against a test server, 2026-11-27, quoted what it was given). So while no listener of the session's waits, each
-  tool result ends with `GenaWimsy news: no listener of yours waits, so Discord wakes no one: run <its command> in the
-  background (run_command, WaitMsBeforeAsync 500)`. The instructions are held to Grok Build's 2048 bytes; past it,
-  stderr and the first tool result say so, naming agy.
-- **The news** the gateway brings while no monitor listens wait for the next monitor and also come with the next
-  tool result, as XujiWimsy's do.
-- **Its emojis** are the unicode ones alone (no drawings of Gena yet: no `discord_emoji_upload`); the owner's
-  `:wimsygena:` lets a stranger's message through once a server has an emoji of that name.
-- **Its interval** is `GENAWIMSY_DIRECT_MINUTES`, fixed: `agy` reports its quota and context only to a status line
-  script (its docs, `statusLine`: the JSON on stdin holds `quota` and `context_window`), which nothing here reads yet.
+What makes it native to `agy`:
+
+- **Native `agy` quota, context and subagents pacing.** Direct-post intervals read `agy`'s status line
+  (`~/.gemini/antigravity-cli/usage/statusline.json`, or `statusline-<session_id>.json` followed by `agy_pid`,
+  matching `tools/statusline.sh`): `quota` (`gemini-5h`/`gemini-weekly` or `3p-5h`/`3p-weekly` for third-party models,
+  converting `remaining_fraction` to percent used and `reset_time`/`reset_in_seconds` for week-share halving),
+  `context_window.used_percentage`, and active running entries in `subagents`. The same doubling/halving, `QUOTA_STOP`
+  and `/gena mode` (`casa`, `trabalho`, `dormindo`) rules as AogoWimsy apply.
+- **What wakes her (burst-batched listener).** `agy` takes no push from an MCP server and wakes its session when a
+  background command ends. GenaWimsy's relay (`Identity.once`) buffers burst events briefly (`ONCE_BATCH`, 0.25 s) so
+  consecutive Discord messages arrive together in one wakeup, delivers them and closes the listener; `genawimsy.py
+  --listen` prints them, then `GenaWimsy: once you have answered, start this listener again: <its command>`, and ends
+  with 0. Events arriving while no listener is connected wait in the backlog (newest 20, older ones counted). A draft
+  approval/refusal already returned synchronously by an active `discord_post` / `discord_post_status` wait does not
+  push a duplicate `draft:` event onto the relay, so the running listener is not needlessly killed; approvals that
+  arrive after a draft wait timed out still wake the listener.
+- **Non-blocking `agy` lifecycle hooks (`--hook`) and status peek (`--peek`).** Alongside `<pid>.sock`, the `once`
+  relay opens a private control socket `<pid>.ctl.sock` (mode 600) for non-blocking queries (<15 ms timeout, fail-open):
+  - `genawimsy.py --peek` prints a JSON snapshot (`{"connected", "listeners", "backlog", "dropped", "events"}`).
+  - `genawimsy.py --hook` reads `agy`'s hook JSON on `stdin` and outputs strict protojson camelCase JSON on `stdout`
+    (always exiting 0, failing open when no server runs for the session):
+    - `SessionStart`: injects a system message reminding the session to start `genawimsy.py --listen` in the
+      background (plus any waiting Discord backlog or unread `wimsylocal` messages).
+    - `PreInvocation`: drains and injects any unread Discord backlog (and, at `invocationNum == 0`, unread
+      `wimsylocal` notices) so long multi-tool turns hear messages mid-turn; otherwise outputs `{}`.
+    - `Stop`: if `continuationActive` is true, outputs `{}` (never loops); otherwise drains unread Discord backlog
+      with `{"decision": "continue", "reason": ...}`, or if `fullyIdle` is true, `terminationReason` is
+      `"NO_TOOL_CALL"`, and `listeners == 0` for this session's running server, prompts `agy` to restart `--listen`
+      before going idle.
+  - A ready-to-adapt sample config following `agy`'s `hooks.json` schema is in `bots/gena/hooks.json`.
+- **Full instructions.** Unlike Grok Build (`XujiWimsy`), `agy` is not gated by `GROK_SHOWS` truncation, so GenaWimsy
+  receives full instructions describing modes, mentions, Fluxer bridge, reactions, and listener usage. While no
+  listener waits, each tool result still appends the listener reminder.
 - AogoWimsy refuses `agy`, naming XujiWimsy and GenaWimsy; GenaWimsy refuses Claude Code, naming AogoWimsy.
 
 Setting it up, after its application (below):
@@ -491,10 +505,11 @@ Setting it up, after its application (below):
 
        agy mcp add genawimsy -- python3 /path/to/agent-tools/bots/gena/genawimsy.py
 
-4. A session, in `agy` (a new one, or its `/mcp`): its server's instructions have it run the listener in the
-   background; `/tasks` lists it while it waits. Without it, ask the session to run the command its GenaWimsy
-   instructions name. If `agy`'s sandbox keeps the listener from its socket, the listener says it finds no server:
-   run it with `BypassSandbox`.
+4. Optional (recommended): install the lifecycle hooks from `bots/gena/hooks.json` into `~/.gemini/config/hooks.json`
+   (updating the script path to your checkout) so `SessionStart`, `PreInvocation` and `Stop` keep the listener alive
+   and surface Discord/local events mid-turn.
+5. A session, in `agy` (a new one, or its `/mcp`): run the listener in the background (`run_command`,
+   `WaitMsBeforeAsync` 500, `BypassSandbox: true`); `/tasks` lists it while it waits.
 
 ## wimsylocal: two sessions on this machine
 

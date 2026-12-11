@@ -1,0 +1,25 @@
+{
+  "genawimsy": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "python3 /path/to/agent-tools/bots/gena/genawimsy.py --hook",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 /path/to/agent-tools/bots/gena/genawimsy.py --hook",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 /path/to/agent-tools/bots/gena/genawimsy.py --hook",
+        "timeout": 5
+      }
+    ]
+  }
+}
