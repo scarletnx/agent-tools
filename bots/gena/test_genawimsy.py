@@ -924,6 +924,46 @@ class Stdio(unittest.TestCase):
         self.assertEqual(hook_proc.stderr.read(), b'')
         self.assertEqual(relay.backlog, [])
 
+    def test_hook_skips_subagents_and_allows_root_session(self):
+        runtime = tempfile.TemporaryDirectory(prefix='gsub-')
+        agy_cfg = tempfile.TemporaryDirectory(prefix='gagy-')
+        self.addCleanup(runtime.cleanup)
+        self.addCleanup(agy_cfg.cleanup)
+        usage = Path(agy_cfg.name) / 'usage'
+        usage.mkdir()
+        root_status = {'conversation_id': 'root-1', 'agy_pid': os.getpid()}
+        (usage / 'statusline.json').write_text(json.dumps(root_status), encoding='utf-8')
+        (usage / 'statusline-root-1.json').write_text(json.dumps(root_status), encoding='utf-8')
+        stop = threading.Event()
+        relay = aw.Relay(Path(runtime.name) / 'genawimsy', os.getpid(), once=True, batch=0.05)
+        relay.start(stop, None)
+        self.addCleanup(stop.set)
+        relay.send('message: DraVee (1) in channel 2, message 10: "only for root"')
+        env = dict(os.environ, XDG_RUNTIME_DIR=runtime.name, AGY_CONFIG_DIR=agy_cfg.name)
+        env.pop('ANTIGRAVITY_SOURCE_METADATA', None)
+        # Child subagent (same agy_pid, cid != root-1, no statusline-<cid>.json) gets {} and does not steal backlog
+        stop_sub = {
+            'hookEventName': 'Stop',
+            'conversationId': 'child-9',
+            'fullyIdle': True,
+            'terminationReason': 'NO_TOOL_CALL',
+        }
+        sub_ans = aw.hook_answer(aw.GENA, stop_sub, environ=env, parent=os.getpid())
+        self.assertEqual(sub_ans, {})
+        self.assertEqual(len(relay.backlog), 1)
+        # Root session gets the backlog event
+        stop_root = dict(stop_sub, conversationId='root-1')
+        root_ans = aw.hook_answer(aw.GENA, stop_root, environ=env, parent=os.getpid())
+        self.assertEqual(root_ans.get('decision'), 'continue')
+        self.assertIn('only for root', root_ans.get('reason', ''))
+        # Explicit ANTIGRAVITY_SOURCE_METADATA root!=cid also skips
+        meta = json.dumps({'rootConversationId': 'root-1', 'conversationId': 'child-9'})
+        meta_env = dict(env, ANTIGRAVITY_SOURCE_METADATA=meta)
+        self.assertEqual(
+            aw.hook_answer(aw.GENA, {'hookEventName': 'SessionStart'}, environ=meta_env, parent=os.getpid()),
+            {},
+        )
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=1)
