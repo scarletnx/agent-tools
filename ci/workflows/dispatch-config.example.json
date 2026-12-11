@@ -1,0 +1,69 @@
+{
+  "matrix": [
+    {
+      "target": "linux-x64",
+      "os": "linux",
+      "arch": "x86_64",
+      "compiler": "clang",
+      "build_ids": ["pull_request", "main", "nightly", "tag", "manual", "test"],
+      "lock_mode": "build",
+      "runners": {
+        "github": "ubuntu-24.04",
+        "forgejo": "linux-x64",
+        "lan": "lan:local"
+      }
+    },
+    {
+      "target": "android-a64",
+      "os": "android",
+      "arch": "arm64-v8a",
+      "compiler": "clang",
+      "build_ids": ["pull_request", "main", "nightly", "tag", "manual"],
+      "lock_mode": "build",
+      "runners": {
+        "github": "ubuntu-24.04",
+        "forgejo": "linux-x64",
+        "lan": "lan:zero"
+      }
+    },
+    {
+      "target": "linux-a64",
+      "os": "linux",
+      "arch": "aarch64",
+      "compiler": "clang",
+      "build_ids": ["main", "nightly", "tag", "manual"],
+      "lock_mode": "build",
+      "runners": {
+        "github": "ubuntu-24.04-arm",
+        "forgejo": "linux-a64",
+        "lan": "lan:popola"
+      }
+    },
+    {
+      "target": "freebsd-x64",
+      "os": "freebsd",
+      "arch": "amd64",
+      "compiler": "clang",
+      "build_ids": ["main", "nightly", "tag", "manual"],
+      "lock_mode": "build",
+      "runners": {
+        "github": "self-hosted-freebsd",
+        "forgejo": "freebsd-x64",
+        "lan": "lan:devola"
+      }
+    },
+    {
+      "target": "windows-x64",
+      "os": "windows",
+      "arch": "x86_64",
+      "compiler": "clang",
+      "build_ids": ["main", "nightly", "tag", "manual"],
+      "lock_mode": "build",
+      "runners": {
+        "github": "windows-2025",
+        "forgejo": "windows-x64",
+        "lan": "lan:local"
+      }
+    }
+  ]
+}
