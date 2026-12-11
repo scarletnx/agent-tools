@@ -31,6 +31,12 @@ The words MUST, SHOULD and MAY are as in RFC 2119.
 2. **A game second, when needed.** A game run shows what a player sees, but nobody else can repeat it. It names the
    game by its tag only (ScarletNX's `game-tag`), the route, and the length. Nothing of the game is posted: no log, no
    capture, no file of the game (RFC 0001, section 7).
+3. **System resources and bandwidth alongside hot paths.** Do not measure hot-path cycles or frametime in isolation.
+   Benchmarks and performance tests SHOULD record companion resource and bandwidth counters alongside frametime
+   (p50/p95/p99): **CPU %, GPU busy %, RAM/RSS, VRAM/GTT usage, CPU↔GPU upload/readback bandwidth (MB/s), and CPU
+   cache / i-cache / LLC miss rates** (when profiling). Hot-path timing alone hides sync/wait bubbles (idle GPU
+   waiting on fences), shared-memory bandwidth contention (APUs, iGPUs, mobile), and instruction/op-cache layout
+   regressions.
 
 ## 3. How it is measured
 
@@ -59,10 +65,14 @@ A report comment has these parts, in this order:
    "+5.8% fps, −10.5% ns a draw, medians of three pairs").
 2. **The table.** Each side's median and spread (lowest and highest run) for each measure. For Amberlith, the output of
    `tools/perf.py a1 a2 a3 -- b1 b2 b3`, which already applies the 20% and 100 µs thresholds and names unsteady cases.
-3. **The chart.** A/B by case or by measure, medians as bars and the spread as whiskers, the base and the change in
-   two fixed colours, and every run drawn as a point over its bar, so a reader sees the runs and not a median alone
-   (DraVee's rule for every number shown to him, 2026-11-18). Each axis says which way is better ("ns a draw, lower
-   is better"). An image in the comment (PNG or SVG).
+3. **The chart (always recommended for benchmarks and performance tests).** Always generate a chart for benchmarks,
+   A/B comparisons, and performance tests rather than posting raw numbers alone: medians as bars and spread as
+   whiskers, the base and the change in two fixed colours, and every run drawn as a point over its bar so a reader sees
+   the runs and not a median alone (DraVee's rule for every number shown to him, 2026-11-18). Each axis says which way
+   is better ("ns a draw, lower is better"). Where system counters were collected, pair the frametime / hot-path panel
+   with a companion resource and bandwidth strip (CPU %, GPU busy %, RSS, VRAM/GTT, upload/readback MB/s, cache/i-cache
+   miss rate) so compute-bound, sync/bubble-bound, and bandwidth/cache-bound behaviour can be told apart immediately.
+   An image in the comment (PNG or SVG).
 4. **The conditions.** As a short list:
    - both commits (hashes), and the Amberlith build;
    - the machine: CPU, GPU, driver version, OS and kernel (no host names, user names or private paths);
