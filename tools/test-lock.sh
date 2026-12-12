@@ -2090,13 +2090,38 @@ case_age() { # LOCK_AGE_STEP (minutes, 45 unset, 0 off): a waiting request rises
     go h2; wait
 }
 
+case_multiline_line() { # a multiline command (e.g. bash -c $'...\n...') stays a single line in who/, line, status, and statusline.sh
+    local out st p f sl_out cmd
+    cmd=$(printf 'touch "%s/ml"\nuntil [ -e "%s/ml.go" ]; do\n  sleep 0.05\ndone\n' "$T" "$T")
+    lk build bash -c "$cmd" &
+    wait_for "[ -e '$T/ml' ]"
+    out=$(lk line)
+    check "multiline: lock.sh line is a single line" \
+        "[ \"\$(wc -l <<<\"\$out\")\" = 1 ] && [[ \$out == 'cpu bash -c touch'*'| builds 1/3 | gpu free' ]]"
+    st=$(lk status)
+    check "multiline: lock.sh status keeps holder label on one line" \
+        "grep -qE '^  HOLDS  shared    medium pid [0-9]+ +bash -c touch ' <<<\"\$st\""
+    for f in "$T"/who/*; do p=${f##*/}; break; done
+    printf 'legacy\r\nline2\nline3\n' > "$T/who/$p"
+    out=$(lk line)
+    check "multiline: legacy multiline who file collapses to one line" \
+        "[ \"\$(wc -l <<<\"\$out\")\" = 1 ] && [ \"\$out\" = 'cpu legacy line2 line3 | builds 1/3 | gpu free' ]"
+    sl_out=$(printf '%s' '{"model":{"display_name":"Opus"},"context_window":{"used_percentage":10}}' | \
+        STATUSLINE_DIR="$T/sl_usage" STATUSLINE_USAGE="$T/sl_state/usage.json" \
+        STATUSLINE_PROGRESS="$T/sl_prog" STATUSLINE_BOT_LINE="" STATUSLINE_DETAIL=1 \
+        STATUSLINE_LOCK="$L" bash "$(dirname "$L")/statusline.sh")
+    check "multiline: statusline.sh stays 2 lines against live multiline holder" \
+        "[ \"\$(wc -l <<<\"\$sl_out\")\" = 2 ] && [[ \$(sed -n 2p <<<\"\$sl_out\") == *'| cpu legacy line2 line3 | builds 1/3 | gpu free' ]]"
+    go ml; wait
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age option gate"
+    requeue slots_auto elastic preempt stage age option gate multiline_line"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
