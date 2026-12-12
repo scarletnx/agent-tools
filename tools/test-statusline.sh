@@ -72,5 +72,12 @@ out=$(printf '%s' "$agy" | STATUSLINE_DETAIL=1 LOCK=$T/lock run)
 check "agy detail line 1: model, repo and dirty branch" '[ "$(sed -n 1p <<<"$out")" = "Gemini 4 Neon (High) | repo main*" ]'
 check "agy detail line 2: context bar, cost, quota, tasks, lock (no fake 0m0s/+0 -0)" '[ "$(sed -n 2p <<<"$out")" = "[#---------] 14% | \$0.42 | rem 94% (6d11h) | 2 tasks | cpu free | gpu free" ]'
 check "agy usage.json saves cost_usd from total_usd and quota" '[ "$(jq -r "[.session_id, .cost_usd, .quota.\"gemini-weekly\".remaining_fraction] | join(\",\")" "$T/state/usage.json")" = "conv-1,0.4213,0.9378" ]'
+printf '#!/bin/sh\nprintf "cpu bash -c\\r\\nline2\\nline3   extra\\nline4 | gpu free\\n"\n' >"$T/mlock"; chmod +x "$T/mlock"
+out=$(printf '%s' "$agy" | STATUSLINE_DETAIL=1 LOCK=$T/mlock run)
+check "multiline lock line stays 2 detail lines with collapsed whitespace" '[ "$(wc -l <<<"$out")" = 2 ] && [[ $(sed -n 2p <<<"$out") == *"| cpu bash -c line2 line3 extra line4 | gpu free" ]]'
+printf '#!/bin/sh\nprintf "cpu %0150d | gpu free\\n" 0\n' >"$T/longlock"; chmod +x "$T/longlock"
+out=$(printf '%s' "$json" | LOCK=$T/longlock run)
+seg=${out#*"| 7d 50% | "}
+check "overlong lock line is truncated cleanly to 120 chars on one line" '[ "$(wc -l <<<"$out")" = 1 ] && [ "${#seg}" = 120 ] && [[ $seg == "cpu 0"* ]]'
 [ $fail = 0 ] && echo "statusline: passed"
 exit $fail

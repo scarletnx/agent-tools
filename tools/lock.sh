@@ -486,6 +486,14 @@ outer_of() { # PID: the pid of the request PID runs inside (its nearest ancestor
     done
 }
 
+oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed line of at most MAX chars (100 default)
+    local s max=${1:-100}
+    s=$(tr '\r\n\t' '   ' | tr -s ' ')
+    s=${s# }; s=${s% }
+    s=${s:0:$max}
+    printf '%s\n' "${s% }"
+}
+
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
@@ -495,7 +503,7 @@ register() { # CAN COMMAND...: the label and level of this request, for status a
     inner=$(outer_of $$)
     printf '%s\n' "$level" > "$P/$$"
     printf '%s %s\n' "$since0" "$can" > "$P/$$.can"
-    printf '%s\n' "${LOCK_LABEL:-$*}" | cut -c1-100 > "$WHO/$$"
+    printf '%s' "${LOCK_LABEL:-$*}" | oneline 100 > "$WHO/$$"
     look
 }
 
@@ -1257,13 +1265,12 @@ nice19() { # in nice19 the command words that run a build at LOCK_NICE (0 when u
 }
 
 label() { # PID: the label its lock.sh registered, else its command line
-    local p=$1 c
+    local p=$1
     while [ -n "$p" ] && [ "$p" != 1 ]; do
-        [ -s "$WHO/$p" ] && { cat "$WHO/$p"; return; }
+        [ -s "$WHO/$p" ] && { oneline 100 < "$WHO/$p"; return; }
         ppid_of "$p"; p=$pp # read past the comm, which can hold a space
     done
-    c=$(tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null)
-    echo "${c:0:100}"
+    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | oneline 100
 }
 
 owner() { # PID FILE: PID while it lives. A lock taken on a descriptor (`exec 8>F; flock 8`) is listed under the
@@ -1281,10 +1288,13 @@ owner() { # PID FILE: PID while it lives. A lock taken on a descriptor (`exec 8>
 }
 
 short() { # PID: a label for the status bar, at most 18 characters: the declared label, else the program it runs
-    local p=$1 t prev=""
+    local p=$1 t s prev=""
     [ -e "/proc/$p" ] || { echo "?"; return; }
     while [ -n "$p" ] && [ "$p" != 1 ]; do
-        [ -s "$WHO/$p" ] && { cut -c1-18 "$WHO/$p"; return; }
+        if [ -s "$WHO/$p" ]; then
+            s=$(oneline 18 < "$WHO/$p")
+            [ -n "$s" ] && { printf '%s\n' "$s"; return; }
+        fi
         ppid_of "$p"; p=$pp
     done
     # The first word that is not the lock wrapper, an option, a lock file or a launcher in front of the program
@@ -1293,8 +1303,10 @@ short() { # PID: a label for the status bar, at most 18 characters: the declared
             flock|nice|env|timeout|unshare|-*|*.lock|[0-9]*|*=*) prev=$t; continue ;;
             bash|sh) prev=$t; continue ;;
         esac
+        t=$(printf '%s' "$t" | oneline 100)
+        [ -n "$t" ] || { prev=$t; continue; }
         [ "$prev" = -c ] && t=${t%% *}
-        basename -- "${t%% *}" | cut -c1-18; return
+        basename -- "${t%% *}" | oneline 18; return
     done < "/proc/$1/cmdline" 2>/dev/null
     echo "?"
 }
@@ -1337,7 +1349,9 @@ line() { # one line for the status bar: who holds each lock, and how many wait; 
         [ "$waits" -gt 0 ] && out="$out +$waits"
         out="$out |"
     done
-    printf '%s\n' "${out# }" | sed 's/ |$//'
+    out=$(printf '%s' "${out# }" | tr '\r\n\t' '   ' | tr -s ' ')
+    out=${out# }; out=${out% }; out=${out% |}
+    printf '%s\n' "$out"
 }
 
 clock() { printf '%(%H:%M:%S)T' $(($1 / 1000000)); } # US: the time of day of an epoch in microseconds, to the second

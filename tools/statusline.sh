@@ -170,7 +170,12 @@ if [ -n "${STATUSLINE_BUILD_OUT:-}" ] && [ -d "$STATUSLINE_BUILD_OUT" ]; then
     done
 fi
 lock=${STATUSLINE_LOCK:-$here/lock.sh}
-[ -x "$lock" ] && machine=$(timeout 1 "$lock" line 2>/dev/null) && [ -n "$machine" ] && more="$more | $machine"
+if [ -x "$lock" ] && machine=$(timeout 1 "$lock" line 2>/dev/null); then
+    machine=$(printf '%s' "$machine" | tr '\r\n\t' '   ' | tr -s ' ')
+    machine=${machine# }; machine=${machine% }
+    machine=${machine:0:120}; machine=${machine% }
+    [ -n "$machine" ] && more="$more | $machine"
+fi
 IFS=: read -r -a bots <<<"${STATUSLINE_BOT_LINE:-}"
 for bot in "${bots[@]}"; do
     if [ -n "$bot" ] && fresh "$bot" 900; then
