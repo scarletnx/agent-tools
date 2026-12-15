@@ -66,7 +66,11 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   CPUs of their own), drains the builds' lane and
   then waits for the load to fall `LOCK_LOAD_WAIT` minutes at most (2 by default) before it gives the locks back and asks
   again, a game takes the GPU exclusive, and tests that
-  time nothing share the GPU (`gpu-shared`). `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  time nothing share the GPU (`gpu-shared`). A build, a `gpu-shared` test and a measurement get their job count in
+  `LOCK_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL` and `MAKEFLAGS=-jN` as the command starts, so the
+  caller passes no `-j`: the CPUs less what is in use (the running requests' jobs or `LOCK_CPUS`, or `procs_running`,
+  the larger), never under an even share with the running requests; a measurement gets its CPUs. One of them the
+  caller set wins, said in one line with the computed count. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from

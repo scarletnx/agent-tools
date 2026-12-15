@@ -12,7 +12,8 @@ set -u
 export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
-    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT
+    LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT \
+    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
 export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
@@ -179,7 +180,7 @@ case_yield() {
     wait_for "[ \$(inkernel cpu waits WRITE) = 1 ]"
     LOCK_LABEL="the late build" lk build sh -c "$(stamp b)" &
     check "status lists the build that yields to the measurement" \
-        "wait_for \"lk status | grep -A6 '^CPU:' | grep -q 'yields .*the late build'\""
+        "seen status 'yields .*the late build' CPU" # the whole CPU section: a holder has lines under it (its command, its jobs)
     go h; wait
     check "a build that asks after a waiting measurement runs after it" "before m b"
     check "no yield mark is left behind" "[ -z \"\$(find '$CLAUDE_LOCK_DIR/who' '$CLAUDE_LOCK_DIR/prio' -type f)\" ]"
@@ -555,7 +556,7 @@ case_gpu_shared() { # correctness runs share the GPU; an exclusive gpu run waits
     lk gpu sh -c "$(stamp x3)" &
     wait_for "[ \$(inkernel gpu waits WRITE) = 1 ]"
     lk gpu-shared sh -c "$(stamp s4)" &
-    wait_for "lk status | grep -A4 '^GPU:' | grep -qE '^  yields +shared +medium '"
+    seen status '^  yields +shared +medium ' GPU # the whole GPU section: the holder has lines under it (its command, its jobs)
     go s3; wait
     check "a gpu-shared run gives way to a gpu run that waits, as a build does to a measurement" "before x3 s4"
 }
@@ -2090,6 +2091,70 @@ case_age() { # LOCK_AGE_STEP (minutes, 45 unset, 0 off): a waiting request rises
     go h2; wait
 }
 
+jobs_env() { # the four job variables in the env output on stdin, sorted, on one line
+    grep -E '^(LOCK_JOBS|CMAKE_BUILD_PARALLEL_LEVEL|CTEST_PARALLEL_LEVEL|MAKEFLAGS)=' | sort | paste -sd' ' -
+}
+jobs_are() { # N: the four job variables, all N
+    echo "CMAKE_BUILD_PARALLEL_LEVEL=$1 CTEST_PARALLEL_LEVEL=$1 LOCK_JOBS=$1 MAKEFLAGS=-j$1"
+}
+case_jobs() { # the jobs (DraVee, 2026-12-15): a build, a gpu-shared test and a measurement get N in LOCK_JOBS,
+    # CMAKE_BUILD_PARALLEL_LEVEL, CTEST_PARALLEL_LEVEL and MAKEFLAGS: the CPUs (4 here) less what is in use, never under
+    # an even share with the requests whose command runs; one the caller set wins, said with N in one line; LOCK_CPUS or
+    # the jobs a holder got is what it counts for; one with no jobs mark (a lock.sh from before) counts 1; a request
+    # inside another keeps what that one gave; status shows each holder's jobs
+    local out rc p
+    printf 'procs_running 1\n' > "$T/stat" # none running, less the look's own
+    export LOCK_PROC_STAT=$T/stat
+    out=$(lk build env 2> "$T/err" | jobs_env)
+    check "jobs: a build alone gets every CPU in the four variables, and says nothing ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+    out=$(lk gpu-shared env 2> "$T/err" | jobs_env)
+    check "jobs: a gpu-shared test alone the same ($out; $(cat "$T/err"))" "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+    out=$(LOAD_MAX=1000 lk measure env 2> "$T/err" | jobs_env)
+    check "jobs: a measurement gets every CPU, as it has them alone ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+    out=$(LOCK_MEASURE_CPUS=0 LOCK_BUILD_CPUS=1 LOAD_MAX=1000 lk measure env 2> "$T/err" | jobs_env)
+    check "jobs: with the CPUs split a measurement gets its own CPUs, 1 ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 1)\" ]"
+    LOCK_LABEL="the wide one" lk build sh -c "$(hold_until w)" &
+    wait_for "[ -e '$T/w' ]"
+    check "jobs: status shows a holder's jobs and how they came under its command" \
+        "seen_all status '^ +its command runs since .*' '^ +jobs: 4 \(4 CPUs; 0 other requests run, counted 0; 0 processes running\)\$'"
+    printf 'procs_running 3\n' > "$T/stat"
+    out=$(lk build env 2> /dev/null | jobs_env)
+    check "jobs: beside a holder that counts 4, with 2 running, a build gets the even share, 2 ($out)" "[ \"\$out\" = \"$(jobs_are 2)\" ]"
+    p=$(pid_of 'the wide one'); rm -f "$T/prio/$p.jobs"
+    printf 'procs_running 1\n' > "$T/stat"
+    out=$(lk build env 2> /dev/null | jobs_env)
+    check "jobs: a holder with no jobs mark (a lock.sh from before) counts 1: 4 less 1 is 3 ($out)" "[ \"\$out\" = \"$(jobs_are 3)\" ]"
+    go w; wait
+    LOCK_CPUS=1 LOCK_LABEL="the narrow one" lk build sh -c "$(hold_until n)" &
+    wait_for "[ -e '$T/n' ]"
+    check "jobs: status says a holder with LOCK_CPUS counts for it" \
+        "seen status '^ +jobs: 4 \(4 CPUs; .*\), counted as 1 \(LOCK_CPUS\)\$'"
+    out=$(lk build env 2> /dev/null | jobs_env)
+    check "jobs: beside a holder of LOCK_CPUS=1, 3 ($out)" "[ \"\$out\" = \"$(jobs_are 3)\" ]"
+    go n; wait
+    out=$(CTEST_PARALLEL_LEVEL=7 lk build env 2> "$T/err" | jobs_env)
+    check "jobs: a variable the caller set wins, the others computed ($out)" \
+        "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=4 CTEST_PARALLEL_LEVEL=7 LOCK_JOBS=4 MAKEFLAGS=-j4' ]"
+    check "jobs: and it says so in one line, naming the given value and the computed one ($(cat "$T/err"))" \
+        "[ \"\$(wc -l < '$T/err')\" = 1 ] && grep -q \"^lock.sh: CTEST_PARALLEL_LEVEL='7' given, kept over the computed 4 jobs (\" '$T/err'"
+    LOCK_JOBS=1 LOCK_LABEL="the given one" lk build sh -c "$(hold_until g)" 2> "$T/gerr" &
+    wait_for "[ -e '$T/g' ]"
+    check "jobs: status says LOCK_JOBS given, with what was computed" \
+        "seen status '^ +jobs: 1 \(LOCK_JOBS given; computed 4: 4 CPUs; .*\)\$'"
+    out=$(lk build env 2> /dev/null | jobs_env)
+    check "jobs: a holder of LOCK_JOBS=1 counts 1: 3 ($out)" "[ \"\$out\" = \"$(jobs_are 3)\" ]"
+    go g; wait
+    out=$(LOCK_JOBS=x lk build true 2>&1); rc=$?
+    check "jobs: LOCK_JOBS=x is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_JOBS='x' is not a whole number of jobs from 1 to 999\" <<< \"\$out\""
+    out=$(lk build bash -c "bash '$L' build env" 2> "$T/err" | jobs_env)
+    check "jobs: a build inside a build keeps the outer one's jobs and says nothing ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+}
+
 case_multiline_line() { # a multiline command (e.g. bash -c $'...\n...') stays a single line in who/, line, status, and statusline.sh
     local out st p f sl_out cmd
     cmd=$(printf 'touch "%s/ml"\nuntil [ -e "%s/ml.go" ]; do\n  sleep 0.05\ndone\n' "$T" "$T")
@@ -2121,7 +2186,7 @@ cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd supe
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age option gate multiline_line"
+    requeue slots_auto elastic preempt stage age option gate multiline_line jobs"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
