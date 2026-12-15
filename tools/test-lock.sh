@@ -13,12 +13,12 @@ export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
     LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT \
-    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS
+    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
 export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
-# The CPU gate only in its own case: the machine's running processes are not the cases'
-export LOCK_RUNNABLE_MAX=0
+# The CPU gate and the stall watch only in their own cases: the machine's running processes are not the cases'
+export LOCK_RUNNABLE_MAX=0 LOCK_STALL_WINDOW=0
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
 # The disk floor only in its own case: the machine's free space is not the cases'
@@ -2155,6 +2155,58 @@ case_jobs() { # the jobs (DraVee, 2026-12-15): a build, a gpu-shared test and a 
         "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
 }
 
+jrun() { echo "echo \$LOCK_JOBS >> '$T/$1.jobs'; $(hold_until "$1")"; } # NAME: hold_until NAME, its jobs added to T/NAME.jobs
+case_stall() { # the stall watch (DraVee, 2026-12-15): a stall that lasts LOCK_STALL_FOR stops the newest build still in
+    # its first LOCK_STALL_WINDOW whose jobs lock.sh gave, says so in its output with the measure, its limit and the jobs
+    # before and after, and runs it again with half its jobs; a run past its window, one whose caller set its jobs and
+    # one with a single job are left alone; a bad value is refused, named
+    local out rc p c at rest
+    export LOCK_NCPU=8 LOCK_STALL_WINDOW=3 LOCK_STALL_FOR=2 LOCK_PROC_STAT=$T/stat LOCK_PROC_PRESSURE=$T/psi
+    mkdir -p "$T/psi"
+    printf 'procs_running 1\n' > "$T/stat"
+    out=$(LOCK_STALL_WINDOW=x lk build true 2>&1); rc=$?
+    check "stall: LOCK_STALL_WINDOW=x is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_STALL_WINDOW='x' is not a number of minutes\" <<< \"\$out\""
+    out=$(LOCK_STALL_FOR=0 lk build true 2>&1); rc=$?
+    check "stall: LOCK_STALL_FOR=0 is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_STALL_FOR='0' is not whole seconds from 1 to 9999; unset, it is 15\" <<< \"\$out\""
+    LOCK_LABEL="the old one" lkl build sh -c "$(jrun old)" 2> "$T/old.err" &
+    wait_for "[ -e '$T/old' ]"
+    p=$(pid_of 'the old one'); read -r c at rest < "$T/prio/$p.run"
+    printf '%s %s\n' "$c" $((at - 600000000)) > "$T/prio/$p.run" # its command started 10 min ago: past its window
+    LOCK_JOBS=2 LOCK_LABEL="the given one" lkl build sh -c "$(jrun given)" 2> "$T/given.err" &
+    wait_for "[ -e '$T/given' ]"
+    printf 'procs_running 99\n' > "$T/stat"
+    sleep 5
+    printf 'procs_running 1\n' > "$T/stat"
+    check "stall: a run past its window and one whose caller set its jobs are left alone, the watch of the young one on" \
+        "[ \"\$(cat '$T/old.jobs')\" = 8 ] && [ \"\$(cat '$T/given.jobs')\" = 2 ] && [ ! -e '$T/stall' ] && ! grep -q stalled '$T/old.err' '$T/given.err'"
+    LOCK_LABEL="the middle one" lkl build sh -c "$(jrun mid)" 2> "$T/mid.err" &
+    wait_for "[ -e '$T/mid' ]"
+    LOCK_LABEL="the new one" lkl build sh -c "$(jrun new)" 2> "$T/new.err" &
+    wait_for "[ -e '$T/new' ]"
+    check "stall: the middle one got 3 jobs, the new one 2" "[ \"\$(cat '$T/mid.jobs')\" = 3 ] && [ \"\$(cat '$T/new.jobs')\" = 2 ]"
+    printf 'procs_running 99\n' > "$T/stat"
+    wait_for "grep -q stalled '$T/new.err'"
+    printf 'procs_running 1\n' > "$T/stat"
+    check "stall: the newest young run stops, and says why, its limit and its jobs before and after ($(cat "$T/new.err"))" \
+        "grep -qxF 'lock.sh: the machine stalled (procs_running = 98, limit 16, for 2 s); this run stops now and reruns with 1 job (it had 2)' '$T/new.err'"
+    check "stall: it runs again with half its jobs" "wait_for \"[ \\\"\\\$(paste -sd' ' '$T/new.jobs')\\\" = '2 1' ]\""
+    check "stall: status says the rerun's jobs and why" \
+        "seen status '^ +jobs: 1 \(a rerun after a stall, half of 2; the room gave [0-9]+: 8 CPUs; .*\)\$'"
+    check "stall: the older young run, the old one and the given one go on" \
+        "[ \"\$(cat '$T/mid.jobs')\" = 3 ] && [ \"\$(cat '$T/old.jobs')\" = 8 ] && [ \"\$(cat '$T/given.jobs')\" = 2 ] && ! grep -q stalled '$T/mid.err' '$T/old.err' '$T/given.err'"
+    printf 'some avg10=40.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=30.00 avg60=0.00 avg300=0.00 total=1\n' > "$T/psi/memory"
+    wait_for "grep -q stalled '$T/mid.err'"
+    rm -f "$T/psi/memory"
+    check "stall: memory pressure stops the next one; the newest runs a single job and is passed over ($(cat "$T/mid.err"))" \
+        "grep -qxF 'lock.sh: the machine stalled (memory pressure (full avg10) = 30.00%, limit 10%, for 2 s); this run stops now and reruns with 1 job (it had 3)' '$T/mid.err' && [ \"\$(paste -sd' ' '$T/new.jobs')\" = '2 1' ]"
+    check "stall: and it runs again with 1" "wait_for \"[ \\\"\\\$(paste -sd' ' '$T/mid.jobs')\\\" = '3 1' ]\""
+    go old; go given; go mid; go new; wait
+    check "stall: one line said in each stopped run, none in the others" \
+        "[ \"\$(grep -c stalled '$T/new.err')\" = 1 ] && [ \"\$(grep -c stalled '$T/mid.err')\" = 1 ] && ! grep -q stalled '$T/old.err' '$T/given.err'"
+}
+
 case_multiline_line() { # a multiline command (e.g. bash -c $'...\n...') stays a single line in who/, line, status, and statusline.sh
     local out st p f sl_out cmd
     cmd=$(printf 'touch "%s/ml"\nuntil [ -e "%s/ml.go" ]; do\n  sleep 0.05\ndone\n' "$T" "$T")
@@ -2186,7 +2238,7 @@ cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd supe
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age option gate multiline_line jobs"
+    requeue slots_auto elastic preempt stage age option gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
