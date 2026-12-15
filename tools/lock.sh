@@ -82,6 +82,15 @@
 # the kernel has running (procs_running, the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
 # and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
 # CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
+# The jobs: as a build, a gpu-shared test or a measurement (measure, gpu-measure) starts its command, lock.sh gives it a
+# job count N in LOCK_JOBS, CMAKE_BUILD_PARALLEL_LEVEL, CTEST_PARALLEL_LEVEL and MAKEFLAGS (-jN), so the caller passes no
+# -j. For a build or a gpu-shared test, N = the CPUs less what is in use (the larger of what the other requests whose
+# command runs count for and the processes running, procs_running), never under an even share of the CPUs with those
+# requests (CPUs / (requests + 1), rounded up), 1 to the CPUs; a measurement gets the CPUs it runs on, as it has them
+# alone. Each request counts for its LOCK_CPUS, else the jobs its command got (a request of a lock.sh from before
+# LOCK_JOBS, which records none, for 1). A variable of the four the caller set (not empty) is kept, said in one line
+# with N; LOCK_JOBS so set is the count (a whole number from 1 to 999; any other value stops the call). A request inside
+# another keeps what that one gave. status shows each holder's jobs under its command.
 # LOCK_PREEMPT_AFTER (minutes, default 5, 0 off): an urgent build with no slot that long sends one holder back to the
 # queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
 # one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
@@ -497,7 +506,7 @@ oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed li
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
@@ -732,6 +741,11 @@ gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK
             "such as 6 for ctest -j6); unset, it is 1" >&2
         return 2
     fi
+    if [ -n "${LOCK_JOBS:-}" ] && ! [[ $LOCK_JOBS =~ ^[1-9][0-9]{0,2}$ ]]; then
+        echo "lock.sh: LOCK_JOBS='$LOCK_JOBS' is not a whole number of jobs from 1 to 999; unset, lock.sh computes it" \
+            "from the CPUs free as the command starts" >&2
+        return 2
+    fi
     agap=${LOCK_ADMIT_GAP-10}
     if ! [[ $agap =~ ^[0-9]{1,4}$ ]]; then
         echo "lock.sh: LOCK_ADMIT_GAP='$agap' is not whole seconds from 0 to 9999; unset, it is 10" >&2
@@ -777,6 +791,65 @@ cpu_room() { # may a build start now for the CPUs (LOCK_RUNNABLE_MAX): the mean 
 }
 admitted() { # a build started: the time, for the next one's LOCK_ADMIT_GAP
     printf '%s\n' "${EPOCHREALTIME/[.,]/}" > "$ADMITTED.$$" && mv -f "$ADMITTED.$$" "$ADMITTED"
+}
+
+# The jobs (DraVee, 2026-12-15: "I want lock.sh to adapt the number of jobs itself, instead of you (agents) setting -j
+# and making things slow"): a fixed -j6 left half the CPUs idle with nothing else running, and a -j12 beside four other
+# builds left each process a fraction of a CPU. A request's jobs mark, P/PID.jobs, "<its start> <jobs> <width> <how>",
+# says what its command got and what it counts for in the next grants (its width); status shows it.
+jobs_used() { # REQ: in jused what the other requests whose command runs count for, and in jheld how many: each its width
+    # from its jobs mark, 1 for one with none (a lock.sh from before LOCK_JOBS). REQ, the requests inside another (their
+    # outer one's count covers them) and the holds (no CPU work) are left out
+    local f p c s j w rest
+    jused=0 jheld=0
+    for f in "$WHO"/*; do
+        p=${f##*/}
+        case $p in ''|*[!0-9]*) continue ;; esac
+        [ "$p" != "$1" ] || continue
+        read -r c rest 2>/dev/null < "$P/$p.run" && kill -0 "$c" 2>/dev/null || continue
+        [ -z "$(outer_of "$p")" ] || continue
+        gpu_mode "$p"; [ "$gm" != hold ] || continue
+        started "$p"
+        if ! read -r s j w rest 2>/dev/null < "$P/$p.jobs" || [ "$s" != "$since" ] || ! [[ $w =~ ^[0-9]+$ ]]; then w=1; fi
+        jused=$((jused + w)) jheld=$((jheld + 1))
+    done
+}
+jobs_grant() { # REQ MODE: in jenv the assignments that give request REQ's command its jobs (those the caller set left
+    # out, said in one line beside the count computed), and REQ's jobs mark written. 2 when the CPU count cannot be read
+    local v given= n j w how run used room share
+    jenv=()
+    slots_auto || return 2
+    case $2 in
+        measure|gpu-measure) # it has its CPUs alone, as ever
+            if [ -n "$MC" ]; then n=$(cpus_of "$MC" | grep -c .) how="the measurement's CPUs $MC"
+            else n=$ncpu how="the measurement's: all $ncpu CPUs"; fi ;;
+        *)
+            jobs_used "$1"
+            run=$(awk '$1 == "procs_running" { print $2; exit }' "$PSTAT" 2>/dev/null)
+            if [[ $run =~ ^[0-9]+$ ]]; then
+                [ "$run" -gt 0 ] && run=$((run - 1)) # less this look's own
+            else
+                echo "lock.sh: $PSTAT gives no procs_running ('$run'): the jobs come from the running requests' count alone" >&2
+                run=0
+            fi
+            used=$jused; [ "$run" -le "$used" ] || used=$run
+            room=$((ncpu - used)) share=$(((ncpu + jheld) / (jheld + 1)))
+            n=$room; [ "$n" -ge "$share" ] || n=$share
+            [ "$n" -le "$ncpu" ] || n=$ncpu
+            [ "$n" -ge 1 ] || n=1
+            how="$ncpu CPUs; $jheld other requests run, counted $jused; $run processes running" ;;
+    esac
+    for v in LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS; do
+        if [ -n "${!v:-}" ]; then given="$given${given:+, }$v='${!v}'"; continue; fi
+        if [ "$v" = MAKEFLAGS ]; then jenv+=("MAKEFLAGS=-j$n"); else jenv+=("$v=$n"); fi
+    done
+    [ -z "$given" ] || echo "lock.sh: $given given, kept over the computed $n jobs ($how)" >&2
+    j=${LOCK_JOBS:-$n}
+    [ -z "${LOCK_JOBS:-}" ] || how="LOCK_JOBS given; computed $n: $how"
+    w=${LOCK_CPUS:-$j}
+    started "$1"
+    [ -z "$since" ] || { printf '%s %s %s %s\n' "$since" "$j" "$w" "$how" > "$P/$1.jobs.tmp" && mv -f "$P/$1.jobs.tmp" "$P/$1.jobs"; }
+    return 0
 }
 
 # The build slots: about 7 builds ran at once on 10 CPUs (load 63 to 71), each wanting
@@ -1226,8 +1299,8 @@ build_go() { # CMD...: the build's lock and its command, the lock asked for a se
 
 fwd_child= # the pid of the command run_fwd runs
 fwd() { [ -z "$fwd_child" ] || kill -"$1" "$fwd_child" 2>/dev/null; } # SIGNAL: passed on to the command
-run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, and returns its exit status once it has
-    # ended. This process holds the locks, and `pkill -f lock.sh` finds it: a TERM, INT or HUP to it goes on to the
+run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed and jenv (its jobs) exported, and returns
+    # its exit status once it has ended. This process holds the locks, and `pkill -f lock.sh` finds it: a TERM, INT or HUP to it goes on to the
     # command, and the locks stay held until the command has ended. Bash runs a trap only once its foreground command
     # returns, so the command runs in the background, its standard input kept, with INT and QUIT, which bash ignores
     # in a background job, set back
@@ -1236,6 +1309,7 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed, 
     (
         trap - INT QUIT
         [ -z "$slotfd" ] || exec {slotfd}>&-
+        [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}" # the jobs (jobs_grant), in the command's environment alone
         exec "$@" 7>&- 8>&- 9>&-
     ) <&0 &
     fwd_child=$!
@@ -1406,13 +1480,19 @@ detail() { # PID: the wait of exclusive request PID on the CPU lock, from its ma
 
 runs() { # PID: under a holder, whether its command runs, from the mark its request writes as the command starts
     # (run_mark), read for the lock.sh that registered: PID or the parent that did (a build's flock, a fork of lock.sh
-    # holding its descriptor). Nothing while it holds locks and its command has not started (a gpu-measure run waiting
-    # for quiet CPUs)
-    local p=$1 c at
+    # holding its descriptor), and the jobs it got. Nothing while it holds locks and its command has not started (a
+    # gpu-measure run waiting for quiet CPUs)
+    local p=$1 c at s j w how
     while [ -n "$p" ] && [ "$p" != 1 ] && [ ! -s "$WHO/$p" ]; do ppid_of "$p"; p=$pp; done
     [ -n "$p" ] && [ "$p" != 1 ] && read -r c at 2>/dev/null < "$P/$p.run" || return 0
     printf '         its command runs since %s (%s), pid %s\n' "$(clock "$at")" \
         "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$c"
+    # its jobs on a line of their own: agent-board reads the line above to its end
+    read -r s j w how 2>/dev/null < "$P/$p.jobs" || return 0
+    started "$p"; [ "$since" = "$s" ] || return 0
+    printf '         jobs: %s (%s)' "$j" "$how"
+    [ "$w" = "$j" ] || printf ', counted as %s (LOCK_CPUS)' "$w"
+    printf '\n'
 }
 
 show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then who yields or defers, from the marks
@@ -2181,7 +2261,7 @@ BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
 stage_final= age=0 age_min= asked0= lwhy= nopre=
-notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60
+notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=()
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
     case $mode in
@@ -2297,10 +2377,14 @@ case $mode in
         done
         say_notes
         exit "$brc" ;;
-    _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed
+    _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed, its
+        # jobs computed now that it has its lock (none for a request inside another: that one's stand)
         slot_close
+        req=${LOCK_RUN_FOR:-}
         run_for || exit 2
         nice19
+        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
+        [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
         exec "${nice19[@]}" "$@" ;;
     # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
     # else on every CPU it was given. A measurement that asks later lets it end on those CPUs: it waits for the
@@ -2308,9 +2392,12 @@ case $mode in
     # (2026-11-20: five builds on 4 of 12 CPUs, the machine 58% idle, the measurement waiting for them)
     _lane)
         slot_close
+        req=${LOCK_RUN_FOR:-}
         run_for || exit 2
         cpu_holders
         nice19
+        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
+        [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
         if [ "$hx" = 1 ]; then exec taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nice19[@]}" "$@"; fi ;;
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
     # line would leave root's zfs pull unguarded while the builds run
@@ -2328,6 +2415,7 @@ case $mode in
         while :; do
             # This process holds both locks: a signal goes on to the command, and the GPU stays locked until it ends.
             # The slot stays with this process, never with the command
+            if [ "$mode" = gpu-shared ] && [ -z "$inner" ]; then jobs_grant $$ gpu-shared || exit 2; fi
             if [ "$mode" = gpu-shared ] && [ -n "$BC" ]; then
                 cpu_holders
                 nice19
@@ -2400,6 +2488,7 @@ case $mode in
             sleep 2 8>&- 9>&- # the builds that waited for it go first
         done
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
+        [ -n "$inner" ] || jobs_grant $$ "$mode" || exit 2
         run_fwd "${pin[@]}" "$@"; rc=$?
         if [ -n "$whole" ]; then rm -f "$LOCKDIR/whole"; exec 6>&-; fi
         if [ -n "$BC" ]; then
