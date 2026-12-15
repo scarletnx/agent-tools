@@ -70,7 +70,11 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `LOCK_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL` and `MAKEFLAGS=-jN` as the command starts, so the
   caller passes no `-j`: the CPUs less what is in use (the running requests' jobs or `LOCK_CPUS`, or `procs_running`,
   the larger), never under an even share with the running requests; a measurement gets its CPUs. One of them the
-  caller set wins, said in one line with the computed count. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  caller set wins, said in one line with the computed count. While the machine stalls for `LOCK_STALL_FOR` seconds (15;
+  `procs_running` past 2 x the CPUs, cpu pressure some avg10 >= 90%, or memory pressure full avg10 >= 10%), the newest
+  build or test still in its first `LOCK_STALL_WINDOW` minutes (3; 0 off) whose jobs lock.sh gave stops, says so in its
+  output, and goes back to the queue to run again with half its jobs; one stop per `LOCK_STALL_FOR`, never a run past
+  its window, a measurement or a timed GPU run. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from

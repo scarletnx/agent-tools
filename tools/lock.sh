@@ -91,6 +91,14 @@
 # LOCK_JOBS, which records none, for 1). A variable of the four the caller set (not empty) is kept, said in one line
 # with N; LOCK_JOBS so set is the count (a whole number from 1 to 999; any other value stops the call). A request inside
 # another keeps what that one gave. status shows each holder's jobs under its command.
+# The stall watch (DraVee, 2026-12-15): while a build or a gpu-shared test is in its command's first LOCK_STALL_WINDOW
+# (minutes, default 3, 0 off), its lock.sh looks at the machine each second. Once it has stalled for LOCK_STALL_FOR
+# seconds (default 15) in a row (procs_running past 2 x the CPUs, the cpu pressure's some avg10 at 90% or more, or the
+# memory pressure's full avg10 at 10% or more, from /proc/pressure when it is there; LOCK_PROC_PRESSURE reads another
+# folder), the newest build or test still in its first LOCK_STALL_WINDOW whose jobs lock.sh gave (2 or more, none set
+# by its caller; never an urgent one or the watched game) stops, says so in its output with the measure, its limit and
+# the jobs before and after, and goes back to the queue to run again with half its jobs (the caches keep the work). One
+# stop per LOCK_STALL_FOR of stall; a run past its window, a measurement and a timed GPU run are never stopped.
 # LOCK_PREEMPT_AFTER (minutes, default 5, 0 off): an urgent build with no slot that long sends one holder back to the
 # queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
 # one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
@@ -112,6 +120,7 @@ CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCK
 SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPTS=$LOCKDIR/preemptions
 LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
 PSTAT=${LOCK_PROC_STAT:-/proc/stat} ADMITTED=$LOCKDIR/admitted # the gate test gives a stat file of its own
+PRESSURE=${LOCK_PROC_PRESSURE:-/proc/pressure} STALLED=$LOCKDIR/stall # the stall watch's: the PSI folder, the last stop
 LEVELS="urgent, high, medium, low"
 gsamp=() gate_said= # the CPU gate's last looks, and whether an unreadable PSTAT was said
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
@@ -371,6 +380,7 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     loadwait=$us loadwait_min=$mins
     preempt_given || return 2
     gate_given || return 2
+    stall_given || return 2
     case ${LOCK_STAGE-} in
         '') stage_final= ;;
         final) stage_final=1 ;;
@@ -506,7 +516,7 @@ oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed li
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
@@ -795,8 +805,9 @@ admitted() { # a build started: the time, for the next one's LOCK_ADMIT_GAP
 
 # The jobs (DraVee, 2026-12-15: "I want lock.sh to adapt the number of jobs itself, instead of you (agents) setting -j
 # and making things slow"): a fixed -j6 left half the CPUs idle with nothing else running, and a -j12 beside four other
-# builds left each process a fraction of a CPU. A request's jobs mark, P/PID.jobs, "<its start> <jobs> <width> <how>",
-# says what its command got and what it counts for in the next grants (its width); status shows it.
+# builds left each process a fraction of a CPU. A request's jobs mark, P/PID.jobs, "<its start> <jobs> <width> <given>
+# <how>", says what its command got, what it counts for in the next grants (its width) and which of the four variables
+# its caller set ("-" for none); status shows it.
 jobs_used() { # REQ: in jused what the other requests whose command runs count for, and in jheld how many: each its width
     # from its jobs mark, 1 for one with none (a lock.sh from before LOCK_JOBS). REQ, the requests inside another (their
     # outer one's count covers them) and the holds (no CPU work) are left out
@@ -816,7 +827,7 @@ jobs_used() { # REQ: in jused what the other requests whose command runs count f
 }
 jobs_grant() { # REQ MODE: in jenv the assignments that give request REQ's command its jobs (those the caller set left
     # out, said in one line beside the count computed), and REQ's jobs mark written. 2 when the CPU count cannot be read
-    local v given= n j w how run used room share
+    local v given= gnames= n j w how run used room share s c o
     jenv=()
     slots_auto || return 2
     case $2 in
@@ -837,19 +848,132 @@ jobs_grant() { # REQ MODE: in jenv the assignments that give request REQ's comma
             n=$room; [ "$n" -ge "$share" ] || n=$share
             [ "$n" -le "$ncpu" ] || n=$ncpu
             [ "$n" -ge 1 ] || n=1
-            how="$ncpu CPUs; $jheld other requests run, counted $jused; $run processes running" ;;
+            how="$ncpu CPUs; $jheld other requests run, counted $jused; $run processes running"
+            # stopped by the stall watch: it runs again with the half it was given, whatever the room
+            started "$1"
+            if read -r s c o 2>/dev/null < "$P/$1.jobcap" && [ -n "$since" ] && [ "$s" = "$since" ]; then
+                how="a rerun after a stall, half of $o; the room gave $n: $how" n=$c
+            fi ;;
     esac
     for v in LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS; do
-        if [ -n "${!v:-}" ]; then given="$given${given:+, }$v='${!v}'"; continue; fi
+        if [ -n "${!v:-}" ]; then given="$given${given:+, }$v='${!v}'" gnames="$gnames${gnames:+,}$v"; continue; fi
         if [ "$v" = MAKEFLAGS ]; then jenv+=("MAKEFLAGS=-j$n"); else jenv+=("$v=$n"); fi
     done
     [ -z "$given" ] || echo "lock.sh: $given given, kept over the computed $n jobs ($how)" >&2
     j=${LOCK_JOBS:-$n}
-    [ -z "${LOCK_JOBS:-}" ] || how="LOCK_JOBS given; computed $n: $how"
+    [ -z "$gnames" ] || how="$gnames given; computed $n: $how"
     w=${LOCK_CPUS:-$j}
     started "$1"
-    [ -z "$since" ] || { printf '%s %s %s %s\n' "$since" "$j" "$w" "$how" > "$P/$1.jobs.tmp" && mv -f "$P/$1.jobs.tmp" "$P/$1.jobs"; }
+    [ -z "$since" ] || { printf '%s %s %s %s %s\n' "$since" "$j" "$w" "${gnames:--}" "$how" > "$P/$1.jobs.tmp" && mv -f "$P/$1.jobs.tmp" "$P/$1.jobs"; }
     return 0
+}
+
+# The stall watch (DraVee, 2026-12-15: on top of the jobs, a run that stalls the machine is stopped while it is young and
+# runs again with fewer jobs; a long build is never thrown away). The watch is a child of the request's lock.sh, and
+# each request in its command's first LOCK_STALL_WINDOW runs one, so a stall is seen while a run that can be stopped runs
+stall_given() { # LOCK_STALL_WINDOW (minutes, 3 unset, 0 off) in swin (us) and swin_min, LOCK_STALL_FOR (whole seconds
+    # from 1, 15 unset) in sfor; anything else stops the call, named
+    minutes LOCK_STALL_WINDOW 3 || return 2
+    swin=$us swin_min=$mins
+    sfor=${LOCK_STALL_FOR-15}
+    [[ $sfor =~ ^[1-9][0-9]{0,3}$ ]] && return 0
+    echo "lock.sh: LOCK_STALL_FOR='$sfor' is not whole seconds from 1 to 9999; unset, it is 15" >&2
+    return 2
+}
+stall_look() { # has the machine stalled at this look: procs_running (less this look) past 2 x the CPUs, the cpu
+    # pressure's some avg10 at 90% or more, or the memory pressure's full avg10 at 10% or more (PRESSURE, when it is
+    # there). In sw the measure, its value and its limit
+    local k v rest
+    sw=
+    { while read -r k v rest; do [ "$k" = procs_running ] && break; done; } 2>/dev/null < "$PSTAT"
+    if [ "$k" = procs_running ] && [[ $v =~ ^[0-9]+$ ]] && [ $((v - 1)) -gt $((2 * ncpu)) ]; then
+        sw="procs_running = $((v - 1)), limit $((2 * ncpu))"; return 0
+    fi
+    { while read -r k v rest; do [ "$k" = some ] && break; done; } 2>/dev/null < "$PRESSURE/cpu"
+    v=${v#avg10=}
+    if [ "$k" = some ] && [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] && [ "${v%.*}" -ge 90 ]; then
+        sw="cpu pressure (some avg10) = $v%, limit 90%"; return 0
+    fi
+    { while read -r k v rest; do [ "$k" = full ] && break; done; } 2>/dev/null < "$PRESSURE/memory"
+    v=${v#avg10=}
+    if [ "$k" = full ] && [[ $v =~ ^[0-9]+(\.[0-9]+)?$ ]] && [ "${v%.*}" -ge 10 ]; then
+        sw="memory pressure (full avg10) = $v%, limit 10%"; return 0
+    fi
+    return 1
+}
+jobs_word() { if [ "$1" = 1 ]; then echo "1 job"; else echo "$1 jobs"; fi; } # N: "1 job", "N jobs"
+stall_stop() { # STREAK: the stall has lasted since STREAK (us): under the stall lock, and LOCK_STALL_FOR after the last
+    # stop, the newest build or test in its command's first LOCK_STALL_WINDOW whose jobs lock.sh gave (2 or more, none
+    # set by its caller), never an urgent one or the watched game, stops and goes back to the queue, to run again with half
+    # its jobs. 0 when one stopped
+    local sfd last rest f p s l lv k j w g cw q c m o now best= bat= bl= bj= bs= n note
+    exec {sfd}> "$LOCKDIR/stall.lock"
+    flock -n "$sfd" || { exec {sfd}>&-; return 1; }
+    now=${EPOCHREALTIME/[.,]/}
+    read -r last rest 2>/dev/null < "$STALLED" && [[ $last =~ ^[0-9]+$ ]] || last=0
+    [ "$last" -gt "$1" ] || last=$1
+    if [ $((now - last)) -lt $((sfor * 1000000)) ]; then exec {sfd}>&-; return 1; fi
+    for f in "$WHO"/*; do
+        p=${f##*/}
+        case $p in ''|*[!0-9]*) continue ;; esac
+        started "$p"; s=$since; [ -n "$s" ] || continue
+        read -r k j w g rest 2>/dev/null < "$P/$p.jobs" && [ "$k" = "$s" ] && [ "$g" = - ] && [[ $j =~ ^[0-9]+$ ]] && [ "$j" -ge 2 ] || continue
+        read -r l 2>/dev/null < "$f" || continue
+        [[ $l != "$WATCHED"* ]] || continue
+        read -r lv 2>/dev/null < "$P/$p" || lv=medium
+        prank "$p" "$lv"; [ "$r" -lt 4 ] || continue
+        gpu_mode "$p"; m=$gm
+        cw=-; if read -r q c rest 2>/dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
+        o=$(outer_of "$p")
+        restartable "$p" "$m" "${o:--}" "$cw" || continue # in jc and jat its command and since when
+        [ $((now - jat)) -lt "$swin" ] || continue
+        if [ -z "$best" ] || [ "$jat" -gt "$bat" ]; then best=$p bat=$jat bl=$l bj=$j bs=$s; fi
+    done
+    if [ -z "$best" ]; then exec {sfd}>&-; return 1; fi
+    n=$((bj / 2))
+    note="lock.sh: the machine stalled ($sw, for $sfor s); this run stops now and reruns with $(jobs_word "$n") (it had $bj)"
+    printf '%s %s %s\n' "$bs" "$n" "$bj" > "$P/$best.jobcap.tmp" && mv -f "$P/$best.jobcap.tmp" "$P/$best.jobcap"
+    mys=$since0
+    if requeue_one "$best" "$bl" "the machine stalled" "$note" > /dev/null 2>&1; then
+        printf '%s %s %s\n' "${EPOCHREALTIME/[.,]/}" "$best" "$bl" > "$STALLED.$$" && mv -f "$STALLED.$$" "$STALLED"
+        exec {sfd}>&-; return 0
+    fi
+    rm -f "$P/$best.jobcap"
+    exec {sfd}>&-; return 1
+}
+stall_watch() { # the watch, in the background: a look each second while this request's command runs in its first
+    # LOCK_STALL_WINDOW; a stall that lasts LOCK_STALL_FOR seconds stops a run (stall_stop). It holds none of the
+    # request's locks, and ends once a TERM is seen (stall_off: never in the middle of a stop) or the request is gone
+    local c at rest now streak= quit=
+    slots_auto || return 0 # the CPU count, in ncpu (said when it cannot be read)
+    exec 6>&- 7>&- 8>&- 9>&-
+    [ -z "$slotfd" ] || exec {slotfd}>&-
+    trap - EXIT INT HUP
+    trap 'quit=1' TERM
+    while [ -z "$quit" ]; do
+        sleep 1 & wait $! # a wait the TERM ends at once, so the run's end waits for no look
+        [ -z "$quit" ] || break
+        started $$; [ "$since" = "$since0" ] || break
+        read -r c at rest 2>/dev/null < "$P/$$.run" || { streak=; continue; } # its command does not run (yet)
+        now=${EPOCHREALTIME/[.,]/}
+        [ $((now - at)) -lt "$swin" ] || break
+        if stall_look; then
+            [ -n "$streak" ] || streak=$now
+            [ $((now - streak)) -ge $((sfor * 1000000)) ] && stall_stop "$streak" && streak=
+        else
+            streak=
+        fi
+    done
+}
+stall_on() { # the watch started for this run, unless it is off (LOCK_STALL_WINDOW=0) or this request is inside another
+    [ "$swin" -gt 0 ] && [ -z "$inner" ] && [ -z "$swpid" ] || return 0
+    stall_watch & swpid=$!
+}
+stall_off() { # the watch ended, a stop it makes finished first
+    [ -n "$swpid" ] || return 0
+    kill -TERM "$swpid" 2>/dev/null
+    wait "$swpid" 2>/dev/null
+    swpid=
 }
 
 # The build slots: about 7 builds ran at once on 10 CPUs (load 63 to 71), each wanting
@@ -1248,7 +1372,8 @@ restart_after() { # once the command ended: 0 when a rerun stopped it and said g
                 printf '%s runs %s %s\n%s\n' "$since0" "$sp" "$ss" "$note" > "$P/$$.rerun.tmp" && mv -f "$P/$$.rerun.tmp" "$P/$$.rerun"
                 return 0 ;;
             requeue)
-                notes+=("$note")
+                # the stall watch's stop is said at once, in the run it stopped; any other at the very end
+                if [[ $note == "lock.sh: the machine stalled"* ]]; then echo "$note" >&2; else notes+=("$note"); fi
                 rm -f "$P/$$.rerun" # it waits in the queue as any request does
                 requeues=$((requeues + 1))
                 printf '%s %s\n' "$since0" "$requeues" > "$P/$$.requeues"
@@ -1482,13 +1607,13 @@ runs() { # PID: under a holder, whether its command runs, from the mark its requ
     # (run_mark), read for the lock.sh that registered: PID or the parent that did (a build's flock, a fork of lock.sh
     # holding its descriptor), and the jobs it got. Nothing while it holds locks and its command has not started (a
     # gpu-measure run waiting for quiet CPUs)
-    local p=$1 c at s j w how
+    local p=$1 c at s j w g how
     while [ -n "$p" ] && [ "$p" != 1 ] && [ ! -s "$WHO/$p" ]; do ppid_of "$p"; p=$pp; done
     [ -n "$p" ] && [ "$p" != 1 ] && read -r c at 2>/dev/null < "$P/$p.run" || return 0
     printf '         its command runs since %s (%s), pid %s\n' "$(clock "$at")" \
         "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$c"
     # its jobs on a line of their own: agent-board reads the line above to its end
-    read -r s j w how 2>/dev/null < "$P/$p.jobs" || return 0
+    read -r s j w g how 2>/dev/null < "$P/$p.jobs" || return 0
     started "$p"; [ "$since" = "$s" ] || return 0
     printf '         jobs: %s (%s)' "$j" "$how"
     [ "$w" = "$j" ] || printf ', counted as %s (LOCK_CPUS)' "$w"
@@ -2191,13 +2316,13 @@ urgent_waiter() { # in uw the label of an urgent request that waits for a build 
     done
     return 1
 }
-requeue_one() { # PID LABEL FOR: stops request PID's command and puts it back in the queue, in its place, for FOR (what
-    # it makes way for); 0 when it did, said
-    local note
+requeue_one() { # PID LABEL FOR [NOTE]: stops request PID's command and puts it back in the queue, in its place, for FOR
+    # (what it makes way for); 0 when it did, said. NOTE, when given, is what the request says (else one made here)
+    local note=${4:-}
     cmd_of "$1" || return 1
     put_restart "$1" stop
     if ! cmd_of "$1"; then put_restart "$1" cancel; echo "lock.sh: requeue: pid $1 '$2' ended before it was stopped: not requeued"; return 1; fi
-    note="lock.sh requeue: stopped after $(span_us "$jat") for $3, rerun"
+    [ -n "$note" ] || note="lock.sh requeue: stopped after $(span_us "$jat") for $3, rerun"
     stop_tree "$jc" || echo "lock.sh: requeue: pids $left of pid $1 '$2' outlived a KILL" >&2
     put_restart "$1" requeue "$note"
     echo "lock.sh: requeued: pid $1 '$2', stopped after $(span_us "$jat") for $3: it waits in its place and runs again"
@@ -2261,7 +2386,7 @@ BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
 stage_final= age=0 age_min= asked0= lwhy= nopre=
-notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=()
+notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=() swin=0 sfor=15 swpid=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then
     case $mode in
@@ -2370,7 +2495,9 @@ case $mode in
         slot_take
         while :; do
             # paused before its lock: the slot goes back, and it waits in its place (slot_at kept) until resumed
-            until build_go "$@"; do slot_drop; pause_wait; slot_take; done
+            stall_on
+            until build_go "$@"; do stall_off; slot_drop; pause_wait; slot_take; stall_on; done
+            stall_off
             restart_after; rc=$?
             [ "$rc" = 1 ] && break
             [ "$rc" = 2 ] && { slot_drop; slot_take; } # requeued: the slot to the urgent one, then its turn again
@@ -2420,9 +2547,11 @@ case $mode in
                 cpu_holders
                 nice19
                 pin=("${nice19[@]}"); [ "$hx" = 1 ] && pin=(taskset -c "$BC" "${nice19[@]}")
+                [ "$mode" != gpu-shared ] || stall_on
                 run_fwd "${pin[@]}" "$@"
-            else run_fwd "$@"; fi
+            else [ "$mode" != gpu-shared ] || stall_on; run_fwd "$@"; fi
             brc=$?
+            stall_off
             [ "$mode" = gpu-shared ] || break
             restart_after; rc=$?
             [ "$rc" = 1 ] && break
