@@ -1,0 +1,34 @@
+{
+  "archive": "/srv/archive/shared-test",
+  "cost_data": ["/srv/build-area/build/*/Testing/Temporary/CTestCostData.txt"],
+  "hosts": {
+    "ws": {
+      "repo": "/srv/build-area/wt/xspe",
+      "src": "/srv/build-area/wt/xspe-shared-test",
+      "build": "/srv/build-area/build/xspe-shared-test-{machine}",
+      "cap": 6, "speed": 1.0, "gpu": true,
+      "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/opt/llvm/bin/clang",
+                    "-DXSPE_CTIL_WORKERS=6",
+                    "-DXSPE_CTIL_CACHE=/srv/build-area/cache/xspe-ctil",
+                    "-DXSPE_SEARCH_CACHE=/srv/build-area/cache/xspe-search",
+                    "-DXSPE_DEPS_CACHE=/srv/build-area/cache/xspe-deps",
+                    "-DCPM_SOURCE_CACHE=/srv/build-area/cache/cpm"]
+    },
+    "bsdbox": {
+      "ssh": "bsdbox",
+      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "/srv/xspe-work/st-build-{machine}",
+      "cap": 8, "nice": 5, "speed": 0.9,
+      "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/cc", "-DXSPE_CTIL_WORKERS=4",
+                    "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
+                    "-DXSPE_DEPS_CACHE=/srv/xspe-work/cache/deps", "-DCPM_SOURCE_CACHE=/srv/xspe-work/cache/cpm"]
+    },
+    "quietbox": {
+      "ssh": "quietbox",
+      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "/srv/xspe-work/st-build-{machine}",
+      "cap": 2, "nice": 19, "pin": "0-1", "speed": 0.45,
+      "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DXSPE_CTIL_WORKERS=2",
+                    "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
+                    "-DXSPE_DEPS_CACHE=/srv/xspe-work/cache/deps", "-DCPM_SOURCE_CACHE=/srv/xspe-work/cache/cpm"]
+    }
+  }
+}
