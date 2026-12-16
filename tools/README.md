@@ -98,6 +98,34 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 - `tools/ctest-split.sh` runs a ctest selection across all CPUs: plain tests at `-jN`, `RUN_SERIAL` correctness tests
   side by side in separate `ctest` processes, and benchmark/measurement tests alone at the end. Gate test
   `tools/test-ctest-split.sh`.
+- `tools/shared-test.py SHA [NAME... | --tests-from-file F | -R RE | --range A..B] [--hosts NAME,NAME...]
+  [--machine M] [--dry-run] [--timeout S]` one queue of xspe tests at one commit, run on every machine at once (this
+  one included). The selection is resolved here, in this machine's tree configured at SHA (xspe's
+  `tools/ci/affected-tests.py` for `--range`, `ctest --show-only=json-v1` for the rest). A unit is a test, or a
+  fixture's setup with every selected test that requires it (never split across machines; xspe's `GATE_FIXTURES` group
+  nothing); its weight is the median of its tests' past seconds (the local trees' `CTestCostData.txt` and earlier
+  reports, scaled by each host's `speed`), else `--default-weight`. Each host fetches SHA into its own checkout
+  (`GIT_TERMINAL_PROMPT=0`), configures its own tree with its own caches, and lists the tests it registers there: a
+  unit runs only where all its tests are registered (AVX-512 tests are not, on a CPU without it), where its heaviest
+  test stays under 0.8 x `--timeout` at that host's speed, and, with a `RUN_SERIAL` test (GPU, audio, a window), only
+  on a host with `"gpu": true`. Then each host pulls: when it has room (its CPUs, at most `cap`, less the busy ones from
+  the 1-minute load and the processes running; here also `lock.sh line`: a free build slot and nobody waiting) it
+  takes the heaviest unit it can run (a slower host leaves one that would outlast the queue and take it twice as long as
+  elsewhere), then lighter ones of the same kind up to about one lane each, and runs them in one
+  `tools/ci/run-tests.py --build B NAME...`: here under `lock.sh build` (`gpu-shared` for `RUN_SERIAL` units) with no
+  `-j`, elsewhere at the host's `nice`, `-j` its room, pinned with `taskset` when the host has a `pin`. A host that
+  cannot be reached, cannot prepare, or fails two batches is reported and its units go back to the queue (three
+  returns and a unit is reported not run). `--dry-run` prepares this machine's tree only, reads each other tree when it
+  is already at SHA (else assumes it registers what this one does) and prints the units, weights and the expected
+  assignment. Each run writes `ARCHIVE/<date>/<time>-<sha>/` (`plan.txt`, `report.txt`, `report.tsv`,
+  `junit/<host>/b<N>/`, `logs/`); the report gives each test's status (pass, fail, timeout, skipped, notrun), host
+  and seconds, and the head of each failure's output. One run at a time (`ARCHIVE/.lock`). The hosts file
+  (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,
+  `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
+  `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
+  `speed`, `nice`, `pin`, `gpu` and `lock`; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
+  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. Gate test `tools/test-shared-test.sh` (the
+  scheduler's pure parts, then whole runs against a fake xspe and a fake `lock.sh`).
 
 ## Profiling charts
 
