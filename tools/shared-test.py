@@ -4,6 +4,7 @@
 
   shared-test.py SHA [NAME...] [--tests-from-file F | -R REGEX | --range A..B] [--hosts NAME,NAME...]
                  [--machine M] [--dry-run] [--timeout S] [--min-batch S] [--default-weight S] [--hosts-file F]
+                 [--no-wait] [--accept | --accept-into DIR]
 
 SHA is any revision of xspe (a sha, origin/main, a PR's head); it is resolved in the workstation's clone and every
 machine checks out that exact commit (fetched from origin, GIT_TERMINAL_PROMPT=0). The selection is resolved here,
@@ -25,22 +26,39 @@ with no -j; elsewhere at nice, -j its room). A slower host leaves a unit that wo
 there and take it more than twice as long as on another host with room. JUnit files and logs come back over ssh. A host that cannot be reached, or fails a batch twice, is
 reported and its units go back to the queue.
 
+Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
+on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
+for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A run takes
+the first free slot (one whose checkout here is at SHA first), held with a flock on ARCHIVE/.lock (slot 1) or
+ARCHIVE/.lock-K. When every slot is taken it waits in line (ARCHIVE/.queue/, first come first served) and says who
+holds each slot and since when; --no-wait refuses instead. A host's cap is shared by the slots: the lanes each run's
+batches hold on it are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes
+the other runs hold there, whichever is more. On a host, the slots fetch into its clone one at a time.
+
+--accept (or --accept-into DIR) runs on this machine only and passes --accept to run-tests.py, which writes the
+selected tests' goldens in the slot's checkout and checks them; the files a batch changed there are copied into the
+caller's tree (DIR, else the git tree of the current folder, which must be at SHA) and the checkout is put back.
+
 --dry-run prepares the workstation's tree only (to resolve the selection), reads each other host's test list when
 its tree is already at SHA, and prints the units, weights and the expected assignment; it runs no test.
 
 The hosts file: --hosts-file, else SHARED_TEST_HOSTS, else $XDG_CONFIG_HOME/shared-test/hosts.json
 (tools/shared-test.hosts.example.json shows its keys). Each run writes ARCHIVE/<date>/<time>-<sha>/: plan.txt,
-report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/.
+report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/. SIGTERM (timeout,
+kill) stops a run as Ctrl-C does, its children too.
 
 Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run; 2 on a refused
 argument (named, with the value given); 3 when every test passed but a host failed (said in the report)."""
-import argparse, fcntl, glob, io, json, os, re, shlex, statistics, subprocess, sys, tarfile, threading, time
+import argparse, contextlib, fcntl, glob, hashlib, io, json, os, re, shlex, shutil, signal, statistics, subprocess, sys
+import tarfile, threading, time
 import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POLL = 20          # seconds between two looks at a host with no room or nothing to take
 MAX_TRIES = 3      # a unit sent back this many times is reported not run
 HOST_STRIKES = 2   # a host whose batches fail this many times is dropped
+SLOT_POLL = 2      # seconds between two looks at the slots while waiting for one
+SLOT_SAY = 300     # a run waiting for a slot says so again after this many seconds without news
 FAILED = ('fail', 'timeout', 'notrun', 'missing')
 
 
@@ -318,11 +336,37 @@ def parse_probe(text):
     return out
 
 
-def room_of(probe, cap):
+def room_of(probe, cap, held=0):
     """lanes free: the CPUs (at most CAP) less those busy, the smaller of the 1-minute load and the processes
-    running now (a run that just ended still weighs on the load)"""
-    busy = min(round(probe['load']), int(probe['run']))
-    return max(0, min(int(cap), int(probe['ncpu'])) - max(0, busy)) if cap else max(0, int(probe['ncpu']) - busy)
+    running now (a run that just ended still weighs on the load), or the lanes other runs' batches hold there (HELD:
+    they count before the load shows them), whichever is more"""
+    busy = max(0, min(round(probe['load']), int(probe['run'])), int(held))
+    top = min(int(cap), int(probe['ncpu'])) if cap else int(probe['ncpu'])
+    return max(0, top - busy)
+
+
+def slot_path(path, k):
+    """PATH for slot K: its {slot} replaced by K; else PATH itself for slot 1 (the trees of the one-run versions) and
+    PATH-sK for the others"""
+    if '{slot}' in path:
+        return path.replace('{slot}', str(k))
+    return path if k == 1 else '%s-s%d' % (path.rstrip('/'), k)
+
+
+def describe(d, now=None):
+    """a slot holder's info (Slots.info) in words"""
+    if not d:
+        return 'holder unknown (an older shared-test, or one just starting)'
+    now = now or time.time()
+    since = d.get('since', now)
+    who = ' %s' % d['who'] if d.get('who') else ''
+    return 'pid %s%s in %s: %s %s, since %s (%d min)' % (
+        d.get('pid'), who, os.path.basename(d.get('cwd', '').rstrip('/')) or '?', (d.get('sha') or '?')[:8],
+        d.get('what', ''), time.strftime('%H:%M:%S', time.localtime(since)), max(0, now - since) // 60)
+
+
+def ordinal(n):
+    return '%d%s' % (n, 'th' if 10 <= n % 100 <= 20 else {1: 'st', 2: 'nd', 3: 'rd'}.get(n % 10, 'th'))
 
 
 def lock_room(line):
@@ -357,8 +401,9 @@ class Host:
         for k in ('repo', 'src', 'build'):
             if not cfg.get(k):
                 raise Refused('host %s has no "%s" in the hosts file' % (name, k))
-        self.repo, self.src = cfg['repo'], cfg['src']
-        self.build = cfg['build'].replace('{machine}', sub)
+        self.repo = cfg['repo']
+        self.sub = sub
+        self.use_slot(1)
         self.speed = float(cfg.get('speed', 1.0))
         self.cap = int(cfg.get('cap', 0))
         self.nice = int(cfg.get('nice', 0))
@@ -374,6 +419,12 @@ class Host:
         self.batches = 0
         self.busy = 0.0
         self.procs = []
+
+    def use_slot(self, k):
+        """this host's checkout and build tree for slot K"""
+        self.slot = k
+        self.src = slot_path(self.cfg['src'], k)
+        self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
 
     def view(self):
         return {'name': self.name, 'gpu': self.gpu, 'speed': self.speed, 'registered': self.registered,
@@ -427,21 +478,27 @@ def prepare_script(h, sha, machine):
     q = shlex.quote
     args = ' '.join(q(a) for a in ['-G', 'Ninja', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON'] +
                     h.configure)
+    # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
+    # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
     return script(f'''R={q(h.repo)} S={q(h.src)} B={q(h.build)} SHA={sha} Q={q(quiet(h))}
 [ -d "$R/.git" ] || [ -f "$R/HEAD" ] || {{ echo "@@ERR no git repo at $R: clone xspe there first"; exit 1; }}
+G=$(git -C "$R" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $R"; exit 1; }}
+exec 9>>"$G/shared-test.lock"
+python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || {{ echo "@@ERR no flock on $G/shared-test.lock"; exit 1; }}
 if ! git -C "$R" cat-file -e "$SHA^{{commit}}" 2>/dev/null; then
   echo "== git fetch origin $SHA"
-  $Q git -C "$R" fetch -q origin "$SHA" || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
+  $Q git -C "$R" fetch -q origin "$SHA" 9>&- || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
 fi
 if [ -e "$S/.git" ]; then
   d=$(git -C "$S" status --porcelain --untracked-files=no | head -5)
   [ -z "$d" ] || {{ echo "@@ERR $S has changes: $d"; exit 1; }}
-  $Q git -C "$S" checkout -q --detach "$SHA" || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
+  $Q git -C "$S" checkout -q --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
 else
   [ ! -e "$S" ] || {{ echo "@@ERR $S is there and is no git worktree"; exit 1; }}
-  git -C "$R" worktree prune
-  $Q git -C "$R" worktree add -q --detach "$S" "$SHA" || {{ echo "@@ERR git worktree add $S failed"; exit 1; }}
+  git -C "$R" worktree prune 9>&-
+  $Q git -C "$R" worktree add -q --detach "$S" "$SHA" 9>&- || {{ echo "@@ERR git worktree add $S failed"; exit 1; }}
 fi
+exec 9>&-
 echo "== $(git -C "$S" log --oneline -1)"
 echo "== cmake -S $S -B $B {args}"
 $Q cmake -S "$S" -B "$B" {args} > "$B.configure.log" 2>&1 || {{ tail -15 "$B.configure.log"; echo "@@ERR cmake failed: $B.configure.log"; exit 1; }}
@@ -492,20 +549,31 @@ def prepare(h, sha, machine, logdir):
     return names
 
 
-def host_room(h):
-    """(lanes, kinds, why): the room the host has now"""
+def host_probe(h):
+    """the host's load probe, and on this machine lock.sh line's words (None elsewhere)"""
     rc, out = h.sh(PROBE, timeout=60)
     probe = parse_probe(out.decode(errors='replace'))
     h.ncpu = int(probe['ncpu'])
-    lanes = room_of(probe, h.cap)
-    kinds = (False, True) if h.gpu else (False,)
-    why = 'load %.2f, %d running, %d CPUs' % (probe['load'], probe['run'], probe['ncpu'])
+    line = None
     if h.lock:
         r = subprocess.run([h.lock, 'line'], capture_output=True, text=True)
         if r.returncode != 0:
             raise HostError('%s: %s line exited %d: %s' % (h.name, h.lock, r.returncode, r.stderr.strip()[-200:]))
-        builds, gpu = lock_room(r.stdout)
-        why += '; lock.sh: ' + r.stdout.strip()
+        line = r.stdout.strip()
+    return probe, line
+
+
+def host_room(h, probe, line, held=0, by=()):
+    """(lanes, kinds, why): the room host H (cap, gpu) has now, from its PROBE, lock.sh LINE (None: no lock.sh) and
+    the HELD lanes other runs' batches hold there (BY: whose)"""
+    lanes = room_of(probe, h.cap, held)
+    kinds = (False, True) if h.gpu else (False,)
+    why = 'load %.2f, %d running, %d CPUs' % (probe['load'], probe['run'], probe['ncpu'])
+    if held:
+        why += ', %d lanes held by other runs (%s)' % (held, ', '.join(by))
+    if line is not None:
+        builds, gpu = lock_room(line)
+        why += '; lock.sh: ' + line
         if not builds:
             return 0, kinds, why
         lanes = max(1, lanes)  # lock.sh gives the jobs
@@ -513,10 +581,12 @@ def host_room(h):
     return lanes, kinds, why
 
 
-def run_script(h, names, lanes, serial, label, timeout):
+def run_script(h, names, lanes, serial, label, timeout, accept=False):
     q = shlex.quote
     tests = ' '.join(q(n) for n in names)
     rt = f'env -u DISPLAY -u WAYLAND_DISPLAY python3 tools/ci/run-tests.py --build {q(h.build)} --timeout {timeout}'
+    if accept:
+        rt += ' --accept'
     if h.lock:
         kind = 'gpu-shared' if serial else 'build'
         cmd = f'LOCK_LABEL={q(label)} {q(h.lock)} {kind} {rt} {tests}'
@@ -545,11 +615,200 @@ def fetch_junit(h, dest):
     return files
 
 
+def git_changed(src):
+    """{path: (status, sha1 of its bytes)} of the files git sees changed or new in SRC"""
+    r = subprocess.run(['git', '-C', src, 'status', '--porcelain=v1', '-z', '--untracked-files=all'],
+                       capture_output=True)
+    if r.returncode != 0:
+        raise HostError('git status in %s exited %d: %s' % (src, r.returncode,
+                                                            r.stderr.decode(errors='replace').strip()[-200:]))
+    out, items = {}, r.stdout.decode(errors='surrogateescape').split('\0')
+    i = 0
+    while i < len(items):
+        e = items[i]
+        i += 1
+        if len(e) < 4:
+            continue
+        if e[0] in 'RC':
+            i += 1  # the rename's source follows
+        try:
+            with open(os.path.join(src, e[3:]), 'rb') as f:
+                digest = hashlib.sha1(f.read()).hexdigest()
+        except OSError:
+            digest = ''
+        out[e[3:]] = (e[:2], digest)
+    return out
+
+
+def alive(pid):
+    try:
+        os.kill(int(pid), 0)
+    except (TypeError, ValueError, ProcessLookupError):
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+class Slots:
+    """the runs of one archive at once. Slot K (1..N) is its own checkout and build tree on every host (slot_path),
+    held with a flock on ARCHIVE/.lock for slot 1 (the lock of the one-run versions, so one still running keeps its
+    trees) or ARCHIVE/.lock-K; its holder says who it is, and the lanes its batches hold on each host, in
+    ARCHIVE/.slot-K.json. A run that finds every slot taken waits in line: a ticket in ARCHIVE/.queue/ named by the
+    time it came, flocked by its waiter (a ticket whose flock is free is a waiter gone, and is removed); only the
+    first in line takes a slot that frees"""
+
+    def __init__(self, archive, n):
+        self.archive, self.n = archive, n
+        self.k, self.fd, self.info = 0, None, {}
+        self.mu = threading.Lock()
+
+    def lock_path(self, k):
+        return os.path.join(self.archive, '.lock' if k == 1 else '.lock-%d' % k)
+
+    def info_path(self, k):
+        return os.path.join(self.archive, '.slot-%d.json' % k)
+
+    def try_take(self, k):
+        f = open(self.lock_path(k), 'a+')
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            f.close()
+            return False
+        self.k, self.fd = k, f
+        return True
+
+    def read(self, k):
+        """slot K's holder info, {} when there is none or its process is gone"""
+        try:
+            with open(self.info_path(k)) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return d if isinstance(d, dict) and alive(d.get('pid')) else {}
+
+    def write(self):
+        """this run's info, replaced whole (with self.mu held, or before the threads start)"""
+        path = self.info_path(self.k)
+        tmp = '%s.%d.tmp' % (path, os.getpid())
+        with open(tmp, 'w') as f:
+            json.dump(self.info, f)
+        os.replace(tmp, path)
+
+    def hold(self, host, lanes):
+        """record the lanes this run's batch holds on HOST (0: none)"""
+        with self.mu:
+            hs = self.info.setdefault('hosts', {})
+            if lanes:
+                hs[host] = int(lanes)
+            else:
+                hs.pop(host, None)
+            self.write()
+
+    def held(self, host):
+        """(lanes, [whose]) the other slots' batches hold on HOST now"""
+        total, by = 0, []
+        for path in sorted(glob.glob(os.path.join(self.archive, '.slot-*.json'))):
+            m = re.search(r'\.slot-(\d+)\.json$', path)
+            if not m or int(m.group(1)) == self.k:
+                continue
+            lanes = int((self.read(int(m.group(1))).get('hosts') or {}).get(host, 0))
+            if lanes > 0:
+                total += lanes
+                by.append('slot %s: %d' % (m.group(1), lanes))
+        return total, by
+
+    @contextlib.contextmanager
+    def hosts_lock(self):
+        """one run at a time reads what the others hold on a host and takes its own share"""
+        with open(os.path.join(self.archive, '.hosts.lock'), 'a+') as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            yield
+
+    def holders(self):
+        now = time.time()
+        return '; '.join('slot %d: %s' % (k, describe(self.read(k), now)) for k in range(1, self.n + 1))
+
+    def ahead(self, qdir, mine):
+        """the live tickets before MINE (every live one when MINE is None)"""
+        live = []
+        for name in sorted(os.listdir(qdir)):
+            if name.startswith('.') or (mine is not None and name >= os.path.basename(mine)):
+                continue
+            path = os.path.join(qdir, name)
+            try:
+                f = open(path, 'rb')
+            except OSError:
+                continue
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                live.append(name)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+            finally:
+                f.close()
+        return live
+
+    def take(self, order, wait, info):
+        """take a free slot of ORDER (slot numbers, the preferred first) for the run INFO says; with WAIT, wait in
+        line for one, else refuse. The slot's number"""
+        qdir = os.path.join(self.archive, '.queue')
+        os.makedirs(qdir, exist_ok=True)
+        ticket = tf = None
+        said, said_at, t0 = None, 0.0, time.time()
+        try:
+            while True:
+                ahead = self.ahead(qdir, ticket)
+                if not ahead:
+                    for k in order:
+                        if self.try_take(k):
+                            self.info = dict(info, slot=k, since=time.time())
+                            self.write()
+                            if ticket:
+                                say('slot %d taken after %d s in line' % (k, time.time() - t0))
+                            return k
+                busy = ('%d run(s) wait in line before this one' % len(ahead) if ahead else
+                        'all %d slots are taken' % self.n)
+                if not wait:
+                    raise Refused('%s (%s): --no-wait refuses instead of waiting in line' % (busy, self.holders()))
+                if ticket is None:
+                    ticket, tf = self.enqueue(qdir, info)
+                    continue
+                now = (len(ahead), tuple(self.read(k).get('pid') for k in range(1, self.n + 1)))
+                if now != said or time.time() - said_at >= SLOT_SAY:
+                    say('%s (%s); waiting, %s in line for %d s (%s; --no-wait refuses instead)' % (
+                        busy, self.holders(), ordinal(len(ahead) + 1), time.time() - t0, qdir))
+                    said, said_at = now, time.time()
+                time.sleep(SLOT_POLL)
+        finally:
+            if tf is not None:
+                with contextlib.suppress(OSError):
+                    os.unlink(ticket)
+                tf.close()
+
+    def enqueue(self, qdir, info):
+        """a ticket for this run, flocked before it shows under its name"""
+        tmp = os.path.join(qdir, '.tmp-%d-%d' % (os.getpid(), time.time_ns()))
+        f = open(tmp, 'w')
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        json.dump(info, f)
+        f.flush()
+        path = os.path.join(qdir, '%020d-%d' % (time.time_ns(), os.getpid()))
+        os.rename(tmp, path)
+        return path, f
+
+
 # ---------------------------------------------------------------- the run
 
 class Run:
-    def __init__(self, a, hosts, units, sha, outdir):
+    def __init__(self, a, hosts, units, sha, outdir, slots, accept=None):
         self.a, self.hosts, self.sha, self.outdir = a, hosts, sha, outdir
+        self.slots = slots
+        self.accept = accept    # the caller's tree the goldens go to (--accept), else None
+        self.goldens = []       # the files copied there
         self.queue = list(units)
         self.units = list(units)
         self.inflight = {}
@@ -603,22 +862,26 @@ class Run:
                     self.cond.notify_all()
                     return
             try:
-                lanes, kinds, why = host_room(h)
+                probe, line = host_probe(h)
             except HostError as e:
                 self.drop(h, str(e))
                 return
-            h.full = lanes < 1
             batch = []
-            if lanes >= 1:
-                with self.cond:
-                    batch = pick_batch(self.queue, h.name, lanes, [x.view() for x in self.live()], self.a.timeout,
-                                       self.a.min_batch, kinds)
-                    for u in batch:
-                        self.queue.remove(u)
+            with self.slots.hosts_lock():  # the lanes other runs hold there, and this run's share, taken at once
+                lanes, kinds, why = host_room(h, probe, line, *self.slots.held(h.name))
+                h.full = lanes < 1
+                if lanes >= 1:
+                    with self.cond:
+                        batch = pick_batch(self.queue, h.name, lanes, [x.view() for x in self.live()],
+                                           self.a.timeout, self.a.min_batch, kinds)
+                        for u in batch:
+                            self.queue.remove(u)
+                        if batch:
+                            self.nbatch += 1
+                            n = self.nbatch
+                            self.inflight[n] = (h, batch)
                     if batch:
-                        self.nbatch += 1
-                        n = self.nbatch
-                        self.inflight[n] = (h, batch)
+                        self.slots.hold(h.name, lanes)
             if not batch:
                 note = 'no room (%s)' % why if lanes < 1 else ''
                 if note and note.split(' (')[0] != said:
@@ -631,7 +894,10 @@ class Run:
                     self.cond.wait(POLL)
                 continue
             said = ''
-            self.run_batch(h, n, batch, lanes)
+            try:
+                self.run_batch(h, n, batch, lanes)
+            finally:
+                self.slots.hold(h.name, 0)
 
     def drop(self, h, why):
         with self.cond:
@@ -645,15 +911,21 @@ class Run:
         serial = batch[0].serial
         w = sum(u.weight for u in batch)
         label = ((os.environ.get('LOCK_LABEL', '') + ' ') if os.environ.get('LOCK_LABEL') else '') + \
-            'shared-test %s b%d %d tests' % (self.sha[:8], n, len(names))
+            'shared-test s%d %s b%d %d tests' % (self.slots.k, self.sha[:8], n, len(names))
         say('%s b%d: %d units, %d tests, %.0f s of work%s, lanes %d: %s' % (
             h.name, n, len(batch), len(names), w / h.speed, ' (RUN_SERIAL, gpu-shared)' if serial else '', lanes,
             ' '.join(u.label() for u in batch[:6]) + (' ...' if len(batch) > 6 else '')))
         log = os.path.join(self.logdir, '%s-b%d.log' % (h.name, n))
         t0 = time.time()
         err = None
+        accept = self.accept is not None and not h.ssh
         try:
-            rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout), log=log)
+            before = git_changed(h.src) if accept else None
+            try:
+                rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
+            finally:
+                if accept:
+                    self.take_goldens(h, before, n)
             text = open(log, errors='replace').read()
             m = re.findall(r'^@@EXIT (\d+)$', text, re.M)
             code = int(m[-1]) if m else rc
@@ -708,6 +980,31 @@ class Run:
         say('%s b%d: %d tests in %.0f s, %s' % (h.name, n, len(names), secs,
                                                 '%d did not pass' % bad if bad else 'all passed'))
 
+    def take_goldens(self, h, before, n):
+        """copy the files an --accept batch wrote in this machine's slot checkout into the caller's tree, then put
+        the checkout back as it was (a golden left there would answer for a missing one in the next run)"""
+        after = git_changed(h.src)
+        new = sorted(p for p in after if after[p][1] and before.get(p) != after[p])
+        for p in new:
+            dest = os.path.join(self.accept, p)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copy2(os.path.join(h.src, p), dest)
+        tracked = [p for p in new if after[p][0] != '??']
+        if tracked:
+            r = subprocess.run(['git', '-C', h.src, 'checkout', '-q', '--'] + tracked, capture_output=True,
+                               text=True)
+            if r.returncode != 0:
+                raise HostError('%s b%d: git checkout of the goldens in %s exited %d: %s' % (
+                    h.name, n, h.src, r.returncode, r.stderr.strip()[-200:]))
+        for p in new:
+            if after[p][0] == '??' and p not in before:
+                os.unlink(os.path.join(h.src, p))
+        with self.cond:
+            self.goldens += [p for p in new if p not in self.goldens]
+        say('%s b%d: --accept: %s' % (h.name, n, '%d golden(s) copied into %s: %s' % (
+            len(new), self.accept, ' '.join(new[:10]) + (' ...' if len(new) > 10 else '')) if new else
+            'no golden changed'))
+
     @staticmethod
     def tail(log):
         try:
@@ -731,6 +1028,9 @@ def load_hosts(path):
         raise Refused('%s has no "hosts" object' % path)
     if not cfg.get('archive'):
         raise Refused('%s has no "archive" folder' % path)
+    n = cfg.setdefault('slots', 3)
+    if not isinstance(n, int) or isinstance(n, bool) or n < 1:
+        raise Refused('%s: "slots" %r is no whole number of 1 or more' % (path, n))
     return cfg
 
 
@@ -790,9 +1090,9 @@ def report(run, path_txt, path_tsv, sha, started):
         for n in sorted(res):
             st, host, t, b, _ = res[n]
             f.write('%s\t%s\t%s\t%.3f\tb%d\n' % (n, st, host, t, b))
-    lines = ['shared-test %s: %d tests, %s; %.0f s' % (
-        sha[:12], len(res), ', '.join('%d %s' % (count[k], k) for k in sorted(count, key=lambda k: RANK.get(k, 9))),
-        time.time() - started)]
+    lines = ['shared-test %s (slot %d): %d tests, %s; %.0f s' % (
+        sha[:12], run.slots.k, len(res),
+        ', '.join('%d %s' % (count[k], k) for k in sorted(count, key=lambda k: RANK.get(k, 9))), time.time() - started)]
     for h in run.hosts:
         mine = [r for r in res.values() if r[1] == h.name]
         lines.append('  %-8s %-9s %3d batches, %4d tests, %6.0f s busy, %d not passed' % (
@@ -810,6 +1110,8 @@ def report(run, path_txt, path_tsv, sha, started):
     skipped = sorted(n for n in res if res[n][0] == 'skipped')
     if skipped:
         lines.append('skipped: ' + ' '.join('%s(%s)' % (n, res[n][1]) for n in skipped))
+    if run.accept is not None:
+        lines.append('goldens copied into %s: %s' % (run.accept, ' '.join(sorted(run.goldens)) or 'none'))
     if run.errors:
         lines.append('host errors:')
         lines += ['  ' + e for e in run.errors]
@@ -836,8 +1138,15 @@ def main(argv):
     ap.add_argument('--min-batch', type=float, default=30.0, help='seconds of work a lane of a batch gets at least')
     ap.add_argument('--default-weight', type=float, default=10.0, help='seconds for a test with no past time')
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--no-wait', action='store_true', help='refuse when every slot is taken, rather than wait in line')
+    ap.add_argument('--accept', action='store_true',
+                    help="write the selected tests' goldens (run-tests.py --accept) on this machine only, and copy "
+                         "them into the caller's tree (--accept-into, else the git tree of the current folder)")
+    ap.add_argument('--accept-into', metavar='DIR',
+                    help='the xspe tree at SHA that takes the goldens (implies --accept)')
     a = ap.parse_args(argv)
     hosts = []
+    signal.signal(signal.SIGTERM, interrupt)  # timeout(1) and kill stop the run as Ctrl-C does: its children too
     try:
         given = [x for x in (a.file, a.regex, a.range) if x] + ([a.names] if a.names else [])
         if len(given) != 1:
@@ -860,15 +1169,27 @@ def main(argv):
             raise Refused('%s needs exactly one host with no "ssh" (this machine), has %d: %s' % (
                 a.hosts_file, len(locals_), ', '.join(locals_) or 'none'))
         ws = Host(locals_[0], allh[locals_[0]], a.machine)
+        accept = None
+        if a.accept or a.accept_into:
+            # the goldens are written in the checkout the tests ran from: this machine's, whence they are copied
+            if a.hosts and want != [ws.name]:
+                raise Refused('--accept runs on this machine (%s) only, and --hosts names %s' % (ws.name, a.hosts))
+            if not a.hosts and want != [ws.name]:
+                say('--accept: this machine (%s) only, not %s' % (ws.name, ', '.join(x for x in want if x != ws.name)))
+            want = [ws.name]
+            if a.accept_into:
+                accept = os.path.abspath(a.accept_into)
+            else:
+                r = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+                if r.returncode != 0:
+                    raise Refused('--accept copies the goldens into the git tree of the current folder, and %s is '
+                                  'in none: give --accept-into DIR' % os.getcwd())
+                accept = r.stdout.strip()
+            if not os.path.isfile(os.path.join(accept, 'tools', 'ci', 'run-tests.py')):
+                raise Refused('--accept-into %s: no xspe tree there (no tools/ci/run-tests.py)' % accept)
         hosts = [ws if x == ws.name else Host(x, allh[x], a.machine) for x in want]
         archive = cfg['archive']
         os.makedirs(archive, exist_ok=True)
-        lockf = open(os.path.join(archive, '.lock'), 'a+')
-        try:
-            fcntl.flock(lockf, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise Refused('another shared-test runs (%s is locked): one at a time, they share the trees'
-                          % os.path.join(archive, '.lock'))
 
         r = subprocess.run(['git', '-C', ws.repo, 'rev-parse', '--verify', '-q', a.sha + '^{commit}'],
                            capture_output=True, text=True)
@@ -880,18 +1201,53 @@ def main(argv):
         if r.returncode != 0:
             raise Refused('%s is no commit of %s, fetched' % (a.sha, ws.repo))
         sha = r.stdout.strip()
+        if accept is not None:
+            r = subprocess.run(['git', '-C', accept, 'rev-parse', 'HEAD'], capture_output=True, text=True)
+            if r.stdout.strip() != sha:
+                raise Refused('--accept writes the goldens of %s, and %s is at %s: check out %s there, or give '
+                              '--accept-into a tree at it' % (sha[:12], accept, r.stdout.strip()[:12] or 'no commit',
+                                                              sha[:12]))
+
+        slots = Slots(archive, cfg['slots'])
+        nn = len(set(a.names))
+        what = ('%d test%s' % (nn, '' if nn == 1 else 's') if a.names else '-R %s' % a.regex if a.regex else
+                '--range %s' % a.range if a.range else '--tests-from-file %s' % os.path.basename(a.file))
+        info = {'pid': os.getpid(), 'who': os.environ.get('LOCK_LABEL', ''), 'cwd': os.getcwd(), 'sha': sha,
+                'what': what + (' --dry-run' if a.dry_run else '') + (' --accept' if accept else '')}
+
+        def at_sha(k):  # a slot whose checkout here is at SHA already is taken first: its trees are warm
+            o = subprocess.run(['git', '-C', slot_path(ws.cfg['src'], k), 'rev-parse', 'HEAD'], capture_output=True,
+                               text=True)
+            return o.returncode == 0 and o.stdout.strip() == sha
+        order = sorted(range(1, slots.n + 1), key=lambda k: (not at_sha(k), k))
+        k = slots.take(order, not a.no_wait, info)
+        ws.use_slot(k)
+        for h in hosts:
+            h.use_slot(k)
+        if accept is not None and os.path.realpath(accept) == os.path.realpath(ws.src):
+            raise Refused('--accept-into %s is slot %d\'s own checkout' % (accept, k))
+        say('slot %d of %d: %s, %s' % (k, slots.n, ws.src, ws.build))
+
         stamp = time.strftime('%Y-%m-%d'), time.strftime('%H%M%S')
         outdir = base = os.path.join(archive, stamp[0], '%s-%s%s' % (stamp[1], sha[:10], '-dry' if a.dry_run else ''))
-        k = 1
-        while os.path.exists(outdir):
-            k += 1
-            outdir = '%s.%d' % (base, k)
+        os.makedirs(os.path.dirname(base), exist_ok=True)
+        n = 1
+        while True:  # another run may name its folder in the same second
+            try:
+                os.mkdir(outdir)
+                break
+            except FileExistsError:
+                n += 1
+                outdir = '%s.%d' % (base, n)
         logdir = os.path.join(outdir, 'logs')
         os.makedirs(logdir, exist_ok=True)
+        with slots.mu:
+            slots.info['outdir'] = outdir
+            slots.write()
         say('%s at %s: %s' % (a.sha, sha[:12], outdir))
         started = time.time()
 
-        run = Run(a, hosts, [], sha, outdir)
+        run = Run(a, hosts, [], sha, outdir, slots, accept)
         run.logdir = logdir
         threads = []
         if not a.dry_run:  # the others prepare while this machine resolves the selection
@@ -959,7 +1315,7 @@ def main(argv):
             rooms = {}
             for h in hosts:
                 try:
-                    lanes, _, why = host_room(h)
+                    lanes, _, why = host_room(h, *host_probe(h), *slots.held(h.name))
                 except HostError as e:
                     say('%s: %s: left out of the plan' % (h.name, e))
                     h.state = 'dead'
@@ -1031,6 +1387,10 @@ def main(argv):
         stop_all(hosts)
         print('shared-test: stopped', file=sys.stderr)
         return 130
+
+
+def interrupt(signum, frame):
+    raise KeyboardInterrupt
 
 
 def stop_all(hosts):

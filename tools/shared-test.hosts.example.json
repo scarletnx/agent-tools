@@ -1,5 +1,6 @@
 {
   "archive": "/srv/archive/shared-test",
+  "slots": 3,
   "cost_data": ["/srv/build-area/build/*/Testing/Temporary/CTestCostData.txt"],
   "hosts": {
     "ws": {
