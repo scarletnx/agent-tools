@@ -2,12 +2,15 @@
 # Gate test of tools/shared-test.py: the scheduler's pure parts (units from fixtures, the capability filter, the pull,
 # the expected assignment, the parsers of cost data, JUnit, the load probe and lock.sh line), then whole runs on one
 # local host with a fake xspe (git repo, cmake, ctest, run-tests.py) and a fake lock.sh: a failure, a timeout, a
-# fixture kept in one batch, a RUN_SERIAL test under gpu-shared, past times read back, and the refusals.
+# fixture kept in one batch, a RUN_SERIAL test under gpu-shared, past times read back, and the refusals. Then runs at
+# once: two in two slots with their own trees, a third waiting in line, --no-wait refusing, a one-run version's
+# ARCHIVE/.lock respected, a host's cap held by one run and left alone by the other, SIGTERM, and --accept.
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
-trap '[ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
+# a batch the test holds (FAKE_HOLD) is let go at the end, whatever happened
+trap 'touch "$T/fake/release-all" 2>/dev/null; kill $(jobs -p) 2>/dev/null; sleep 0.3; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "${out:-}" | sed 's/^/     | /' | head -30; fail=1; fi; }
 has() { grep -qF -- "$1" <<<"$2"; }
@@ -145,6 +148,31 @@ ok('lock line: a slot free, GPU held alone', st.lock_room('cpu free | builds 3/1
 ok('lock line: GPU shared is room', st.lock_room('cpu free | builds 3/10 | gpu vk tests +1') == (True, True))
 ok('lock line: nothing held', st.lock_room('cpu free | gpu free') == (True, True))
 ok('names file: blanks and # comments left out', st.resolve_names(['a', '', '# x', ' b ']) == ['a', 'b'])
+
+ok('room: the lanes other runs hold count before the load shows them', st.room_of(
+    st.parse_probe('load 0.5\nrun 1\nncpu 8\n'), 4, held=3) == 1)
+ok('room: ... and are not counted twice once it does', st.room_of(st.parse_probe('load 3\nrun 3\nncpu 8\n'), 4, 3) == 1)
+ok('room: held past the cap is no room', st.room_of(st.parse_probe('load 0\nrun 0\nncpu 8\n'), 2, held=4) == 0)
+import types
+far = types.SimpleNamespace(cap=2, gpu=False)
+lanes, kinds, why = st.host_room(far, st.parse_probe('load 0\nrun 0\nncpu 4\n'), None, 2, ['slot 1: 2'])
+ok('host room: a host whose cap other runs hold has none, said', lanes == 0 and kinds == (False,)
+   and '2 lanes held by other runs (slot 1: 2)' in why)
+wsh = types.SimpleNamespace(cap=6, gpu=True)
+lanes, kinds, why = st.host_room(wsh, st.parse_probe('load 0\nrun 0\nncpu 12\n'), 'cpu free | builds 1/10 | gpu free', 6)
+ok('host room: under lock.sh, a free build slot is one lane at least (lock.sh gives the jobs)', lanes == 1
+   and kinds == (False, True))
+ok('slot paths: {slot} replaced', st.slot_path('/w/st-src-{slot}', 1) == '/w/st-src-1'
+   and st.slot_path('/w/b-{slot}-x', 3) == '/w/b-3-x')
+ok('slot paths: slot 1 keeps the configured path, the others get -sK', st.slot_path('/w/st-src', 1) == '/w/st-src'
+   and st.slot_path('/w/st-build-ps3/', 2) == '/w/st-build-ps3-s2')
+d = {'pid': 42, 'who': 'AO55', 'cwd': '/w/xspe-topic/', 'sha': 'abcdef0123456789', 'what': '3 tests', 'since': 1000.0}
+w = st.describe(d, now=1000.0 + 25 * 60)
+ok('a slot holder in words: pid, label, folder, commit, selection, since when', w.startswith(
+    'pid 42 AO55 in xspe-topic: abcdef01 3 tests, since ') and w.endswith('(25 min)'))
+ok('a slot holder with no info is said unknown', 'holder unknown' in st.describe({}))
+ok('place in line', [st.ordinal(n) for n in (1, 2, 3, 4, 11, 12, 13, 21, 22)] ==
+   ['1st', '2nd', '3rd', '4th', '11th', '12th', '13th', '21st', '22nd'])
 sys.exit(1 if bad else 0)
 PY
 )
@@ -202,14 +230,27 @@ esac
 printf '%s\n' "$script" | sh -s
 S
 chmod +x "$F/bin/"* "$F/lock.sh"
-R=$T/area/xspe; mkdir -p "$R/tools/ci"
+R=$T/area/xspe; mkdir -p "$R/tools/ci" "$R/tests/golden"
+echo old > "$R/tests/golden/good1.txt"
+# FAKE_HOLD=NAME: a batch says so in $FAKE/holding and waits for $FAKE/release-NAME (two minutes at most);
+# --accept writes each test's golden in the checkout it runs from
 cat > "$R/tools/ci/run-tests.py" <<'S'
-import os, sys, types
+import os, sys, time, types
 class Refused(Exception): pass
 at = types.SimpleNamespace(GATE_FIXTURES={'gate'})
 def main(argv):
     b = argv[argv.index('--build') + 1]
     names = [x for x in argv if not x.startswith('-') and x != b and not x.isdigit()]
+    hold = os.environ.get('FAKE_HOLD')
+    if hold:
+        open(os.path.join(os.environ['FAKE'], 'holding'), 'a').write('%s %s\n' % (hold, os.getcwd()))
+        t0 = time.time()
+        while time.time() - t0 < 120 and not any(os.path.exists(os.path.join(os.environ['FAKE'], 'release-' + x))
+                                                 for x in (hold, 'all')):
+            time.sleep(0.1)
+    if '--accept' in argv:
+        for n in names:
+            open(os.path.join('tests', 'golden', n + '.txt'), 'w').write('new %s\n' % n)
     out = os.path.join(b, 'Testing', 'run-tests'); os.makedirs(out, exist_ok=True)
     cases, bad = ['<testcase name="scope" time="0.1" status="run"/>'], 0
     for n in names:
@@ -287,5 +328,84 @@ out=$(SHARED_TEST_HOSTS=$T/none.json $ST HEAD good1 2>&1) rc=$?
 check "a missing hosts file is refused with its path" '[ $rc = 2 ] && has "no hosts file at $T/none.json" "$out"'
 out=$($ST --help 2>&1) rc=$?
 check "--help says the hosts file and the exit statuses" '[ $rc = 0 ] && has "SHARED_TEST_HOSTS" "$out" && has "Exit 0 when" "$out"'
+
+# ---- several runs at once: slots, the line, the hosts' shared caps, SIGTERM, --accept
+wait_for() {  # FILE TEXT COUNT: until FILE has COUNT lines with TEXT, 60 s at most
+  local i=0 n
+  while n=$(grep -cF -- "$2" "$1" 2>/dev/null); [ "${n:-0}" -lt "$3" ]; do
+    i=$((i + 1)); [ $i -lt 600 ] || { echo "wait_for: $1 has $n of $3 lines with '$2' after 60 s"; return 1; }
+    sleep 0.1
+  done
+}
+cat > "$T/hosts2.json" <<J
+{"archive": "$T/archive2", "cost_data": [], "slots": 2,
+ "hosts": {"ws": {"repo": "$R", "src": "$T/area/st2-src", "build": "$T/area/build/st2-{machine}", "cap": 4,
+                  "speed": 1.0, "gpu": true, "lock": "$F/lock.sh", "configure": ["-DX=1"]},
+           "far": {"ssh": "far", "repo": "$R", "src": "$T/area/far2-src", "build": "$T/area/build/far2-{machine}",
+                   "cap": 2, "speed": 0.9, "nice": 5}}}
+J
+export SHARED_TEST_HOSTS=$T/hosts2.json
+mkdir -p "$T/wa" "$T/wb" "$T/wc"
+(cd "$T/wa" && LOCK_LABEL=AO55-a FAKE_HOLD=p1 exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
+(cd "$T/wb" && FAKE_HOLD=p1 exec $ST HEAD good2) > "$T/b.out" 2>&1 & pb=$!
+wait_for "$F/holding" "p1 " 2
+out=$(cat "$T/a.out" "$T/b.out")
+check "two runs at once take the two slots, each with its own trees" 'has "slot 1 of 2" "$out" && has "slot 2 of 2" "$out" && [ -d "$T/area/st2-src" ] && [ -d "$T/area/st2-src-s2" ] && [ -d "$T/area/build/st2-ps3" ] && [ -d "$T/area/build/st2-ps3-s2" ]'
+out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
+check "--no-wait refuses when every slot is taken, saying who holds them and since when" '[ $rc = 2 ] && has "all 2 slots are taken" "$out" && has "pid $pa AO55-a in wa: " "$out" && has "pid $pb in wb: " "$out" && has "1 test, since " "$out" && has "--no-wait refuses" "$out"'
+(cd "$T/wc" && exec $ST HEAD freq1) > "$T/c.out" 2>&1 & pc=$!
+wait_for "$T/c.out" "waiting, 1st in line" 1
+out=$(cat "$T/c.out")
+check "a third run waits in line, saying who holds the slots" 'has "all 2 slots are taken (slot 1: pid" "$out" && has "waiting, 1st in line" "$out" && ! has "slot 1 of 2" "$out" && ! has "slot 2 of 2" "$out"'
+out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
+check "--no-wait refuses while others wait in line" '[ $rc = 2 ] && has "1 run(s) wait in line before this one" "$out"'
+touch "$F/release-p1"
+wait $pa; ra=$?; wait $pb; rb=$?; wait $pc; rc=$?
+out=$(cat "$T/c.out")
+check "the runs held end, and the one in line takes a slot they freed and runs" '[ $ra = 0 ] && [ $rb = 0 ] && [ $rc = 0 ] && grep -qE "slot [12] taken after [0-9]+ s in line" <<<"$out" && has "2 pass" "$out"'
+check "the line is empty once it is served" '[ -z "$(ls "$T/archive2/.queue")" ]'
+
+python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(60)' "$T/archive2/.lock" "$T/oldheld" & pold=$!
+while [ ! -e "$T/oldheld" ]; do sleep 0.1; done
+out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
+check "a one-run version holding ARCHIVE/.lock keeps slot 1's trees: the run takes slot 2" '[ $rc = 0 ] && has "slot 2 of 2" "$out"'
+kill $pold; wait $pold 2>/dev/null
+
+(FAKE_HOLD=p2 exec python3 -I $TOOLS/shared-test.py HEAD good1 --hosts far) > "$T/d.out" 2>&1 & pd=$!
+wait_for "$F/holding" "p2 " 1
+out=$($FT HEAD good1 good2 --dry-run 2>&1) rc=$?
+check "the lanes a run holds on a host come off the other runs' room there, said" '[ $rc = 0 ] && grep -qE "far: speed 0.90, .*2 lanes held by other runs \(slot [12]: 2\)" <<<"$out"'
+out=$($FT HEAD good1 good2 2>&1) rc=$?
+check "... so with its cap held, a host takes nothing of the other run" '[ $rc = 0 ] && grep -qE "^ +far +ready +0 batches" <<<"$out" && has "2 pass" "$out"'
+touch "$F/release-p2"
+wait $pd; rd=$?
+check "... and the run that held it ends well" '[ $rd = 0 ] && grep -qE "^ +far +ready +1 batches" "$T/d.out"'
+
+(FAKE_HOLD=p3 exec $ST HEAD good1) > "$T/e.out" 2>&1 & pe=$!
+wait_for "$F/holding" "p3 " 1
+kill -TERM $pe; wait $pe; re=$?
+out=$(cat "$T/e.out")
+check "SIGTERM stops a run as Ctrl-C does: its report, exit 130" '[ $re = 130 ] && has "stopped: the report has what finished" "$out" && has "report: " "$out"'
+touch "$F/release-p3"
+
+git -C "$R" worktree add -q --detach "$T/caller" HEAD
+out=$(cd "$T/caller" && $ST HEAD good1 good2 --accept 2>&1) rc=$?
+slot=$(sed -n 's/.*slot [0-9] of 2: \([^,]*\),.*/\1/p' <<<"$out" | head -1)
+check "--accept: the goldens land in the caller's tree, said in the report" '[ $rc = 0 ] && [ "$(cat "$T/caller/tests/golden/good1.txt")" = "new good1" ] && [ "$(cat "$T/caller/tests/golden/good2.txt")" = "new good2" ] && has "goldens copied into $T/caller: tests/golden/good1.txt tests/golden/good2.txt" "$out"'
+check "--accept: the slot's checkout is put back as it was" '[ -n "$slot" ] && [ "$(cat "$slot/tests/golden/good1.txt")" = old ] && [ ! -e "$slot/tests/golden/good2.txt" ] && [ -z "$(git -C "$slot" status --porcelain)" ]'
+check "--accept: run-tests.py is given --accept" 'grep -q "^good1 good2$" "$F/runs.log"'
+out=$(cd "$T/caller" && python3 -I $TOOLS/shared-test.py HEAD good1 --accept --dry-run 2>&1) rc=$?
+check "--accept with no --hosts runs on this machine only, said" '[ $rc = 0 ] && has "--accept: this machine (ws) only, not far" "$out"'
+out=$(cd "$T/caller" && $FT HEAD good1 --accept 2>&1) rc=$?
+check "--accept with another host in --hosts is refused" '[ $rc = 2 ] && has "--accept runs on this machine (ws) only, and --hosts names ws,far" "$out"'
+git -C "$R" worktree add -q --detach "$T/caller2" HEAD
+git -C "$T/caller2" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m other
+out=$($ST HEAD good1 --accept-into "$T/caller2" 2>&1) rc=$?
+check "--accept into a tree at another commit is refused, with both" '[ $rc = 2 ] && has "and $T/caller2 is at $(git -C "$T/caller2" rev-parse HEAD | cut -c1-12): check out $(git -C "$R" rev-parse HEAD | cut -c1-12)" "$out"'
+out=$(cd "$T" && $ST HEAD good1 --accept 2>&1) rc=$?
+check "--accept from a folder in no git tree is refused" '[ $rc = 2 ] && has "is in none: give --accept-into DIR" "$out"'
+sed 's/"slots": 2/"slots": 0/' "$T/hosts2.json" > "$T/hosts0.json"
+out=$(python3 -I $TOOLS/shared-test.py HEAD good1 --hosts-file "$T/hosts0.json" 2>&1) rc=$?
+check "a slot count below 1 is refused, named" '[ $rc = 2 ] && has "\"slots\" 0 is no whole number of 1 or more" "$out"'
 
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }

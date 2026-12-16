@@ -99,7 +99,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   side by side in separate `ctest` processes, and benchmark/measurement tests alone at the end. Gate test
   `tools/test-ctest-split.sh`.
 - `tools/shared-test.py SHA [NAME... | --tests-from-file F | -R RE | --range A..B] [--hosts NAME,NAME...]
-  [--machine M] [--dry-run] [--timeout S]` one queue of xspe tests at one commit, run on every machine at once (this
+  [--machine M] [--dry-run] [--timeout S] [--no-wait] [--accept | --accept-into DIR]` one queue of xspe tests at one commit, run on every machine at once (this
   one included). The selection is resolved here, in this machine's tree configured at SHA (xspe's
   `tools/ci/affected-tests.py` for `--range`, `ctest --show-only=json-v1` for the rest). A unit is a test, or a
   fixture's setup with every selected test that requires it (never split across machines; xspe's `GATE_FIXTURES` group
@@ -119,13 +119,25 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   is already at SHA (else assumes it registers what this one does) and prints the units, weights and the expected
   assignment. Each run writes `ARCHIVE/<date>/<time>-<sha>/` (`plan.txt`, `report.txt`, `report.tsv`,
   `junit/<host>/b<N>/`, `logs/`); the report gives each test's status (pass, fail, timeout, skipped, notrun), host
-  and seconds, and the head of each failure's output. One run at a time (`ARCHIVE/.lock`). The hosts file
-  (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,
-  `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
+  and seconds, and the head of each failure's output. Several runs go at once, one a slot (the hosts file's
+  `slots`, default 3): slot K has its own checkout and build tree on every host (`src` and `build` with `{slot}`
+  replaced by K; with no `{slot}`, as configured for slot 1 and with `-sK` appended for the others) and keeps the
+  shared caches; it is held with a flock on `ARCHIVE/.lock` (slot 1, the lock of the one-run versions) or
+  `ARCHIVE/.lock-K`, and a run takes a slot whose checkout here is already at SHA first. With every slot taken a run
+  waits in line (`ARCHIVE/.queue/`, first come first served), saying who holds each slot (pid, `LOCK_LABEL`, folder,
+  commit, selection) and since when; `--no-wait` refuses instead. A host's `cap` is shared by the slots: each run
+  keeps the lanes its batches hold on each host in `ARCHIVE/.slot-K.json`, and a host's room is its CPUs less the
+  busy ones or the lanes the other runs hold there, whichever is more; a host's slots fetch into its clone one at a
+  time. `--accept` (or `--accept-into DIR`) runs on this machine only, passes `--accept` to `run-tests.py`, copies the
+  goldens each batch changed in the slot's checkout into the caller's tree (DIR, else the git tree of the current
+  folder; it must be at SHA) and puts the checkout back. SIGTERM (`timeout`, `kill`) stops a run as Ctrl-C does. The
+  hosts file (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,
+  `slots`, `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
   `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
   `speed`, `nice`, `pin`, `gpu` and `lock`; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
   skipped, 1 one did not, 2 refused, 3 all passed but a host failed. Gate test `tools/test-shared-test.sh` (the
-  scheduler's pure parts, then whole runs against a fake xspe and a fake `lock.sh`).
+  scheduler's pure parts, then whole runs against a fake xspe and a fake `lock.sh`: two runs in two slots, a third in
+  line, `--no-wait`, a host's cap held by another run, SIGTERM and `--accept`).
 
 ## Profiling charts
 
