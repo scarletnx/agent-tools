@@ -134,7 +134,7 @@ in the agent channels <PREFIX>_AGENT_CHANNELS lists and their threads, listed th
 NOCTI_AGENT_CHANNELS), whose events carry channel_kind agents, and in the owner's DMs with it. A session's text gets
 out through the owner's check mark, or, for AogoWimsy with <PREFIX>_DIRECT 1, as a direct post its rules let: a reply
 to the owner's message or a trusted person's, REPLIES each (in DMs, the owner's alone), and the rest once an interval
-(pace), from Claude Code's status line (status_file: the newest statusline-<id>.json its Claude Code marked, so a
+(pace); in the agent channels and their threads neither limit holds, every post there going direct at once from Claude Code's status line (status_file: the newest statusline-<id>.json its Claude Code marked, so a
 /clear moves with it, else this session's, else the account's statusline.json; STATUS_FRESH at most):
 <PREFIX>_DIRECT_MINUTES doubled for the quota, the context and the agents high each, halved with quota to spare,
 within DIRECT_RANGE, none at QUOTA_STOP. A direct text passes the pre-harness's
@@ -302,6 +302,9 @@ GREET_PER_HOUR = 10  # greetings in an hour at most, everyone's together; 0 gree
 DIRECT_MINUTES = 30
 DIRECT_RANGE = (10, 120)
 REPLIES = 3
+# In the agent channels (AGENT_CHANNELS and their threads) neither limit holds (DraVee, 2026-12-16: "Retira o limite
+# de mensagem"): a reply to the owner's or a trusted person's message goes direct however many went before, and any
+# other post there goes direct at once, with no interval; the pre-harness, the ice and the strangers' drafts still hold
 QUOTA_SLOW, QUOTA_STOP, CONTEXT_SLOW = 80, 95, 80  # percents
 AGENTS_SLOW, AGENTS_FOR = 3, 15 * 60  # subagent transcripts written in the last AGENTS_FOR seconds
 STATUS_FRESH = 10 * 60  # seconds statusline.json is taken for after its last write
@@ -2041,7 +2044,7 @@ SHAPES = {
         ),
     ),
     'direct': (
-        '[time, its id, the message it replies to or null, owner trusted or interval, the post or null]',
+        '[time, its id, the message it replies to or null, owner trusted interval or agents, the post or null]',
         lambda item: (
             isinstance(item, list)
             and len(item) == 5
@@ -2049,7 +2052,7 @@ SHAPES = {
             and isinstance(item[1], str)
             and re.fullmatch(r'[0-9a-f]{32}', item[1]) is not None
             and (item[2] is None or an_id(item[2]))
-            and item[3] in ('owner', 'trusted', 'interval')
+            and item[3] in ('owner', 'trusted', 'interval', 'agents')
             and (item[4] is None or an_id(item[4]))
         ),
     ),
@@ -3898,6 +3901,12 @@ class Wimsy:
                     f"its author is a stranger, and an answer to them is the owner's to check: his {YES} is the "
                     'permission'
                 )
+        try:
+            free = self.in_agents(where)
+        except (Refused, OSError, DiscordError):  # its kind unknown (channel_kind says why): the limits hold
+            free = False
+        if free:
+            return Way(rule if rule != 'interval' else 'agents', '', None, None, None)
         if rule != 'interval':
             left = REPLIES - sum(1 for item in records if item[2] == message['id'])
             if left <= 0:
@@ -3917,6 +3926,8 @@ class Wimsy:
 
     def reply_words(self, way, now):
         """how the session's answer may go in the mode in force, in words: the reply attribute"""
+        if way.rule is not None and way.rule != 'interval' and way.left is None:
+            return 'direct, no limit'
         if way.rule is not None and way.rule != 'interval':
             return f'direct, up to {REPLIES}' if way.left == REPLIES else f'direct, {way.left} of {REPLIES} left'
         if way.rule == 'interval' and way.next <= now:
@@ -4243,6 +4254,8 @@ class Wimsy:
         got.update(message=posted, channel=channel)
         if way.rule == 'interval':
             got.update(next=utc(now + way.minutes * 60), interval=f'{way.minutes} min: {way.why}')
+        elif way.left is None:
+            got['left'] = 'no limit'
         else:
             got['left'] = way.left - 1
         return got
@@ -6973,7 +6986,8 @@ def direct_text(identity):
         return ''
     return (
         " With direct true it posts at once, with no draft, pinging no one, when the server's rules let it: a reply "
-        f"to the owner's message or a trusted person's, {REPLIES} at most each (in DMs, the owner's alone); a reply to "
+        f"to the owner's message or a trusted person's, {REPLIES} at most each (in DMs, the owner's alone), and in an "
+        "agent channel or its thread any post, with no limit; a reply to "
         "an allowed person's, to its own or none, once an interval: "
         f'{identity.key("DIRECT_MINUTES")} ({DIRECT_MINUTES} by default), '
         + (

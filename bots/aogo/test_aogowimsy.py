@@ -4600,6 +4600,52 @@ class Direct(Statused):
         self.assertIn('so the next goes direct from', self.direct())
 
 
+class AgentsDirect(Statused):
+    """in an agent channel and its threads neither the replies' cap nor the interval holds (DraVee, 2026-12-16:
+    "Retira o limite de mensagem"); the strangers' drafts and the limits elsewhere stay"""
+
+    FREE = 'no limit'
+
+    def setUp(self):
+        super().setUp()
+        guild = {'type': 0, 'guild_id': GUILD}
+        self.fake.channels[AGENTS] = dict(guild, id=AGENTS, name='agents')
+        self.fake.channels[AGENTS_THREAD] = dict(guild, id=AGENTS_THREAD, name='a-claim', type=11, parent_id=AGENTS)
+        for channel in (AGENTS, AGENTS_THREAD):
+            self.fake.messages[channel] = []
+        self.bot.settings = self.settings._replace(agent_channels=(AGENTS,))
+
+    def test_the_owners_message_there_gets_direct_replies_past_three(self):
+        asked = self.fake.say(AGENTS, OWNER, 'progress, please')
+        for n in range(5):
+            said = self.direct(AGENTS, text=f'reply {n}', reply_to=asked)
+            self.assertEqual(said, self.went('owner', AGENTS, left=self.FREE))
+        self.assertEqual(len(self.fake.messages[AGENTS]), 6)
+        self.assertEqual(self.fake.messages[DM], [])  # no draft
+
+    def test_any_other_post_there_and_in_its_thread_goes_at_once_with_no_interval_and_no_status_line(self):
+        theirs = self.fake.say(AGENTS, STRANGER, 'which slot is free?')  # an allowed person's
+        self.assertEqual(self.direct(AGENTS, reply_to=theirs), self.went('agents', AGENTS, left=self.FREE))
+        for n in range(3):
+            self.assertEqual(self.direct(AGENTS, text=f'note {n}'), self.went('agents', AGENTS, left=self.FREE))
+        self.assertEqual(
+            self.direct(AGENTS_THREAD, text='in the thread'), self.went('agents', AGENTS_THREAD, left=self.FREE)
+        )
+        self.assertFalse(self.bot.statusline.exists())  # no interval is weighed there
+
+    def test_a_strangers_message_there_is_a_draft_still_and_the_limits_hold_elsewhere(self):
+        theirs = self.fake.say(AGENTS, CALLERS[0], f'<@{BOT}> hi', mentions=[BOT])
+        said = self.direct(AGENTS, reply_to=theirs)
+        self.assertTrue(said.startswith('this text goes as a draft, not direct: its author is a stranger'), said)
+        asked = self.fake.say(GENERAL, OWNER, 'and here?')
+        for left in (2, 1, 0):
+            self.assertEqual(self.direct(text=f'reply {left}', reply_to=asked), self.went('owner', left=left))
+        self.assertIn('the most for one message', self.direct(text='a fourth', reply_to=asked))
+        self.status()
+        self.assertEqual(self.direct(text='no reply')['direct'], 'interval')
+        self.assertIn('so the next goes direct from', self.direct(text='no reply'))
+
+
 class About(Statused):
     """each message's event, and each discord_read and discord_wait item, says its author's standing and how an answer
     may go: the rules the session needs no memory of"""
@@ -6382,7 +6428,8 @@ class AgentChannels(AgentRoom):
         number, [meta] = self.call(AGENTS)
         self.assertEqual(meta['channel_kind'], 'agents')
         base = {'kind': 'message', 'author': 'friend', 'author_id': FRIEND, 'channel': AGENTS, 'message_id': number}
-        self.assertEqual(meta, base | self.about(FRIEND) | {'channel_kind': 'agents'})
+        free = {'channel_kind': 'agents', 'reply': 'direct, no limit'}
+        self.assertEqual(meta, base | self.about(FRIEND) | free)
         _, [meta] = self.call(AGENTS_THREAD)  # a thread the gateway never brought: asked once
         self.assertEqual(meta['channel_kind'], 'agents')
         _, [meta] = self.call(HELP)
@@ -6416,7 +6463,6 @@ class Agents(AgentRoom):
         self.bot.settings = self.settings._replace(agent_channels=(AGENTS,), ask_below=0)  # AgentFloor's, the floor
 
     def agent_about(self, heard=1, weight=2):
-        why = f"draft only: {self.bot.statusline} is missing: Claude Code's status line writes it"
         return {
             'trust': 'agent',
             'weight': f'{weight} an hour',
@@ -6424,7 +6470,7 @@ class Agents(AgentRoom):
             'ice': '0 strikes of the last 7 days',
             'tone': 'serious',
             'channel_kind': 'agents',
-            'reply': why,  # an interval post, as an allowed person's: never a trusted person's direct replies
+            'reply': 'direct, no limit',  # an agent channel: neither the replies' cap nor the interval holds
         }
 
     def test_agent_is_the_owners_for_a_bot_alone_its_weight_1_to_100_and_a_refusal_names_the_value(self):
