@@ -419,6 +419,7 @@ class Host:
         self.batches = 0
         self.busy = 0.0
         self.procs = []
+        self.nsh = 0
 
     def use_slot(self, k):
         """this host's checkout and build tree for slot K"""
@@ -436,10 +437,18 @@ class Host:
         cmd = ['sh', '-s'] if not self.ssh else [
             'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30',
             '-o', 'ServerAliveCountMax=6', self.ssh, 'sh -s']
+        pgfile = None
+        if self.ssh:
+            # sshd starts the command in a session of its own: its process group, kept in PGFILE, is what
+            # stop_all kills there, so a stopped run leaves no batch running on (or holding the tree of) the host
+            self.nsh += 1
+            pgfile = '/tmp/shared-test-%d-%s-%d.pgid' % (os.getpid(), self.name, self.nsh)
+            script = 'ps -o pgid= -p $$ > %s\n%s\nrm -f %s\n' % (pgfile, script.rstrip('\n'), pgfile)
         out = open(log, 'ab') if log else subprocess.PIPE
         try:
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT if log else
                                  subprocess.PIPE)
+            p.pgfile = pgfile
             self.procs.append(p)
             data, err = p.communicate(script.encode(), timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -1393,12 +1402,58 @@ def interrupt(signum, frame):
     raise KeyboardInterrupt
 
 
+def descendants(pid):
+    """the pids under PID on this machine (from /proc), deepest last"""
+    kids = {}
+    for d in os.listdir('/proc'):
+        if d.isdigit():
+            try:
+                with open('/proc/%s/stat' % d) as f:
+                    ppid = int(f.read().rsplit(')', 1)[1].split()[1])
+            except (OSError, ValueError, IndexError):
+                continue
+            kids.setdefault(ppid, []).append(int(d))
+    out, todo = [], [pid]
+    while todo:
+        for k in kids.get(todo.pop(), []):
+            out.append(k)
+            todo.append(k)
+    return out
+
+
 def stop_all(hosts):
-    """kill this run's ssh and sh children (a remote command then ends at its next line of output)"""
+    """stop this run's batches with their whole trees: here every process under its sh (lock.sh, run-tests.py,
+    ctest, the tests), on a host the ssh command's process group; killing the sh or ssh alone left a batch
+    running on after its run had ended, in a slot's tree the next run took"""
     for h in hosts:
         for p in h.procs:
-            if p.poll() is None:
-                p.kill()
+            if p.poll() is not None:
+                continue
+            if not h.ssh:
+                pids = descendants(p.pid)
+                for pid in pids:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except OSError:
+                        pass
+                end = time.time() + 10  # lock.sh, on TERM, waits for its command and then clears its state
+                while time.time() < end and any(os.path.exists('/proc/%d' % x) for x in pids):
+                    time.sleep(0.2)
+                for pid in pids:
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except OSError:
+                        pass
+            elif p.pgfile:
+                try:
+                    subprocess.run(['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', h.ssh,
+                                    'g=$(cat %s 2>/dev/null) && [ -n "$g" ] && kill -TERM -- -$g; sleep 2; '
+                                    '[ -n "$g" ] && kill -KILL -- -$g; rm -f %s' % (p.pgfile, p.pgfile)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   timeout=30)
+                except (OSError, subprocess.TimeoutExpired):
+                    say('%s: could not stop its batch (process group in %s); look there' % (h.name, p.pgfile))
+            p.kill()
 
 
 if __name__ == '__main__':
