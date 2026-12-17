@@ -376,6 +376,20 @@ out=$(cat "$T/c.out")
 check "the runs held end, and the one in line takes a slot they freed and runs" '[ $ra = 0 ] && [ $rb = 0 ] && [ $rc = 0 ] && grep -qE "slot [12] taken after [0-9]+ s in line" <<<"$out" && has "2 pass" "$out"'
 check "the line is empty once it is served" '[ -z "$(ls "$T/archive2/.queue")" ]'
 
+(cd "$T/wa" && FAKE_HOLD=p2 exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
+(cd "$T/wb" && FAKE_HOLD=p2 exec $ST HEAD good2) > "$T/b.out" 2>&1 & pb=$!
+wait_for "$F/holding" "p2 " 2
+(cd "$T/wc" && exec $ST HEAD freq1) > "$T/c.out" 2>&1 & pc=$!
+wait_for "$T/c.out" "waiting, 1st in line" 1
+cp "$T/hosts2.json" "$T/hosts2.keep"
+sed -i 's/"slots": 2/"slots": 3/' "$T/hosts2.json"
+wait $pc; rc=$?
+out=$(cat "$T/c.out")
+check "a run in line takes a slot added to the hosts file while it waits, saying so" '[ $rc = 0 ] && has "the hosts file now has 3 slots (was 2)" "$out" && has "slot 3 taken after" "$out" && has "slot 3 of 3" "$out" && has "2 pass" "$out"'
+touch "$F/release-p2"
+wait $pa; wait $pb
+mv "$T/hosts2.keep" "$T/hosts2.json"
+
 python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(60)' "$T/archive2/.lock" "$T/oldheld" & pold=$!
 while [ ! -e "$T/oldheld" ]; do sleep 0.1; done
 out=$($ST HEAD good1 --no-wait 2>&1) rc=$?

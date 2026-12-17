@@ -687,8 +687,9 @@ class Slots:
     time it came, flocked by its waiter (a ticket whose flock is free is a waiter gone, and is removed); only the
     first in line takes a slot that frees"""
 
-    def __init__(self, archive, n):
+    def __init__(self, archive, n, count=None):
         self.archive, self.n = archive, n
+        self.count = count  # reads the hosts file's slot count again while a run waits in line, else None
         self.k, self.fd, self.info = 0, None, {}
         self.mu = threading.Lock()
 
@@ -793,6 +794,7 @@ class Slots:
         said, said_at, t0 = None, 0.0, time.time()
         try:
             while True:
+                order = self.recount(order)
                 ahead = self.ahead(qdir, ticket)
                 if not ahead:
                     for k in order:
@@ -823,6 +825,22 @@ class Slots:
                 with contextlib.suppress(OSError):
                     os.unlink(ticket)
                 tf.close()
+
+    def recount(self, order):
+        """ORDER with the slots the hosts file has now: a run waiting in line takes a slot added while it waits,
+        and no longer one taken away"""
+        if self.count is None:
+            return order
+        try:
+            n = self.count()
+        except Refused as e:
+            say('the slot count stays %d: %s' % (self.n, e))
+            return order
+        if n == self.n:
+            return order
+        say('the hosts file now has %d slots (was %d)' % (n, self.n))
+        self.n = n
+        return [k for k in order if k <= n] + [k for k in range(1, n + 1) if k not in order]
 
     def enqueue(self, qdir, info):
         """a ticket for this run, flocked before it shows under its name"""
@@ -1263,7 +1281,7 @@ def main(argv):
                               '--accept-into a tree at it' % (sha[:12], accept, r.stdout.strip()[:12] or 'no commit',
                                                               sha[:12]))
 
-        slots = Slots(archive, cfg['slots'])
+        slots = Slots(archive, cfg['slots'], count=lambda: load_hosts(a.hosts_file)['slots'])
         nn = len(set(a.names))
         what = ('%d test%s' % (nn, '' if nn == 1 else 's') if a.names else '-R %s' % a.regex if a.regex else
                 '--range %s' % a.range if a.range else '--tests-from-file %s' % os.path.basename(a.file))
