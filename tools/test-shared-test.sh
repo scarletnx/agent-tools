@@ -68,6 +68,17 @@ ok('capable: a test that would near the timeout at that speed', 'nears --timeout
 big.excluded.add('fast')
 ok('capable: a host that refused the unit before', st.capable(big, fast, 1800) == 'refused it before')
 big.excluded.clear()
+T = st.Unit(['t1'], ['t1'], [], 600.0, False, 1); T.max_test = 600.0
+F = st.Unit(['f1'], ['f1'], [], 50.0, False, 1); F.max_test = 50.0
+zero = {'name': 'zero', 'gpu': False, 'speed': 0.45, 'lanes': 1, 'registered': None}
+got = {'t1': ('timeout', 1800.0, ''), 'f1': ('fail', 10.0, '')}
+again = st.timed_out_again([T, F], got, zero, [ws, fast, zero], 1800)
+ok('timeout on a slow host: the unit runs again elsewhere, a real fail stays', again == [T] and 'zero' in T.excluded)
+ok('timeout on a slow host: its heaviest test raised to what the timeout showed', T.max_test == 1800 * 0.45
+   and 'nears --timeout' in st.capable(T, {**slow, 'speed': 0.5}, 1800) and st.capable(T, ws, 1800) == '')
+T2 = st.Unit(['t2'], ['t2'], [], 600.0, False, 1)
+ok('timeout on the fastest host: a result, not sent back',
+   st.timed_out_again([T2], {'t2': ('timeout', 1800.0, '')}, ws, [ws, fast, zero], 1800) == [])
 
 q = list(u)
 H = [ws, fast, slow]

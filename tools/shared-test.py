@@ -178,6 +178,24 @@ def capable(unit, host, timeout):
     return ''
 
 
+def timed_out_again(batch, got, host, hosts, timeout):
+    """the units of BATCH to run again elsewhere: those with a test that hit TIMEOUT on HOST (a dict: name, speed)
+    while a live host of HOSTS is faster. Such a timeout says the host was too slow (a past time read warm, a search
+    gone cold), not that the test fails: each comes back with HOST excluded and its heaviest test raised to what the
+    timeout showed (TIMEOUT at HOST's speed), so capable() keeps it off hosts as slow"""
+    out = []
+    faster = [x for x in hosts if x.get('speed', 1.0) > host.get('speed', 1.0) and x['name'] != host['name']]
+    for u in batch:
+        if any(got.get(name, ('',))[0] == 'timeout' for name in u.names) and \
+                any(x['name'] not in u.excluded for x in faster):
+            u.excluded.add(host['name'])
+            need = timeout * host.get('speed', 1.0)
+            u.weight += max(0.0, need - u.max_test)
+            u.max_test = max(u.max_test, need)
+            out.append(u)
+    return out
+
+
 def span(units, speed, lanes):
     """the seconds UNITS take together on LANES lanes at SPEED: their heaviest test, or their work spread over the
     lanes (a unit spreads over no more lanes than it has tests), whichever is longer"""
@@ -976,6 +994,17 @@ class Run:
                 say('HOST ERROR %s; %d units back to the queue%s' % (why, len(batch),
                                                                     ', host dropped' if dead else ''))
                 return
+            again = timed_out_again(batch, got, h.view(), [x.view() for x in self.live()], self.a.timeout)
+            for u in again:
+                u.tries += 1
+            again = [u for u in again if u.tries < MAX_TRIES]  # the rest report their timeout
+            if again:
+                self.queue.extend(again)
+                self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
+                say('%s b%d: %s timed out on a slow host, back to the queue for a faster one' % (
+                    h.name, n, ' '.join(u.label() for u in again)))
+            redo = {x for u in again for x in u.names}
+            names = [x for x in names if x not in redo]
             bad = 0
             for name in names:
                 st, t, out = got.get(name, ('missing', 0.0, 'no JUnit result: see %s' % log))
