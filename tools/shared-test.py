@@ -801,6 +801,7 @@ class Slots:
                             self.write()
                             if ticket:
                                 say('slot %d taken after %d s in line' % (k, time.time() - t0))
+                                board('done', 'shared-test-%d' % os.getpid(), rc=0)
                             return k
                 busy = ('%d run(s) wait in line before this one' % len(ahead) if ahead else
                         'all %d slots are taken' % self.n)
@@ -808,6 +809,8 @@ class Slots:
                     raise Refused('%s (%s): --no-wait refuses instead of waiting in line' % (busy, self.holders()))
                 if ticket is None:
                     ticket, tf = self.enqueue(qdir, info)
+                    board('queued', 'shared-test-%d' % os.getpid(), pid=os.getpid(), needs='a shared-test slot',
+                          what='%s, waiting for a slot: %s' % (os.environ.get('LOCK_LABEL', 'shared-test'), busy))
                     continue
                 now = (len(ahead), tuple(self.read(k).get('pid') for k in range(1, self.n + 1)))
                 if now != said or time.time() - said_at >= SLOT_SAY:
@@ -954,7 +957,16 @@ class Run:
         try:
             before = git_changed(h.src) if accept else None
             try:
-                rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
+                bid = 'shared-test-%d-%s-b%d' % (os.getpid(), h.name, n)
+                if h.ssh:  # this machine's batches show through lock.sh status; the others' only so
+                    board('open', bid, host=h.name, needs='%d CPUs' % lanes,
+                          what='%s on %s: %s' % (label, h.name, ' '.join(names[:4]) + (' ...' if len(names) > 4 else '')))
+                rc = None
+                try:
+                    rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
+                finally:
+                    if h.ssh:
+                        board('done', bid, host=h.name, rc=rc)
             finally:
                 if accept:
                     self.take_goldens(h, before, n)
@@ -1434,6 +1446,24 @@ def main(argv):
 
 def interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def board(event, bid, **kw):
+    """note EVENT (queued, open, done) of BID on agent-board (tools/agent-board note), so the person at the machine
+    sees the runs waiting for a slot and the batches on the other machines; a board missing or failing is no error"""
+    exe = os.path.join(HERE, 'agent-board')
+    if not os.access(exe, os.X_OK):
+        return
+    cmd = [exe, 'note', event, '--id', bid]
+    label = os.environ.get('LOCK_LABEL', '').split()
+    if label and re.match(r'^[A-Z]{2}[0-9]{2}$', label[0]):
+        cmd += ['--owner', label[0]]
+    for k, v in kw.items():
+        if v is not None and v != '':
+            cmd += ['--' + k, str(v)]
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5)
 
 
 def slot_fd_open():
