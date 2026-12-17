@@ -55,6 +55,7 @@ import xml.etree.ElementTree as ET
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 POLL = 20          # seconds between two looks at a host with no room or nothing to take
+SLOT_FD = 213     # the fd of this run's slot lock, which its local batches inherit
 MAX_TRIES = 3      # a unit sent back this many times is reported not run
 HOST_STRIKES = 2   # a host whose batches fail this many times is dropped
 SLOT_POLL = 2      # seconds between two looks at the slots while waiting for one
@@ -464,8 +465,9 @@ class Host:
             script = 'ps -o pgid= -p $$ > %s\n%s\nrm -f %s\n' % (pgfile, script.rstrip('\n'), pgfile)
         out = open(log, 'ab') if log else subprocess.PIPE
         try:
+            keep = (SLOT_FD,) if not self.ssh and slot_fd_open() else ()
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT if log else
-                                 subprocess.PIPE)
+                                 subprocess.PIPE, pass_fds=keep)
             p.pgfile = pgfile
             self.procs.append(p)
             data, err = p.communicate(script.encode(), timeout=timeout)
@@ -704,6 +706,9 @@ class Slots:
             f.close()
             return False
         self.k, self.fd = k, f
+        # the batches on this machine hold the slot's lock too (fd SLOT_FD, which Host.sh passes them): a batch
+        # left running after its run ended keeps the slot, so no later run takes its tree while it runs
+        os.dup2(f.fileno(), SLOT_FD)
         return True
 
     def read(self, k):
@@ -1429,6 +1434,14 @@ def main(argv):
 
 def interrupt(signum, frame):
     raise KeyboardInterrupt
+
+
+def slot_fd_open():
+    try:
+        os.fstat(SLOT_FD)
+        return True
+    except OSError:
+        return False
 
 
 def descendants(pid):
