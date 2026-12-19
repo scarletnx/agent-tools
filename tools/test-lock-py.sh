@@ -1,0 +1,190 @@
+#!/bin/bash
+# Gate test of tools/lock.py: cross-platform pure-Python lock engine (Linux/FreeBSD/macOS/Windows),
+# lock.sh thin delegation, play alias, leftover fd isolation, priority/slots/disk-floor/signals,
+# and unified shared-test.py dispatch + LAN spillover detection.
+set -u
+export LC_ALL=C.UTF-8
+TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+T=$(mktemp -d)
+trap 'kill $(jobs -p) 2>/dev/null; sleep 0.2; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
+fail=0
+check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -20; fail=1; fi; }
+has() { grep -qF -- "$1" <<<"$2"; }
+
+LP() {
+    CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+        timeout 20 python3 "$TOOLS/lock.py" "$@"
+}
+LS() {
+    CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+        timeout 20 bash "$TOOLS/lock.sh" "$@"
+}
+wait_for() {
+    local end=$((SECONDS + 15))
+    until eval "$1"; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.05; done
+}
+
+# 1. Pure helpers: spillover detection, flag parsing, command translation
+out=$(python3 -I - "$TOOLS/lock.py" <<'PY' 2>&1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('lk', sys.argv[1])
+lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+bad = []
+def ok(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond: bad.append(name)
+
+ok('local_build_saturated: free machine is not saturated',
+   not lk.local_build_saturated('cpu free | gpu free')
+   and not lk.local_build_saturated('cpu b1 | builds 1/3 | gpu free'))
+ok('local_build_saturated: full build slots or waiting queue is saturated',
+   lk.local_build_saturated('cpu 3 shared | builds 3/3 | gpu free')
+   and lk.local_build_saturated('cpu 2 shared | builds 2/3 +1 | gpu free'))
+ok('local_build_saturated: exclusive CPU measure or watched GPU is saturated',
+   lk.local_build_saturated('cpu bench x | gpu free')
+   and lk.local_build_saturated('cpu free | gpu a person watches: game x'))
+
+r, sp, po, rest = lk.parse_global_flags(['--remote=popola', '--spillover', '--portable', 'build', 'ninja', 'ctil'])
+ok('parse_global_flags peels --remote, --spillover, --portable before mode',
+   r == 'popola' and sp and po and rest == ['build', 'ninja', 'ctil'])
+
+rargs = lk._build_cmd_to_remote_args('devola', ['ninja', '-C', 'b', 'ctil'])
+ok('_build_cmd_to_remote_args builds shared-test.py build command',
+   rargs[:4] == ['build', '--host', 'devola', '--cmd'] and 'ninja' in rargs[4])
+
+sys.exit(1 if bad else 0)
+PY
+)
+echo "$out"
+grep -q "^FAIL " <<<"$out" && fail=1
+
+# 2. Empty state: status, line, busy, slots
+out=$(LP line 2>&1) rc=$?
+check "portable line when free" '[ $rc = 0 ] && [ "$out" = "cpu free | gpu free" ]'
+out=$(LS line 2>&1) rc=$?
+check "lock.sh delegates LOCK_ENGINE=python to lock.py" '[ $rc = 0 ] && [ "$out" = "cpu free | gpu free" ]'
+out=$(LP status 2>&1) rc=$?
+check "portable status prints engine: python and free sections" '[ $rc = 0 ] && has "engine: python" "$out" && has "CPU:" "$out" && has "GPU:" "$out"'
+LP busy >/dev/null 2>&1; rc=$?
+check "portable busy exits 1 when free" '[ $rc = 1 ]'
+
+# 3. Shared builds overlap; exclusive measure excludes builds
+LP build sh -c "touch '$T/b1.started'; until [ -e '$T/b1.go' ]; do sleep 0.05; done; date +%s.%N > '$T/b1.end'" & pb1=$!
+wait_for "[ -e '$T/b1.started' ]"
+LP build sh -c "date +%s.%N > '$T/b2.ran'"; rc2=$?
+out=$(LP line 2>&1)
+check "two shared builds overlap while first holds slot" '[ $rc2 = 0 ] && [ -s "$T/b2.ran" ] && has "builds 1/3" "$out"'
+touch "$T/b1.go"; wait $pb1
+
+LP measure sh -c "touch '$T/m1.started'; until [ -e '$T/m1.go' ]; do sleep 0.05; done; touch '$T/m1.done'" & pm1=$!
+wait_for "[ -e '$T/m1.started' ]"
+out=$(LP busy 2>&1) rc=$?
+check "busy exits 0 while measure holds CPU" '[ $rc = 0 ] && has "measure" "$out"'
+LP build sh -c "touch '$T/after_m1'" & pb3=$!
+sleep 0.25
+check "build waits behind exclusive measure" '[ ! -e "$T/after_m1" ]'
+touch "$T/m1.go"; wait $pm1 $pb3
+check "build runs once measure ends" '[ -e "$T/m1.done" ] && [ -e "$T/after_m1" ]'
+
+# 4. play alias sets watched-game prefix and holds back builds
+LP play sh -c "touch '$T/play.started'; until [ -e '$T/play.go' ]; do sleep 0.05; done" & pplay=$!
+wait_for "[ -e '$T/play.started' ]"
+out=$(LP line 2>&1)
+check "play alias marks GPU exclusive with watched prefix" 'has "gpu a person watches:" "$out" && has " x" "$out"'
+LP build sh -c "touch '$T/after_play'" & pb4=$!
+sleep 0.25
+check "build waits while play holds watched GPU" '[ ! -e "$T/after_play" ]'
+touch "$T/play.go"; wait $pplay $pb4
+check "build runs after play ends" '[ -e "$T/after_play" ]'
+
+# 5. Build slots + priority ordering
+LOCK_BUILD_SLOTS=1 LP build sh -c "touch '$T/s1.started'; until [ -e '$T/s1.go' ]; do sleep 0.05; done" & ps1=$!
+wait_for "[ -e '$T/s1.started' ]"
+LOCK_BUILD_SLOTS=1 LOCK_PRIORITY=low LP build sh -c "echo low >> '$T/order.log'" & pslo=$!
+sleep 0.15
+LOCK_BUILD_SLOTS=1 LOCK_PRIORITY=high LP build sh -c "echo high >> '$T/order.log'" & pshi=$!
+sleep 0.15
+touch "$T/s1.go"; wait $ps1 $pslo $pshi
+out=$(tr '\n' ' ' < "$T/order.log")
+check "priority ordering: high build runs before low build" '[ "$out" = "high low " ]'
+
+# 6. Leftover daemon does NOT inherit lock fd (FD_CLOEXEC)
+LP build bash -c "(sleep 10) >/dev/null 2>&1 & echo \$! > '$T/left.pid'"
+LP measure true; rc=$?
+check "leftover daemon does not hold CPU lock after build exits" '[ $rc = 0 ]'
+kill "$(cat "$T/left.pid")" 2>/dev/null || true
+
+# 7. Jobs env vars & MACHINE_LOCK_MODE
+out=$(env -u LOCK_JOBS -u CMAKE_BUILD_PARALLEL_LEVEL -u CTEST_PARALLEL_LEVEL -u MAKEFLAGS -u MACHINE_LOCK_MODE \
+    CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    python3 "$TOOLS/lock.py" build sh -c 'echo "$MACHINE_LOCK_MODE $LOCK_JOBS $CMAKE_BUILD_PARALLEL_LEVEL $CTEST_PARALLEL_LEVEL $MAKEFLAGS"')
+check "build exports MACHINE_LOCK_MODE, LOCK_JOBS, CMAKE/CTEST/MAKEFLAGS" '[ "$out" = "build 4 4 4 -j4" ]'
+
+# 8. Notice, wait-free, slots, hold --pid
+LOCK_LABEL="bench-user" LP notice 1
+out=$(LOCK_LABEL="other-user" LP busy 2>&1) rc=$?
+check "notice makes busy exit 0 for other callers" '[ $rc = 0 ] && has "bench-user" "$out"'
+LOCK_LABEL="bench-user" LP busy >/dev/null 2>&1; rc=$?
+check "notice is ignored by its own poster" '[ $rc = 1 ]'
+LOCK_LABEL="bench-user" LP notice 0
+LP wait-free 0.05; rc=$?
+check "wait-free exits 0 once notice cleared" '[ $rc = 0 ]'
+
+LP slots 5 >/dev/null
+out=$(LP slots)
+check "slots N persists to build-slots file" 'has "5 (file" "$out"'
+LP slots auto >/dev/null
+out=$(LP slots)
+check "slots auto restores CPU-derived default" 'has "3 (default" "$out"'
+
+sleep 15 & hpid=$!
+LP hold --pid "$hpid" > "$T/hold.out" 2>&1 & hproc=$!
+wait_for "grep -q '^held$' '$T/hold.out'"
+check "hold --pid prints held" 'grep -q "^held$" "$T/hold.out"'
+kill "$hpid" 2>/dev/null; wait "$hpid" 2>/dev/null; wait "$hproc"; rc=$?
+check "hold --pid exits 0 once target pid exits" '[ $rc = 0 ]'
+
+# 9. Disk floor & refusals
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=999999999 LOCK_DISK_PATHS="$T" \
+    python3 "$TOOLS/lock.py" build true 2>&1); rc=$?
+check "portable disk floor refuses with exit 3" '[ $rc = 3 ] && has "under the floor of 999999999 GB" "$out"'
+out=$(LP build --badflag 2>&1); rc=$?
+check "option after mode refused with exit 2" '[ $rc = 2 ] && has "no option goes after the mode" "$out"'
+out=$(LP nope 2>&1); rc=$?
+check "unknown mode refused with exit 2" '[ $rc = 2 ] && has "unknown mode" "$out"'
+
+# 10. Unified shared-test.py subcommand dispatch via lock.py AND lock.sh
+out=$(python3 "$TOOLS/lock.py" remote --host nope --src "$T" 2>&1); rc=$?
+check "lock.py remote dispatches to shared-test.py build" '[ $rc = 2 ] && has "shared-test build: refused" "$out"'
+out=$(bash "$TOOLS/lock.sh" remote --host nope --src "$T" 2>&1); rc=$?
+check "lock.sh remote dispatches via lock.py to shared-test.py build" '[ $rc = 2 ] && has "shared-test build: refused" "$out"'
+out=$(bash "$TOOLS/lock.sh" --remote=nope build true 2>&1); rc=$?
+check "lock.sh --remote=HOST build dispatches to shared-test.py build" '[ $rc = 2 ] && has "shared-test build: refused" "$out"'
+out=$(bash "$TOOLS/lock.sh" poco-ctil 2>&1); rc=$?
+check "lock.sh poco-ctil dispatches to shared-test.py poco-ctil" '[ $rc = 2 ] && has "pass ctil arguments after --" "$out"'
+out=$(bash "$TOOLS/lock.sh" cache-sync nope 2>&1); rc=$?
+check "lock.sh cache-sync dispatches to shared-test.py cache-sync" '[ $rc = 2 ] && has "shared-test cache-sync: refused" "$out"'
+
+# 11. Spillover runs locally when slots are free
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=0 \
+    python3 "$TOOLS/lock.py" --spillover build echo LOCAL_OK 2>&1); rc=$?
+check "--spillover runs locally when machine is free" '[ $rc = 0 ] && [ "$out" = "LOCAL_OK" ]'
+
+# 12. Symlinked lock.py on Linux delegates status/line to real lock.sh (matching live Linux queue)
+if [ "$(uname -s)" = Linux ]; then
+    mkdir -p "$T/symdir" "$T/linux-locks"
+    ln -sfn "$TOOLS/lock.py" "$T/symdir/lock.py"
+    CLAUDE_LOCK_DIR="$T/linux-locks" LOCK_DISK_FLOOR_GB=0 LOCK_RUNNABLE_MAX=0 LOCK_STALL_WINDOW=0 \
+        LOCK_LABEL="sym-holder" bash "$TOOLS/lock.sh" build sh -c "touch '$T/sym.held'; until [ -e '$T/sym.go' ]; do sleep 0.05; done" & psym=$!
+    wait_for "[ -e '$T/sym.held' ]"
+    out_sh=$(CLAUDE_LOCK_DIR="$T/linux-locks" bash "$TOOLS/lock.sh" line 2>&1)
+    out_py=$(CLAUDE_LOCK_DIR="$T/linux-locks" python3 "$T/symdir/lock.py" line 2>&1)
+    out_st=$(CLAUDE_LOCK_DIR="$T/linux-locks" python3 "$T/symdir/lock.py" status 2>&1)
+    touch "$T/sym.go"; wait $psym 2>/dev/null
+    out="$out_sh || $out_py"
+    check "symlinked lock.py on Linux matches lock.sh line on live Linux holder" '[ "$out_py" = "$out_sh" ] && has "sym-holder" "$out_py"'
+    out="$out_st"
+    check "symlinked lock.py status on Linux delegates to lock.sh (not py-state)" 'has "sym-holder" "$out_st" && ! has "engine: python" "$out_st"'
+fi
+
+[ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }

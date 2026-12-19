@@ -1,0 +1,995 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""lock.py: unified, cross-platform machine lock & distributed LAN build/test entrypoint.
+
+One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload via shared-test.py:
+
+  Local machine lock modes (same contract as lock.sh):
+    lock.py build CMD...          shared CPU lock + build slot + LOCK_JOBS/MAKEFLAGS/CMAKE/CTEST vars
+    lock.py measure CMD...        exclusive CPU lock (waits for builds to drain)
+    lock.py gpu CMD...            exclusive GPU lock, then shared CPU lock (with deadlock-free backoff)
+    lock.py play CMD...           alias for gpu with LOCK_LABEL="a person watches: ..."
+    lock.py gpu-shared CMD...     shared GPU lock + shared CPU lock (correctness tests)
+    lock.py gpu-measure CMD...    exclusive CPU lock, then exclusive GPU lock
+    lock.py status | line | watch | busy | wait-free MIN | notice MIN | slots [N|auto] | hold --pid PID
+    lock.py speedup | pause | resume | rerun | requeue ...  (Linux full engine via lock.sh)
+
+  Remote offload & LAN cache modes (delegated in-process to shared-test.py):
+    lock.py test SHA [NAME... | -R RE | --range A..B | --tests-from-file F] [...]
+    lock.py remote [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--target T...] [-R RE] [--cmd SH]
+    lock.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH] [...]
+    lock.py cache-sync <host|all> [--push | --pull | --both] [--namespaces search,ctil] [...]
+    lock.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]
+
+  Global flags (before the mode):
+    --remote[=HOST]   offload `build` directly to HOST (default: auto) via shared-test.py build
+                      (also via env LOCK_REMOTE=auto|popola|devola|zero|poco)
+    --spillover       for `build`: if local slots are full or a measure/watched-game holds the PC,
+                      spill over automatically to a free LAN host via shared-test.py build --host auto
+                      (also via env LOCK_SPILLOVER=1)
+    --portable        force the pure-Python cross-platform lock engine even on Linux
+                      (also via env LOCK_ENGINE=python; automatic on FreeBSD, macOS, Windows)
+
+Exit codes: command's exit status; 2 on refused argument/config; 3 on disk floor / busy timeout / host error.
+"""
+import contextlib, ctypes, errno, glob, importlib.util, json, os, re, shlex, shutil, signal, subprocess, sys, time
+
+if sys.platform != 'win32':
+    import fcntl
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LOCK_SH = os.path.join(HERE, 'lock.sh')
+SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
+
+LEVEL_RANK = {'urgent': 4, 'high': 3, 'medium': 2, 'low': 1}
+LEVELS_STR = 'urgent, high, medium, low'
+SHARED_TEST_SUBCMDS = ('test', 'remote', 'cache-server', 'cache-sync', 'poco-ctil')
+LINUX_ONLY_CMDS = ('speedup', 'pause', 'resume', 'rerun', 'requeue', '_cmd', '_lane', '_hold', '_gpu', '_gpus')
+
+
+class Refused(Exception):
+    """refused argument or config -> exit 2"""
+
+
+class FloorRefused(Exception):
+    """disk floor or busy refusal -> exit 3"""
+
+
+# ---------------------------------------------------------------- cross-platform OS primitives
+
+if sys.platform == 'win32':
+    class _OVERLAPPED(ctypes.Structure):
+        _fields_ = [
+            ('Internal', ctypes.c_void_p),
+            ('InternalHigh', ctypes.c_void_p),
+            ('Offset', ctypes.c_uint32),
+            ('OffsetHigh', ctypes.c_uint32),
+            ('hEvent', ctypes.c_void_p),
+        ]
+
+    _kernel32 = ctypes.windll.kernel32
+    _LOCKFILE_FAIL_IMMEDIATELY = 0x00000001
+    _LOCKFILE_EXCLUSIVE_LOCK = 0x00000002
+    _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    _STILL_ACTIVE = 259
+
+
+def os_flock_try(fd, exclusive=True):
+    """Non-blocking OS advisory file lock on FD (shared or exclusive). Returns True if acquired, False if contended."""
+    if sys.platform == 'win32':
+        import msvcrt
+        h = msvcrt.get_osfhandle(fd)
+        flags = _LOCKFILE_FAIL_IMMEDIATELY | (_LOCKFILE_EXCLUSIVE_LOCK if exclusive else 0)
+        ov = _OVERLAPPED()
+        ok = _kernel32.LockFileEx(ctypes.c_void_p(h), ctypes.c_uint32(flags), ctypes.c_uint32(0),
+                                  ctypes.c_uint32(1), ctypes.c_uint32(0), ctypes.byref(ov))
+        return bool(ok)
+    op = (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB
+    try:
+        fcntl.flock(fd, op)
+        return True
+    except BlockingIOError:
+        return False
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+            return False
+        raise
+
+
+def os_flock_unlock(fd):
+    """Release OS advisory lock on FD."""
+    if sys.platform == 'win32':
+        import msvcrt
+        h = msvcrt.get_osfhandle(fd)
+        ov = _OVERLAPPED()
+        _kernel32.UnlockFileEx(ctypes.c_void_p(h), ctypes.c_uint32(0), ctypes.c_uint32(1),
+                               ctypes.c_uint32(0), ctypes.byref(ov))
+        return
+    with contextlib.suppress(OSError):
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def pid_alive(pid):
+    """Cross-platform process existence check."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if pid <= 0:
+        return False
+    if sys.platform == 'win32':
+        h = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not h:
+            return False
+        try:
+            code = ctypes.c_uint32(0)
+            if not _kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return False
+            return code.value == _STILL_ACTIVE
+        finally:
+            _kernel32.CloseHandle(h)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def ncpu():
+    v = os.environ.get('LOCK_NCPU', '').strip()
+    if v:
+        if not re.match(r'^[1-9][0-9]*$', v):
+            raise Refused("LOCK_NCPU=%r is not a positive integer" % v)
+        return int(v)
+    return max(1, os.cpu_count() or 1)
+
+
+def loadavg_1m():
+    try:
+        return os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return 0.0
+
+
+def oneline(text, max_len=100):
+    s = re.sub(r'\s+', ' ', (text or '')).strip()
+    return s[:max_len]
+
+
+def fmt_span(secs):
+    secs = max(0, int(secs))
+    if secs < 60:
+        return '%ds' % secs
+    if secs < 3600:
+        return '%dm%02ds' % (secs // 60, secs % 60)
+    return '%dh%02dm' % (secs // 3600, (secs % 3600) // 60)
+
+
+def check_disk_floor(cwd=None):
+    """Cross-platform LOCK_DISK_FLOOR_GB check (default 20 GB; 0 off). Raises Refused (2) or FloorRefused (3)."""
+    raw = os.environ.get('LOCK_DISK_FLOOR_GB')
+    if raw is None or raw == '':
+        floor = 20
+    else:
+        if not re.match(r'^[0-9]+$', raw):
+            raise Refused("LOCK_DISK_FLOOR_GB=%r is not a whole number of gigabytes (0 off)" % raw)
+        floor = int(raw)
+    if floor == 0:
+        return
+    paths_env = os.environ.get('LOCK_DISK_PATHS')
+    if paths_env is not None and paths_env.strip():
+        paths = [os.path.expanduser(p) for p in paths_env.split(os.pathsep) if p.strip()]
+    else:
+        paths = [os.environ.get('CLAUDE_CODE_TMPDIR') or os.path.expanduser('~')]
+        cur = os.path.abspath(cwd or os.getcwd())
+        while True:
+            envf = os.path.join(cur, '.claude', 'skills.env')
+            if os.path.isfile(envf):
+                try:
+                    for line in open(envf, errors='replace'):
+                        m = re.match(r'^\s*BUILD_AREA\s*=\s*(.+?)\s*$', line)
+                        if m:
+                            paths.append(os.path.expanduser(m.group(1).strip('"\'')))
+                            break
+                except OSError:
+                    pass
+                break
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                break
+            cur = parent
+    for p in paths:
+        if not os.path.exists(p):
+            raise Refused('LOCK_DISK_PATHS names %s, which is not there' % p)
+        free_gb = int(shutil.disk_usage(p).free // (1024 ** 3))
+        if free_gb < floor:
+            raise FloorRefused(
+                'refused: %s has %d GB free, under the floor of %d GB (LOCK_DISK_FLOOR_GB): '
+                'free space first' % (p, free_gb, floor))
+
+
+def parse_positive_int(name, val, lo=1, hi=999):
+    if not re.match(r'^[0-9]+$', str(val)):
+        raise Refused("%s=%r is not a whole number from %d to %d" % (name, val, lo, hi))
+    n = int(val)
+    if n < lo or n > hi:
+        raise Refused("%s=%r is not a whole number from %d to %d" % (name, val, lo, hi))
+    return n
+
+
+# ---------------------------------------------------------------- Cross-platform portable lock engine
+
+class PortableLockEngine:
+    """Pure-Python cross-platform machine lock (Linux, FreeBSD, macOS, Windows).
+
+    Uses OS-level advisory file locks (fcntl.flock on POSIX with FD_CLOEXEC; kernel32 LockFileEx on Windows)
+    plus lightweight JSON state files under CLAUDE_LOCK_DIR for priority ordering, build slots, status, line,
+    busy, notices, and automatic stale-record cleanup.
+    """
+
+    def __init__(self, lockdir=None):
+        default_dir = os.path.join(os.path.expanduser('~'), '.local', 'state', 'claude-locks')
+        self.dir = os.path.abspath(lockdir or os.environ.get('CLAUDE_LOCK_DIR') or default_dir)
+        self.who_dir = os.path.join(self.dir, 'who')
+        self.state_dir = os.path.join(self.dir, 'py-state')
+        self.slots_dir = os.path.join(self.dir, 'slots')
+        self.notices_dir = os.path.join(self.dir, 'notices')
+        self.slotn_file = os.path.join(self.dir, 'build-slots')
+        self.prios_file = os.path.join(self.dir, 'priorities')
+        self.cpu_lock_path = os.path.join(self.dir, 'cpu.lock')
+        self.gpu_lock_path = os.path.join(self.dir, 'gpu.lock')
+        for d in (self.dir, self.who_dir, self.state_dir, self.slots_dir, self.notices_dir):
+            os.makedirs(d, exist_ok=True)
+        for f in (self.cpu_lock_path, self.gpu_lock_path):
+            if not os.path.exists(f):
+                open(f, 'a').close()
+        self.pid = os.getpid()
+        self.watched_prefix = os.environ.get('LOCK_WATCHED', 'a person watches')
+        self._open_fds = []
+
+    def _open_lockfile(self, path):
+        f = open(path, 'a+b')
+        # Ensure child processes / background daemons NEVER inherit lock descriptors
+        with contextlib.suppress(OSError):
+            os.set_inheritable(f.fileno(), False)
+        return f
+
+    def _state_path(self, pid=None):
+        return os.path.join(self.state_dir, '%d.json' % (pid if pid is not None else self.pid))
+
+    def _who_path(self, pid=None):
+        return os.path.join(self.who_dir, str(pid if pid is not None else self.pid))
+
+    def _write_json(self, path, data):
+        tmp = '%s.%d.tmp' % (path, self.pid)
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+
+    def _write_state(self, data):
+        self._write_json(self._state_path(), data)
+        # Keep who/<pid> compatibility for external readers
+        tmp = '%s.%d.tmp' % (self._who_path(), self.pid)
+        with open(tmp, 'w', encoding='utf-8') as f:
+            f.write(data.get('label', '') + '\n')
+        os.replace(tmp, self._who_path())
+
+    def _cleanup_self(self):
+        for f in list(self._open_fds):
+            with contextlib.suppress(OSError):
+                os_flock_unlock(f.fileno())
+                f.close()
+        self._open_fds.clear()
+        for p in (self._state_path(), self._who_path()):
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+
+    def _live_states(self):
+        """Return list of live request dicts, reaping any dead-PID state files."""
+        out = []
+        for path in glob.glob(os.path.join(self.state_dir, '*.json')):
+            try:
+                with open(path, encoding='utf-8') as f:
+                    d = json.load(f)
+            except (OSError, ValueError):
+                continue
+            pid = d.get('pid')
+            if not pid_alive(pid):
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                with contextlib.suppress(OSError):
+                    os.unlink(self._who_path(pid))
+                continue
+            out.append(d)
+        return out
+
+    def choose_level(self, label):
+        env_p = os.environ.get('LOCK_PRIORITY', '').strip()
+        if env_p:
+            if env_p not in LEVEL_RANK:
+                raise Refused("LOCK_PRIORITY=%r is not a level (%s)" % (env_p, LEVELS_STR))
+            return env_p
+        best_len, best_lv = -1, 'medium'
+        if os.path.isfile(self.prios_file):
+            try:
+                for line in open(self.prios_file, encoding='utf-8', errors='replace'):
+                    line = line.strip()
+                    if not line or line.startswith('#'):
+                        continue
+                    parts = line.rsplit(None, 1)
+                    if len(parts) == 2 and parts[1] in LEVEL_RANK and label.startswith(parts[0]):
+                        if len(parts[0]) > best_len:
+                            best_len, best_lv = len(parts[0]), parts[1]
+            except OSError:
+                pass
+        return best_lv
+
+    def slots_count(self):
+        env_s = os.environ.get('LOCK_BUILD_SLOTS', '').strip()
+        if env_s:
+            return parse_positive_int('LOCK_BUILD_SLOTS', env_s, 1, 999), 'env'
+        if os.path.isfile(self.slotn_file):
+            try:
+                raw = open(self.slotn_file, encoding='utf-8').read().strip()
+                if raw:
+                    return parse_positive_int(self.slotn_file, raw, 1, 999), 'file'
+            except OSError:
+                pass
+        c = max(1, int(round(0.8 * ncpu())))
+        return c, 'default'
+
+    def _effective_rank(self, d):
+        r = LEVEL_RANK.get(d.get('level', 'medium'), 2)
+        if d.get('stage') == 'final':
+            r = max(r, 4)
+        return r
+
+    def _watched_active(self, states):
+        if not self.watched_prefix:
+            return False
+        for d in states:
+            if d.get('pid') == self.pid:
+                continue
+            if d.get('mode') in ('gpu', 'gpu-measure') and d.get('label', '').startswith(self.watched_prefix):
+                return True
+        return False
+
+    def _outranked(self, states, lock_name, my_kind, my_rank, my_since):
+        """True if another waiting request for LOCK_NAME should go before this one."""
+        for d in states:
+            if d.get('pid') == self.pid:
+                continue
+            if d.get('waiting_for') != lock_name:
+                continue
+            their_kind = d.get('want_kind', 'shared')
+            their_rank = self._effective_rank(d)
+            their_since = d.get('asked', 0.0)
+            # Shared gives way to waiting exclusive of >= rank; exclusive gives way to higher rank or earlier FIFO
+            if my_kind == 'shared' and their_kind == 'exclusive' and their_rank >= my_rank:
+                return True
+            if my_kind == 'exclusive':
+                if their_rank > my_rank:
+                    return True
+                if their_rank == my_rank and their_kind == 'exclusive' and (their_since, d['pid']) < (my_since, self.pid):
+                    return True
+        return False
+
+    def _take_lock(self, state, lock_name, path, exclusive, timeout=None):
+        """Acquire OS lock on PATH with priority/fairness yielding. Returns open file object or None on timeout."""
+        kind = 'exclusive' if exclusive else 'shared'
+        my_rank = self._effective_rank(state)
+        my_since = state['asked']
+        deadline = (time.time() + timeout) if timeout is not None else None
+        f = self._open_lockfile(path)
+        try:
+            while True:
+                states = self._live_states()
+                if self._outranked(states, lock_name, kind, my_rank, my_since):
+                    state['waiting_for'] = lock_name
+                    state['want_kind'] = kind
+                    state['status'] = 'yields'
+                    self._write_state(state)
+                else:
+                    state['waiting_for'] = lock_name
+                    state['want_kind'] = kind
+                    state['status'] = 'waits'
+                    self._write_state(state)
+                    if os_flock_try(f.fileno(), exclusive=exclusive):
+                        # Re-check fairness once acquired (race guard)
+                        if not self._outranked(self._live_states(), lock_name, kind, my_rank, my_since):
+                            state['waiting_for'] = ''
+                            state['status'] = 'holds'
+                            state.setdefault('holds', {})[lock_name] = kind
+                            self._write_state(state)
+                            self._open_fds.append(f)
+                            return f
+                        os_flock_unlock(f.fileno())
+                if deadline is not None and time.time() >= deadline:
+                    f.close()
+                    return None
+                time.sleep(0.05)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os_flock_unlock(f.fileno())
+                f.close()
+            raise
+
+    def _take_slot(self, state):
+        """Acquire a numbered build slot file under slots/ respecting LOCK_BUILD_SLOTS and priority."""
+        my_rank = self._effective_rank(state)
+        my_since = state['asked']
+        while True:
+            nslots, _ = self.slots_count()
+            states = self._live_states()
+            if self._watched_active(states):
+                state['waiting_for'] = 'watched'
+                state['status'] = 'waits'
+                self._write_state(state)
+                time.sleep(0.1)
+                continue
+            # Check if a higher-priority (or earlier equal-priority) build is waiting for a slot
+            ahead = any(
+                d.get('pid') != self.pid and d.get('waiting_for') == 'slot'
+                and (self._effective_rank(d), -d.get('asked', 0.0), -d.get('pid', 0))
+                > (my_rank, -my_since, -self.pid)
+                for d in states
+            )
+            state['waiting_for'] = 'slot'
+            state['want_kind'] = 'slot'
+            state['status'] = 'yields' if ahead else 'waits'
+            self._write_state(state)
+            if not ahead:
+                for k in range(1, nslots + 1):
+                    sf = self._open_lockfile(os.path.join(self.slots_dir, 'slot-%d.lock' % k))
+                    if os_flock_try(sf.fileno(), exclusive=True):
+                        state['slot'] = k
+                        state['waiting_for'] = ''
+                        self._write_state(state)
+                        self._open_fds.append(sf)
+                        return sf
+                    sf.close()
+            time.sleep(0.05)
+
+    def _compute_jobs(self, mode):
+        """Compute LOCK_JOBS & build parallelism env vars (matching lock.sh semantics)."""
+        total_cpus = ncpu()
+        if mode in ('measure', 'gpu-measure'):
+            computed = total_cpus
+        else:
+            states = [d for d in self._live_states() if d.get('pid') != self.pid and d.get('status') == 'running']
+            used = sum(int(d.get('jobs') or 1) for d in states)
+            even = max(1, (total_cpus + len(states)) // (len(states) + 1))
+            computed = max(even, total_cpus - used)
+            computed = max(1, min(total_cpus, computed))
+
+        env = dict(os.environ)
+        caller_jobs = env.get('LOCK_JOBS', '').strip()
+        if caller_jobs:
+            jobs = parse_positive_int('LOCK_JOBS', caller_jobs, 1, 999)
+        else:
+            jobs = computed
+            env['LOCK_JOBS'] = str(jobs)
+        for k, val in (
+            ('CMAKE_BUILD_PARALLEL_LEVEL', str(jobs)),
+            ('CTEST_PARALLEL_LEVEL', str(jobs)),
+            ('MAKEFLAGS', '-j%d' % jobs),
+        ):
+            if not env.get(k, '').strip():
+                env[k] = val
+        return jobs, env
+
+    def _run_child(self, cmd, env, state, mode):
+        """Run CMD with signal forwarding and nice on POSIX, keeping locks held until exit."""
+        state['status'] = 'running'
+        state['running_since'] = time.time()
+        self._write_state(state)
+
+        nice_val = 0
+        if mode in ('build', 'gpu-shared'):
+            raw_nice = os.environ.get('LOCK_NICE', '0').strip()
+            if raw_nice and re.match(r'^-?[0-9]+$', raw_nice):
+                nice_val = int(raw_nice)
+
+        kwargs = {'env': env, 'close_fds': True}
+        if sys.platform != 'win32':
+            def _preexec():
+                if nice_val:
+                    with contextlib.suppress(OSError):
+                        os.nice(nice_val)
+            kwargs['preexec_fn'] = _preexec
+
+        proc = subprocess.Popen(cmd, **kwargs)
+        state['child_pid'] = proc.pid
+        self._write_state(state)
+
+        prev_handlers = {}
+        def _fwd(signum, frame):
+            with contextlib.suppress(OSError):
+                proc.send_signal(signum)
+
+        for sig_name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+            sig = getattr(signal, sig_name, None)
+            if sig is not None:
+                with contextlib.suppress(OSError, ValueError):
+                    prev_handlers[sig] = signal.signal(sig, _fwd)
+        try:
+            return proc.wait()
+        finally:
+            for sig, h in prev_handlers.items():
+                with contextlib.suppress(OSError, ValueError):
+                    signal.signal(sig, h)
+
+    def run_mode(self, mode, cmd):
+        if not cmd:
+            raise Refused('%s requires a command' % mode)
+        if cmd[0].startswith('-'):
+            raise Refused("%s '%s': no option goes after the mode, the command comes first" % (mode, cmd[0]))
+        check_disk_floor()
+
+        label = oneline(os.environ.get('LOCK_LABEL') or ' '.join(cmd))
+        level = self.choose_level(label)
+        stage = os.environ.get('LOCK_STAGE', '').strip()
+        if stage and stage != 'final':
+            raise Refused("LOCK_STAGE=%r is not 'final'" % stage)
+
+        state = {
+            'pid': self.pid, 'mode': mode, 'label': label, 'level': level, 'stage': stage,
+            'asked': time.time(), 'status': 'starting', 'waiting_for': '', 'want_kind': '',
+            'holds': {}, 'slot': 0, 'jobs': 0, 'child_pid': 0,
+        }
+        self._write_state(state)
+        try:
+            if mode == 'build':
+                self._take_slot(state)
+                self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=False)
+            elif mode == 'measure':
+                self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=True)
+            elif mode == 'gpu-measure':
+                self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=True)
+                self._take_lock(state, 'gpu', self.gpu_lock_path, exclusive=True)
+            elif mode in ('gpu', 'gpu-shared'):
+                gpu_excl = (mode == 'gpu')
+                backoff = float(os.environ.get('GPU_CPU_WAIT', '10'))
+                while True:
+                    gf = self._take_lock(state, 'gpu', self.gpu_lock_path, exclusive=gpu_excl)
+                    cf = self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=False, timeout=backoff)
+                    if cf is not None:
+                        break
+                    # Avoid deadlock with gpu-measure holding CPU & waiting for GPU
+                    os_flock_unlock(gf.fileno())
+                    gf.close()
+                    if gf in self._open_fds:
+                        self._open_fds.remove(gf)
+                    state.get('holds', {}).pop('gpu', None)
+                    self._write_state(state)
+                    time.sleep(0.2)
+            else:
+                raise Refused('unknown mode %r' % mode)
+
+            jobs, env = self._compute_jobs(mode)
+            state['jobs'] = jobs
+            if not env.get('MACHINE_LOCK_MODE'):
+                env['MACHINE_LOCK_MODE'] = mode
+            return self._run_child(cmd, env, state, mode)
+        finally:
+            self._cleanup_self()
+
+    def hold_pid(self, target_pid):
+        if not pid_alive(target_pid):
+            raise Refused('hold --pid %d: no such process' % target_pid)
+        label = oneline(os.environ.get('LOCK_LABEL') or ('hold --pid %d' % target_pid))
+        state = {
+            'pid': self.pid, 'mode': 'hold', 'label': label, 'level': self.choose_level(label),
+            'stage': '', 'asked': time.time(), 'status': 'starting', 'waiting_for': '',
+            'want_kind': 'shared', 'holds': {}, 'slot': 0, 'jobs': 0, 'child_pid': target_pid,
+        }
+        self._write_state(state)
+        try:
+            self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=False)
+            state['status'] = 'running'
+            self._write_state(state)
+            print('held', flush=True)
+            while pid_alive(target_pid):
+                time.sleep(0.5)
+            return 0
+        finally:
+            self._cleanup_self()
+
+    def _active_notices(self, skip_label=None):
+        now = time.time()
+        out = []
+        for path in sorted(glob.glob(os.path.join(self.notices_dir, '*.json'))):
+            try:
+                d = json.load(open(path, encoding='utf-8'))
+            except (OSError, ValueError):
+                continue
+            if d.get('until', 0) <= now:
+                with contextlib.suppress(OSError):
+                    os.unlink(path)
+                continue
+            if skip_label and d.get('label') == skip_label:
+                continue
+            out.append(d)
+        return out
+
+    def cmd_notice(self, minutes_s):
+        try:
+            mins = float(minutes_s)
+            if mins < 0:
+                raise ValueError
+        except ValueError:
+            raise Refused('notice %r: expected non-negative minutes' % minutes_s)
+        label = oneline(os.environ.get('LOCK_LABEL') or ('pid-%d' % self.pid))
+        key = re.sub(r'[^A-Za-z0-9._-]', '_', label)[:64] or 'default'
+        path = os.path.join(self.notices_dir, key + '.json')
+        if mins == 0:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(path)
+            return 0
+        self._write_json(path, {'label': label, 'until': time.time() + mins * 60.0})
+        return 0
+
+    def cmd_slots(self, arg=None):
+        if arg is None:
+            n, src = self.slots_count()
+            print('%d (%s, %d CPUs)' % (n, src, ncpu()))
+            return 0
+        if arg == 'auto':
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(self.slotn_file)
+            n, src = self.slots_count()
+            print('%d (%s)' % (n, src))
+            return 0
+        n = parse_positive_int('slots', arg, 1, 999)
+        with open(self.slotn_file, 'w', encoding='utf-8') as f:
+            f.write('%d\n' % n)
+        print('%d (file)' % n)
+        return 0
+
+    def cmd_busy(self):
+        states = self._live_states()
+        lines = []
+        for d in states:
+            m = d.get('mode', '')
+            if m in ('measure', 'gpu', 'gpu-measure'):
+                lines.append('%s %s: %s' % (m, d.get('status', ''), d.get('label', '')))
+        skip = oneline(os.environ.get('LOCK_LABEL', '')) or None
+        for n in self._active_notices(skip_label=skip):
+            lines.append('notice until %s: %s' % (time.strftime('%H:%M:%S', time.localtime(n['until'])), n['label']))
+        for l in lines:
+            print(l)
+        return 0 if lines else 1
+
+    def cmd_wait_free(self, minutes_s):
+        try:
+            mins = float(minutes_s)
+            if mins < 0:
+                raise ValueError
+        except ValueError:
+            raise Refused('wait-free %r: expected non-negative minutes' % minutes_s)
+        end = time.time() + mins * 60.0
+        while True:
+            states = self._live_states()
+            skip = oneline(os.environ.get('LOCK_LABEL', '')) or None
+            blockers = [d for d in states if d.get('mode') in ('measure', 'gpu', 'gpu-measure')]
+            notices = self._active_notices(skip_label=skip)
+            if not blockers and not notices:
+                return 0
+            if time.time() >= end:
+                for d in blockers:
+                    print('busy: %s %s (%s)' % (d['mode'], d['status'], d['label']), file=sys.stderr)
+                for n in notices:
+                    print('busy: notice %s' % n['label'], file=sys.stderr)
+                return 3
+            time.sleep(min(2.0, max(0.1, end - time.time())))
+
+    def format_line(self):
+        states = self._live_states()
+        nslots, _ = self.slots_count()
+        cpu_holders = [d for d in states if 'cpu' in (d.get('holds') or {})]
+        cpu_waiters = [d for d in states if d.get('waiting_for') == 'cpu']
+        gpu_holders = [d for d in states if 'gpu' in (d.get('holds') or {})]
+        gpu_waiters = [d for d in states if d.get('waiting_for') == 'gpu']
+        slot_holders = [d for d in states if d.get('slot', 0) > 0]
+        slot_waiters = [d for d in states if d.get('waiting_for') in ('slot', 'watched')]
+
+        if not cpu_holders:
+            cpu_part = 'cpu free'
+        elif len(cpu_holders) == 1:
+            h = cpu_holders[0]
+            x = ' x' if h['holds']['cpu'] == 'exclusive' else ''
+            cpu_part = 'cpu %s%s' % (h['label'], x)
+        else:
+            cpu_part = 'cpu %d shared' % len(cpu_holders)
+        if cpu_waiters:
+            cpu_part += ' +%d' % len(cpu_waiters)
+
+        parts = [cpu_part]
+        if slot_holders or slot_waiters:
+            sp = 'builds %d/%d' % (len(slot_holders), nslots)
+            if slot_waiters:
+                sp += ' +%d' % len(slot_waiters)
+            parts.append(sp)
+
+        if not gpu_holders:
+            gpu_part = 'gpu free'
+        elif len(gpu_holders) == 1:
+            h = gpu_holders[0]
+            x = ' x' if h['holds']['gpu'] == 'exclusive' else ''
+            gpu_part = 'gpu %s%s' % (h['label'], x)
+        else:
+            gpu_part = 'gpu %d shared' % len(gpu_holders)
+        if gpu_waiters:
+            gpu_part += ' +%d' % len(gpu_waiters)
+        parts.append(gpu_part)
+        return ' | '.join(parts)
+
+    def format_status(self):
+        now = time.time()
+        states = self._live_states()
+        nslots, src = self.slots_count()
+        lines = [
+            'Machine: %s, %d CPUs, load %.2f (engine: python)' % (sys.platform, ncpu(), loadavg_1m()),
+            'CPU:',
+        ]
+        cpu_items = [d for d in states if 'cpu' in (d.get('holds') or {}) or d.get('waiting_for') == 'cpu']
+        if not cpu_items:
+            lines.append('  free')
+        for d in cpu_items:
+            if 'cpu' in (d.get('holds') or {}):
+                lines.append('  HOLDS  %-9s %-6s pid %-7d %s (%s, jobs=%d)' % (
+                    d['holds']['cpu'], d.get('level', 'medium'), d['pid'], d['label'],
+                    fmt_span(now - d.get('asked', now)), d.get('jobs', 0)))
+            else:
+                lines.append('  %-6s %-9s %-6s pid %-7d %s (%s)' % (
+                    d.get('status', 'waits'), d.get('want_kind', 'shared'), d.get('level', 'medium'),
+                    d['pid'], d['label'], fmt_span(now - d.get('asked', now))))
+        lines.append('Build slots (%d, %s):' % (nslots, src))
+        slot_items = [d for d in states if d.get('slot', 0) > 0 or d.get('waiting_for') in ('slot', 'watched')]
+        if not slot_items:
+            lines.append('  free')
+        for d in slot_items:
+            if d.get('slot', 0) > 0:
+                lines.append('  HOLDS  slot %-2d   %-6s pid %-7d %s (%s, jobs=%d)' % (
+                    d['slot'], d.get('level', 'medium'), d['pid'], d['label'],
+                    fmt_span(now - d.get('asked', now)), d.get('jobs', 0)))
+            else:
+                lines.append('  %-6s %-9s %-6s pid %-7d %s (%s)' % (
+                    d.get('status', 'waits'), d.get('waiting_for', 'slot'), d.get('level', 'medium'),
+                    d['pid'], d['label'], fmt_span(now - d.get('asked', now))))
+        lines.append('GPU:')
+        gpu_items = [d for d in states if 'gpu' in (d.get('holds') or {}) or d.get('waiting_for') == 'gpu']
+        if not gpu_items:
+            lines.append('  free')
+        for d in gpu_items:
+            if 'gpu' in (d.get('holds') or {}):
+                lines.append('  HOLDS  %-9s %-6s pid %-7d %s (%s)' % (
+                    d['holds']['gpu'], d.get('level', 'medium'), d['pid'], d['label'],
+                    fmt_span(now - d.get('asked', now))))
+            else:
+                lines.append('  %-6s %-9s %-6s pid %-7d %s (%s)' % (
+                    d.get('status', 'waits'), d.get('want_kind', 'exclusive'), d.get('level', 'medium'),
+                    d['pid'], d['label'], fmt_span(now - d.get('asked', now))))
+        notices = self._active_notices()
+        if notices:
+            lines.append('Notices:')
+            for n in notices:
+                lines.append('  until %s  %s' % (time.strftime('%H:%M:%S', time.localtime(n['until'])), n['label']))
+        return '\n'.join(lines)
+
+
+# ---------------------------------------------------------------- shared-test.py bridge & LAN spillover
+
+def _load_shared_test():
+    if not os.path.isfile(SHARED_TEST_PY):
+        raise Refused('shared-test.py not found at %s' % SHARED_TEST_PY)
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location('shared_test_mod', SHARED_TEST_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def local_build_saturated(line_text):
+    """True when `lock.sh line` / `lock.py line` shows local build slots full, waiting, or an exclusive CPU/watched GPU hold."""
+    if not line_text:
+        return False
+    m = re.search(r'builds (\d+)/(\d+)(?: \+(\d+))?', line_text)
+    if m:
+        held, cap, waiting = int(m.group(1)), int(m.group(2)), int(m.group(3) or 0)
+        if held >= cap or waiting > 0:
+            return True
+    if re.search(r'(?:^|\| )cpu .+ x(?: \+\d+)?(?: \||$)', line_text):
+        return True
+    watched = os.environ.get('LOCK_WATCHED', 'a person watches')
+    if watched and re.search(r'(?:^|\| )gpu ' + re.escape(watched), line_text):
+        return True
+    return False
+
+
+def _probe_local_line(use_portable):
+    if use_portable or sys.platform != 'linux' or not os.path.isfile(LOCK_SH):
+        return PortableLockEngine().format_line()
+    env = dict(os.environ, LOCK_FROM_PY='1')
+    r = subprocess.run(['bash', LOCK_SH, 'line'], env=env, capture_output=True, text=True, timeout=10)
+    return r.stdout.strip() if r.returncode == 0 else ''
+
+
+def _build_cmd_to_remote_args(host, cmd):
+    """Translate `lock.py build CMD...` into `shared-test.py build` arguments."""
+    if not cmd:
+        raise Refused('build requires a command')
+    args = ['build', '--host', host]
+    if os.environ.get('LOCK_REMOTE_SRC'):
+        args += ['--src', os.environ['LOCK_REMOTE_SRC']]
+    if os.environ.get('LOCK_REMOTE_MACHINE'):
+        args += ['--machine', os.environ['LOCK_REMOTE_MACHINE']]
+    if os.environ.get('LOCK_REMOTE_NO_CONFIGURE'):
+        args += ['--no-configure']
+    # Preserve exact shell command line
+    cmd_str = ' '.join(shlex.quote(x) for x in cmd)
+    args += ['--cmd', cmd_str]
+    return args
+
+
+def _try_spillover(cmd, use_portable):
+    """If local machine is saturated and a remote host is configured in shared-test hosts.json, run remotely.
+    Returns exit code (int) if spilled over, else None to proceed locally."""
+    line = _probe_local_line(use_portable)
+    if not local_build_saturated(line):
+        return None
+    st = _load_shared_test()
+    hfile = st.default_hosts_file()
+    if not os.path.isfile(hfile):
+        return None
+    try:
+        cfg = st.load_hosts(hfile)
+        remotes = [k for k, v in cfg['hosts'].items() if v.get('ssh')]
+        if not remotes:
+            return None
+    except Exception:
+        return None
+    print('lock.py: local machine busy (%s); spilling build over to LAN (--host auto)' % line,
+          file=sys.stderr, flush=True)
+    return st.main(_build_cmd_to_remote_args('auto', cmd))
+
+
+# ---------------------------------------------------------------- CLI dispatch
+
+def parse_global_flags(argv):
+    """Peel leading global flags (--remote[=HOST], --spillover, --portable) before the mode."""
+    remote = os.environ.get('LOCK_REMOTE', '').strip() or None
+    spillover = os.environ.get('LOCK_SPILLOVER', '').strip() in ('1', 'true', 'yes', 'on')
+    portable = (os.environ.get('LOCK_ENGINE', '').strip().lower() == 'python') or (sys.platform != 'linux')
+    rest = list(argv)
+    while rest:
+        a = rest[0]
+        if a == '--remote':
+            remote = 'auto'
+            rest.pop(0)
+        elif a.startswith('--remote='):
+            remote = a.split('=', 1)[1].strip() or 'auto'
+            rest.pop(0)
+        elif a == '--spillover':
+            spillover = True
+            rest.pop(0)
+        elif a == '--portable':
+            portable = True
+            rest.pop(0)
+        elif a in ('-h', '--help'):
+            print(__doc__)
+            sys.exit(0)
+        else:
+            break
+    return remote, spillover, portable, rest
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    try:
+        remote, spillover, portable, rest = parse_global_flags(argv)
+        if not rest:
+            print(__doc__, file=sys.stderr)
+            return 2
+        mode, tail = rest[0], rest[1:]
+
+        # 1. Direct shared-test.py subcommands (test, remote, cache-server, cache-sync, poco-ctil)
+        if mode in SHARED_TEST_SUBCMDS:
+            st = _load_shared_test()
+            if mode == 'test':
+                return st.main(tail)
+            if mode == 'remote':
+                return st.main(['build'] + tail)
+            return st.main([mode] + tail)
+
+        # 2. `play` convenience alias -> `gpu` with watched-game label prefix
+        if mode == 'play':
+            if not tail:
+                raise Refused('play requires a command')
+            watched = os.environ.get('LOCK_WATCHED', 'a person watches')
+            if not os.environ.get('LOCK_LABEL'):
+                os.environ['LOCK_LABEL'] = '%s: %s' % (watched, oneline(' '.join(tail), 70))
+            mode = 'gpu'
+
+        # 3. Explicit --remote / LOCK_REMOTE offload for `build`
+        if remote and mode == 'build':
+            st = _load_shared_test()
+            return st.main(_build_cmd_to_remote_args(remote, tail))
+
+        # 4. Automatic LAN spill-over for `build` when --spillover / LOCK_SPILLOVER=1
+        if spillover and mode == 'build':
+            rc = _try_spillover(tail, portable)
+            if rc is not None:
+                return rc
+
+        # 5. On Linux (unless --portable / LOCK_ENGINE=python), delegate local lock modes to lock.sh
+        #    so 100% of Linux /proc/locks, PSI stall watch, taskset CPU split, rerun/requeue work identically.
+        if not portable and sys.platform == 'linux' and os.path.isfile(LOCK_SH):
+            env = dict(os.environ, LOCK_FROM_PY='1')
+            os.execvpe('bash', ['bash', LOCK_SH, mode] + tail, env)
+
+        # 6. Cross-platform pure-Python engine (FreeBSD, macOS, Windows, or Linux --portable)
+        if mode in LINUX_ONLY_CMDS:
+            raise Refused("mode '%s' requires the Linux /proc/locks engine (not available under --portable / %s)" % (
+                mode, sys.platform))
+
+        eng = PortableLockEngine()
+        if mode in ('build', 'measure', 'gpu', 'gpu-shared', 'gpu-measure'):
+            return eng.run_mode(mode, tail)
+        if mode == 'status':
+            if tail:
+                raise Refused('status takes no arguments')
+            print(eng.format_status())
+            return 0
+        if mode == 'line':
+            if tail:
+                raise Refused('line takes no arguments')
+            print(eng.format_line())
+            return 0
+        if mode == 'busy':
+            if tail:
+                raise Refused('busy takes no arguments')
+            return eng.cmd_busy()
+        if mode == 'wait-free':
+            if len(tail) != 1:
+                raise Refused('wait-free requires MINUTES')
+            return eng.cmd_wait_free(tail[0])
+        if mode == 'notice':
+            if len(tail) != 1:
+                raise Refused('notice requires MINUTES')
+            return eng.cmd_notice(tail[0])
+        if mode == 'slots':
+            if len(tail) > 1:
+                raise Refused('slots takes at most one argument ([N|auto])')
+            return eng.cmd_slots(tail[0] if tail else None)
+        if mode == 'hold':
+            if len(tail) != 2 or tail[0] != '--pid' or not re.match(r'^[0-9]+$', tail[1]):
+                raise Refused('hold requires --pid PID')
+            return eng.hold_pid(int(tail[1]))
+        if mode == 'watch':
+            try:
+                while True:
+                    sys.stdout.write('\033[2J\033[H' + eng.format_status() + '\n')
+                    sys.stdout.flush()
+                    time.sleep(2)
+            except KeyboardInterrupt:
+                return 0
+        raise Refused("unknown mode '%s'" % mode)
+
+    except Refused as e:
+        print('lock.py: %s' % e, file=sys.stderr)
+        return 2
+    except FloorRefused as e:
+        print('lock.py: %s' % e, file=sys.stderr)
+        return 3
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())

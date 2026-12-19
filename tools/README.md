@@ -59,6 +59,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   machine that answers nothing is said under the tables. Its rows are the runs runners note on the board
   (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`) and every holder and waiter of `lock.sh status`,
   joined by label. `lines` prints the same tables. Gate test `tools/test-agent-board.sh`.
+- `tools/lock.py` (unified cross-platform Python entrypoint; `tools/lock.sh` remains backward-compatible and delegates non-Linux OSes, `LOCK_ENGINE=python`, `play`, `--remote`, `--spillover`, and `shared-test.py` subcommands directly to `lock.py`):
+  - Local machine lock modes on Linux, FreeBSD (`devola`), macOS, and Windows (`fcntl.flock` + `FD_CLOEXEC` on POSIX, `LockFileEx` on Windows; `--portable` / `LOCK_ENGINE=python` forces the pure-Python engine on Linux, where `status` runs ~16x faster without `cpu_busy` sleep/awk forks; default Linux mode preserves 100% of `lock.sh`'s `/proc/locks` + PSI stall watch + `taskset` CPU-split + `rerun`/`requeue` engine): `build`, `measure`, `gpu`, `play` (watched-game alias for `gpu`), `gpu-shared`, `gpu-measure`, `status`, `line`, `watch`, `busy`, `wait-free`, `notice`, `slots`, `hold --pid`.
+  - Unified LAN offload & cache dispatch via `shared-test.py`: `lock.py test ...`, `lock.py remote ...`, `lock.py cache-server ...`, `lock.py cache-sync ...`, `lock.py poco-ctil ...`, plus `--remote[=auto|popola|devola|zero|poco]` (or `LOCK_REMOTE=...`) and `--spillover` (or `LOCK_SPILLOVER=1`: automatically spills `build` to a free LAN host when local build slots are saturated or a measurement/watched game holds the PC). Gate tests `tools/test-lock.sh` (all 87 Linux cases) and `tools/test-lock-py.sh` (35 cross-platform + spillover cases).
 - `tools/lock.sh build|measure|gpu|gpu-shared|gpu-measure CMD...` runs CMD under the machine's locks, so builds, timed
   runs and GPU runs share one machine without landing in each other's numbers: builds share a lane (at most
   `LOCK_BUILD_SLOTS` at once, at nice 19 whatever the caller's), a measurement takes the CPUs exclusive (no CPU split
@@ -135,8 +138,17 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `slots`, `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
   `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
   `speed`, `nice`, `pin`, `gpu` and `lock`; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
-  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. Gate test `tools/test-shared-test.sh` (the
-  scheduler's pure parts, then whole runs against a fake xspe and a fake `lock.sh`: two runs in two slots, a third in
+  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. Subcommands:
+  - `shared-test.py build [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--machine M] [--target T...] [--ctest-regex RE] [--cmd 'SH'] [--prebuilt-ctil BIN] [--sync-search | --no-sync-search] [--sync-ctil] [--no-cache]`
+    offloads builds/tests/ctil runs to a remote host under a per-host exclusive lock (`flock`/`fcntl.flock`) with safe RAM/disk caps (`popola`: `-j3`, `XSPE_CTIL_WORKERS=2`, `CCACHE_REMOTE_ONLY=1`; `devola`: `-j6`, `XSPE_CTIL_WORKERS=4`, incremental no-rsync `tar` sync; `zero`: `-j2`, `nice 19`, `taskset -c 0-1`), uncompressed source sync (`rsync -a --no-compress` on Linux, mtime/size-preserving `tar-inc` on FreeBSD), and an automatic ephemeral uncompressed LAN cache tunnel (`ccache 4.x` CRSH v1 binary Unix socket + HTTP/1.1 keep-alive `/search` & `/ctil` sync with disk-free guard).
+  - `shared-test.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH] [--ccache-dir DIR] [--ctil-dir DIR]... [--search-dir DIR]`
+    runs the dual uncompressed HTTP/1.1 keep-alive + `ccache` CRSH v1 cache server standalone (refuses `0.0.0.0` without `--allow-any`).
+  - `shared-test.py cache-sync <host|all> [--push | --pull | --both] [--namespaces search,ctil] [--max-mb 256] [--min-free-mb 2048]`
+    syncs content-addressed `search`/`ctil` caches over parallel uncompressed HTTP/1.1 keep-alive with a remote disk-free guard.
+  - `shared-test.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]`
+    pushes and runs an ARM64 `ctil` binary natively on Poco F8 Pro's 8 Oryon cores via `adb`.
+  The test-queue mode also accepts `--lan-cache` (or `SHARED_TEST_LAN_CACHE=1`) to tunnel the CRSH `ccache` cache into remote test batches.
+  Gate test `tools/test-shared-test.sh` (the scheduler's pure parts, LAN HTTP/1.1 + CRSH v1 cache & live `ccache` hit check, offload helpers, then whole runs against a fake xspe and a fake `lock.sh`: two runs in two slots, a third in
   line, `--no-wait`, a host's cap held by another run, SIGTERM and `--accept`).
 
 ## Profiling charts
