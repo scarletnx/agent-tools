@@ -24,11 +24,12 @@ wait_for() {
     until eval "$1"; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.05; done
 }
 
-# 1. Pure helpers: spillover detection, flag parsing, command translation
-out=$(python3 -I - "$TOOLS/lock.py" <<'PY' 2>&1
+# 1. Pure helpers: spillover detection, flag parsing, command classification, smart host scoring
+out=$(python3 -I - "$TOOLS/lock.py" "$T" <<'PY' 2>&1
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location('lk', sys.argv[1])
 lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+tmp = sys.argv[2]
 bad = []
 def ok(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
@@ -47,10 +48,80 @@ ok('local_build_saturated: exclusive CPU measure or watched GPU is saturated',
 r, sp, po, rest = lk.parse_global_flags(['--remote=popola', '--spillover', '--portable', 'build', 'ninja', 'ctil'])
 ok('parse_global_flags peels --remote, --spillover, --portable before mode',
    r == 'popola' and sp and po and rest == ['build', 'ninja', 'ctil'])
+r2, _, _, rest2 = lk.parse_global_flags(['--local', 'build', 'true'])
+r3, _, _, rest3 = lk.parse_global_flags(['--host', 'zero', 'build', 'true'])
+r4, _, _, rest4 = lk.parse_global_flags(['--host=auto', 'build', 'true'])
+ok('parse_global_flags handles --local, --host zero, --host=auto',
+   r2 == 'local' and rest2 == ['build', 'true']
+   and r3 == 'zero' and rest3 == ['build', 'true']
+   and r4 is None and rest4 == ['build', 'true'])
 
 rargs = lk._build_cmd_to_remote_args('devola', ['ninja', '-C', 'b', 'ctil'])
 ok('_build_cmd_to_remote_args builds shared-test.py build command',
    rargs[:4] == ['build', '--host', 'devola', '--cmd'] and 'ninja' in rargs[4])
+
+# Command offloadability classification on a mock xspe tree + build dir
+mock_src = os.path.join(tmp, 'mock-xspe')
+mock_bld = os.path.join(tmp, 'mock-build')
+os.makedirs(os.path.join(mock_src, 'tools', 'ci'), exist_ok=True)
+os.makedirs(os.path.join(mock_src, 'src', 'core'), exist_ok=True)
+os.makedirs(mock_bld, exist_ok=True)
+open(os.path.join(mock_src, 'tools', 'ci', 'run-tests.py'), 'w').write('# mock\n')
+open(os.path.join(mock_src, 'src', 'core', 'a.lisp'), 'w').write('()\n')
+open(os.path.join(mock_bld, 'CMakeCache.txt'), 'w').write(
+    'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\n' % mock_src)
+
+c_ctest = lk.classify_build_cmd(['ctest', '--test-dir', mock_bld, '-R', '^ctil_value$'], cwd=tmp)
+ok('classify_build_cmd marks xspe ctest -R as offloadable',
+   c_ctest['offloadable'] and c_ctest['kind'] == 'ctest' and c_ctest['src'] == mock_src and c_ctest['ctest_regex'] == '^ctil_value$')
+
+c_ctil = lk.classify_build_cmd(['ctil', '--eval', 'src/core/a.lisp'], cwd=mock_src)
+c_emit = lk.classify_build_cmd(['ctil', '--emit', '/tmp/out.c', 'src/core/a.lisp'], cwd=mock_src)
+ok('classify_build_cmd marks pure ctil --eval offloadable and ctil --emit local-only',
+   c_ctil['offloadable'] and c_ctil['kind'] == 'ctil' and not c_emit['offloadable'])
+
+c_rt = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', mock_bld, 'foo'], cwd=mock_src)
+c_acc = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', mock_bld, '--accept', 'foo'], cwd=mock_src)
+ok('classify_build_cmd marks run-tests.py offloadable and --accept local-only',
+   c_rt['offloadable'] and c_rt['kind'] == 'run-tests' and not c_acc['offloadable'])
+
+c_art = lk.classify_build_cmd(['ninja', '-C', mock_bld, 'kit.ps3.cell.hle'], cwd=tmp)
+c_chk = lk.classify_build_cmd(['ninja', '-C', mock_bld, 'check_all'], cwd=tmp)
+c_sh = lk.classify_build_cmd(['echo', 'hi'], cwd=tmp)
+ok('classify_build_cmd keeps local artifact builds & shell cmds local, allows check targets',
+   not c_art['offloadable'] and c_chk['offloadable'] and not c_sh['offloadable'])
+
+# Smart host scoring & auto-routing decisions
+rem = [
+    lk.score_remote_host('devola', {'cap': 8, 'speed': 0.9}, {'ok': True, 'probe': {'os': 'freebsd', 'ncpu': 8, 'load': 0.5, 'free_mb': 80000}}),
+    lk.score_remote_host('popola', {'cap': 4, 'speed': 0.5}, {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.1, 'free_mb': 7800}}),
+    lk.score_remote_host('zero', {'cap': 2, 'speed': 0.45}, {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.0, 'free_mb': 50000}}),
+]
+# (a) Local idle (12c, load 0.5 -> score 11.5) beats devola (6.75) -> picks local
+loc_idle = lk.score_local_host('cpu free | gpu free', 12, 0.5, {'cap': 12, 'speed': 1.0})
+ch_a, _, _ = lk.choose_optimal_host(loc_idle, rem, c_ctest)
+ok('auto-route (a): idle local machine beats LAN and stays local', ch_a == 'local')
+
+# (b1) Local blocked by exclusive measure -> drops to 0 -> spills to best free LAN (devola)
+loc_meas = lk.score_local_host('cpu bench x | gpu free', 12, 1.0, {'cap': 12, 'speed': 1.0})
+ch_b1, _, _ = lk.choose_optimal_host(loc_meas, rem, c_ctest)
+ok('auto-route (b1): local blocked by measure spills to best free LAN host (devola)',
+   loc_meas['score'] == 0.0 and ch_b1 == 'devola')
+
+# (b2) Local overloaded (load 10.5 on 12c -> 1.5 free) -> spills to devola (6.75)
+loc_hot = lk.score_local_host('cpu b1 | builds 3/10 | gpu free', 12, 10.5, {'cap': 12, 'speed': 1.0})
+ch_b2, _, _ = lk.choose_optimal_host(loc_hot, rem, c_ctest)
+ok('auto-route (b2): heavily loaded local spills automatically to best LAN host (devola)', ch_b2 == 'devola')
+
+# (b3) Pure-Lisp ctil with Poco F8 available -> routes to poco (8c * 1.1 = 8.8) when local busy
+rem_poco = rem + [lk.score_remote_host('poco', {'cap': 8, 'speed': 1.1}, {'ok': True, 'probe': {'os': 'android-arm64', 'ncpu': 8, 'load': 0.0, 'free_mb': 40000}})]
+ch_b3, _, _ = lk.choose_optimal_host(loc_meas, rem_poco, c_ctil)
+ok('auto-route (b3): pure-Lisp ctil --eval spills to Poco F8 Pro (8c Oryon)', ch_b3 == 'poco')
+
+# (e) Un-offloadable local-only command stays local even when local is blocked
+ch_e, why_e, _ = lk.choose_optimal_host(loc_meas, rem, c_sh)
+ok('auto-route (e): un-offloadable local-only command safely stays local',
+   ch_e == 'local' and 'local-only' in why_e)
 
 sys.exit(1 if bad else 0)
 PY
@@ -165,7 +236,16 @@ check "lock.sh poco-ctil dispatches to shared-test.py poco-ctil" '[ $rc = 2 ] &&
 out=$(bash "$TOOLS/lock.sh" cache-sync nope 2>&1); rc=$?
 check "lock.sh cache-sync dispatches to shared-test.py cache-sync" '[ $rc = 2 ] && has "shared-test cache-sync: refused" "$out"'
 
-# 11. Spillover runs locally when slots are free
+# 11. --local forces local even with LOCK_REMOTE_SRC; --host pins specific host; route prints table
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=0 LOCK_REMOTE_SRC="$T" \
+    python3 "$TOOLS/lock.py" --local build echo PINNED_LOCAL_OK 2>&1); rc=$?
+check "(c) --local forces local execution even when LOCK_REMOTE_SRC is set" '[ $rc = 0 ] && [ "$out" = "PINNED_LOCAL_OK" ]'
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=0 \
+    python3 "$TOOLS/lock.py" --host nope build true 2>&1); rc=$?
+check "(d) --host HOST pins specific remote host (unknown host refused)" '[ $rc = 2 ] && has "shared-test build: refused" "$out"'
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=0 \
+    python3 "$TOOLS/lock.py" route echo hi 2>&1); rc=$?
+check "lock.py route prints host scoring table and local-only decision" '[ $rc = 0 ] && has "HOST" "$out" && has "decision: local" "$out"'
 out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_DISK_FLOOR_GB=0 \
     python3 "$TOOLS/lock.py" --spillover build echo LOCAL_OK 2>&1); rc=$?
 check "--spillover runs locally when machine is free" '[ $rc = 0 ] && [ "$out" = "LOCAL_OK" ]'

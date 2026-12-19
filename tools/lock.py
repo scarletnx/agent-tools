@@ -5,12 +5,15 @@
 One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload via shared-test.py:
 
   Local machine lock modes (same contract as lock.sh):
-    lock.py build CMD...          shared CPU lock + build slot + LOCK_JOBS/MAKEFLAGS/CMAKE/CTEST vars
+    lock.py build CMD...          smart auto-placement across local & LAN hosts (spills over automatically
+                                  when local is busy/blocked or a LAN host has more free capacity, for
+                                  offloadable xspe builds/tests/ctil; pass --local to force local)
     lock.py measure CMD...        exclusive CPU lock (waits for builds to drain)
     lock.py gpu CMD...            exclusive GPU lock, then shared CPU lock (with deadlock-free backoff)
     lock.py play CMD...           alias for gpu with LOCK_LABEL="a person watches: ..."
     lock.py gpu-shared CMD...     shared GPU lock + shared CPU lock (correctness tests)
     lock.py gpu-measure CMD...    exclusive CPU lock, then exclusive GPU lock
+    lock.py route [CMD...]        live parallel host scoring table & routing decision (dry-run)
     lock.py status | line | watch | busy | wait-free MIN | notice MIN | slots [N|auto] | hold --pid PID
     lock.py speedup | pause | resume | rerun | requeue ...  (Linux full engine via lock.sh)
 
@@ -22,11 +25,12 @@ One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload
     lock.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]
 
   Global flags (before the mode):
-    --remote[=HOST]   offload `build` directly to HOST (default: auto) via shared-test.py build
+    --local           pin `build` to the local machine (also via env LOCK_LOCAL=1)
+    --host HOST       pin a machine: local, auto (smart auto-route), popola, devola, zero, or poco
+    --remote[=HOST]   force remote offload of `build` to HOST (default: auto) via shared-test.py build
                       (also via env LOCK_REMOTE=auto|popola|devola|zero|poco)
-    --spillover       for `build`: if local slots are full or a measure/watched-game holds the PC,
-                      spill over automatically to a free LAN host via shared-test.py build --host auto
-                      (also via env LOCK_SPILLOVER=1)
+    --spillover       accepted alias (smart auto-routing & spillover is now default on `lock.py build`;
+                      enables spillover when calling `lock.sh --spillover build ...` or `LOCK_AUTO_ROUTE=1`)
     --portable        force the pure-Python cross-platform lock engine even on Linux
                       (also via env LOCK_ENGINE=python; automatic on FreeBSD, macOS, Windows)
 
@@ -782,7 +786,7 @@ class PortableLockEngine:
         return '\n'.join(lines)
 
 
-# ---------------------------------------------------------------- shared-test.py bridge & LAN spillover
+# ---------------------------------------------------------------- shared-test.py bridge & smart LAN auto-routing
 
 def _load_shared_test():
     if not os.path.isfile(SHARED_TEST_PY):
@@ -805,6 +809,7 @@ def local_build_saturated(line_text):
             return True
     if re.search(r'(?:^|\| )cpu .+ x(?: \+\d+)?(?: \||$)', line_text):
         return True
+    # Also detect waiting exclusive measure on CPU (`cpu <holder> +1` when builds wait or explicit exclusive wait)
     watched = os.environ.get('LOCK_WATCHED', 'a person watches')
     if watched and re.search(r'(?:^|\| )gpu ' + re.escape(watched), line_text):
         return True
@@ -819,60 +824,427 @@ def _probe_local_line(use_portable):
     return r.stdout.strip() if r.returncode == 0 else ''
 
 
-def _build_cmd_to_remote_args(host, cmd):
-    """Translate `lock.py build CMD...` into `shared-test.py build` arguments."""
+def is_xspe_tree(path):
+    """True if PATH looks like an xspe source tree."""
+    return bool(path) and (
+        os.path.isfile(os.path.join(path, 'tools', 'ci', 'run-tests.py'))
+        or os.path.isfile(os.path.join(path, 'tools', 'ctil', 'CMakeLists.txt'))
+    )
+
+
+def find_xspe_root(start_path):
+    """Walk upward from START_PATH to locate the enclosing xspe source tree, or None."""
+    cur = os.path.abspath(start_path)
+    if os.path.isfile(cur):
+        cur = os.path.dirname(cur)
+    while True:
+        if is_xspe_tree(cur):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def read_cmake_cache(build_dir):
+    """Extract (src_dir, machine) from BUILD_DIR/CMakeCache.txt, or (None, None)."""
+    cache = os.path.join(os.path.abspath(build_dir), 'CMakeCache.txt')
+    if not os.path.isfile(cache):
+        return None, None
+    src, machine = None, 'ps3'
+    try:
+        for line in open(cache, encoding='utf-8', errors='replace'):
+            if line.startswith('CMAKE_HOME_DIRECTORY:'):
+                src = line.split('=', 1)[1].strip()
+            elif line.startswith('XSPE_MACHINE:'):
+                val = line.split('=', 1)[1].strip()
+                if val:
+                    machine = val
+    except OSError:
+        return None, None
+    return src, machine
+
+
+def classify_build_cmd(cmd, cwd=None):
+    """Classify whether `lock.py build CMD...` is safely remote-offloadable without breaking local callers.
+
+    Returns dict: {offloadable, kind, reason, src, machine, targets, ctest_regex, ctil_args, cmd}.
+    Safe-by-default: local-only shell snippets, temp file mutations, and local binary artifact builds
+    without an explicit remote request stay on `local`.
+    """
+    cwd = os.path.abspath(cwd or os.getcwd())
+    base = {
+        'offloadable': False, 'kind': 'local', 'reason': 'not a recognized offloadable xspe build/test command',
+        'src': None, 'machine': os.environ.get('LOCK_REMOTE_MACHINE', 'ps3'),
+        'targets': [], 'ctest_regex': None, 'ctil_args': [], 'cmd': list(cmd or ()),
+    }
+    if not cmd:
+        base['reason'] = 'empty command'
+        return base
+
+    # 1. Explicit env source override (caller opted into remote execution context)
+    env_src = os.environ.get('LOCK_REMOTE_SRC', '').strip()
+    if env_src:
+        base.update({'offloadable': True, 'kind': 'explicit', 'reason': 'LOCK_REMOTE_SRC set',
+                     'src': os.path.abspath(env_src)})
+        return base
+
+    exe = os.path.basename(cmd[0])
+
+    # 2. Pure-Lisp `ctil --eval ...` (eligible for Poco F8 ARM64 8c OR Linux/FreeBSD LAN hosts!)
+    if exe in ('ctil', 'ctil1', 'ctil2', 'ctil3') and '--eval' in cmd[1:]:
+        if '--emit' in cmd[1:] or '-o' in cmd[1:] or '--cache-verify' in cmd[1:]:
+            base['reason'] = 'ctil writes local emitted output'
+            return base
+        src = find_xspe_root(cwd)
+        if not src:
+            for tok in cmd[1:]:
+                if tok.endswith('.lisp'):
+                    src = find_xspe_root(os.path.join(cwd, tok))
+                    if src:
+                        break
+        if not src:
+            base['reason'] = 'ctil inputs not inside an xspe tree'
+            return base
+        rel_args = []
+        i = 1
+        while i < len(cmd):
+            tok = cmd[i]
+            if tok == '--cache' and i + 1 < len(cmd):
+                # Drop local cache path; remote/poco uses its own cache
+                i += 2
+                continue
+            if tok.startswith('@'):
+                base['reason'] = 'ctil response file (@FILE) references local build paths'
+                return base
+            if tok.endswith('.lisp') or os.path.sep in tok:
+                cand = os.path.abspath(os.path.join(cwd, tok))
+                if cand == src or cand.startswith(src + os.sep):
+                    rel_args.append(os.path.relpath(cand, src))
+                elif tok.startswith('-'):
+                    rel_args.append(tok)
+                else:
+                    base['reason'] = 'ctil references file outside xspe tree (%s)' % tok
+                    return base
+            else:
+                rel_args.append(tok)
+            i += 1
+        base.update({'offloadable': True, 'kind': 'ctil', 'reason': 'pure-Lisp ctil --eval in xspe tree',
+                     'src': src, 'ctil_args': rel_args})
+        return base
+
+    # 3. `ctest --test-dir <B> ...`
+    if exe == 'ctest':
+        bdir, regex = None, None
+        i = 1
+        while i < len(cmd):
+            tok = cmd[i]
+            if tok == '--test-dir' and i + 1 < len(cmd):
+                bdir = cmd[i + 1]; i += 2; continue
+            if tok.startswith('--test-dir='):
+                bdir = tok.split('=', 1)[1]; i += 1; continue
+            if tok in ('-R', '--tests-regex') and i + 1 < len(cmd):
+                regex = cmd[i + 1]; i += 2; continue
+            if tok.startswith('--output-junit'):
+                base['reason'] = 'ctest writes local --output-junit path'
+                return base
+            i += 1
+        if bdir is None and os.path.isfile(os.path.join(cwd, 'CMakeCache.txt')):
+            bdir = cwd
+        if bdir:
+            babs = os.path.abspath(os.path.join(cwd, bdir))
+            src, mach = read_cmake_cache(babs)
+            if src and is_xspe_tree(src):
+                if regex:
+                    base.update({'offloadable': True, 'kind': 'ctest', 'reason': 'xspe ctest -R',
+                                 'src': src, 'machine': mach, 'ctest_regex': regex})
+                    return base
+                base['reason'] = 'ctest without -R regex (run locally or use lock.py test)'
+                return base
+        base['reason'] = 'ctest outside an xspe CMake build directory'
+        return base
+
+    # 4. `python3 tools/ci/run-tests.py --build <B> ...`
+    if (exe.startswith('python') and len(cmd) >= 2 and cmd[1].endswith('run-tests.py')) or exe == 'run-tests.py':
+        if '--accept' in cmd:
+            base['reason'] = 'run-tests.py --accept writes local goldens'
+            return base
+        bdir = None
+        for idx, tok in enumerate(cmd):
+            if tok == '--build' and idx + 1 < len(cmd):
+                bdir = cmd[idx + 1]
+                break
+            if tok.startswith('--build='):
+                bdir = tok.split('=', 1)[1]
+                break
+        if bdir:
+            babs = os.path.abspath(os.path.join(cwd, bdir))
+            src, mach = read_cmake_cache(babs)
+            if src and is_xspe_tree(src):
+                base.update({'offloadable': True, 'kind': 'run-tests', 'reason': 'xspe run-tests.py',
+                             'src': src, 'machine': mach})
+                return base
+
+    # 5. `ninja -C <B> ...` or `cmake --build <B> ...`
+    if exe in ('ninja', 'cmake'):
+        bdir, targets = None, []
+        if exe == 'ninja':
+            i = 1
+            while i < len(cmd):
+                tok = cmd[i]
+                if tok == '-C' and i + 1 < len(cmd):
+                    bdir = cmd[i + 1]; i += 2; continue
+                if tok.startswith('-C') and len(tok) > 2:
+                    bdir = tok[2:]; i += 1; continue
+                if tok in ('-j', '-l', '-k', '-f', '-t') and i + 1 < len(cmd):
+                    i += 2; continue
+                if tok.startswith('-'):
+                    i += 1; continue
+                targets.append(tok); i += 1
+        elif '--build' in cmd[1:]:
+            i = 1
+            while i < len(cmd):
+                tok = cmd[i]
+                if tok == '--build' and i + 1 < len(cmd):
+                    bdir = cmd[i + 1]; i += 2; continue
+                if tok == '--target' and i + 1 < len(cmd):
+                    targets.append(cmd[i + 1]); i += 2; continue
+                if tok.startswith('--target='):
+                    targets.append(tok.split('=', 1)[1]); i += 1; continue
+                i += 1
+        if bdir is None and os.path.isfile(os.path.join(cwd, 'CMakeCache.txt')):
+            bdir = cwd
+        if bdir:
+            babs = os.path.abspath(os.path.join(cwd, bdir))
+            src, mach = read_cmake_cache(babs)
+            if src and is_xspe_tree(src):
+                allow_compile = os.environ.get('LOCK_AUTO_OFFLOAD_COMPILE', '').strip() in ('1', 'true', 'yes')
+                is_check_only = bool(targets) and all(
+                    t.startswith(('check', 'test', 'ci_')) or t.endswith(('_check', '_verify')) for t in targets)
+                if allow_compile or is_check_only:
+                    base.update({'offloadable': True, 'kind': 'ninja', 'reason': 'xspe check/build target',
+                                 'src': src, 'machine': mach, 'targets': targets})
+                    return base
+                base['reason'] = 'compiles local artifacts in %s (use --remote or lock.py remote to offload)' % bdir
+                return base
+
+    return base
+
+
+def score_local_host(local_line, local_ncpu, local_load, ws_cfg=None):
+    """Score the local machine for auto-placement. Drops to 0.0 when blocked by measure, watched game, or full slots."""
+    cap = min(int(local_ncpu), int((ws_cfg or {}).get('cap') or local_ncpu))
+    speed = float((ws_cfg or {}).get('speed', 1.0))
+    blocked = local_build_saturated(local_line)
+    if blocked:
+        free_cpus = 0.0
+        score = 0.0
+        status = 'blocked'
+    else:
+        free_cpus = max(0.0, float(cap) - float(local_load))
+        score = free_cpus * speed
+        status = 'free' if free_cpus >= 0.5 else 'busy'
+    return {
+        'name': 'local', 'os': sys.platform, 'ncpu': int(local_ncpu), 'cap': cap,
+        'load': round(float(local_load), 2), 'free': round(free_cpus, 2), 'speed': speed,
+        'score': round(score, 2), 'blocked': blocked, 'status': status, 'line': local_line,
+    }
+
+
+def score_remote_host(name, cfg, probe_ent, min_free_mb=2048, need_linux=False):
+    """Score one remote host from its live probe entry."""
+    speed = float(cfg.get('speed', 1.0))
+    if not probe_ent or not probe_ent.get('ok'):
+        return {
+            'name': name, 'os': '?', 'ncpu': 0, 'cap': int(cfg.get('cap') or 0),
+            'load': 0.0, 'free': 0.0, 'speed': speed, 'score': 0.0, 'free_mb': 0,
+            'status': 'unreachable',
+        }
+    p = probe_ent['probe']
+    hos = p.get('os', 'linux')
+    free_mb = int(p.get('free_mb', 0))
+    ncpu_r = int(p.get('ncpu', 1))
+    cap = min(ncpu_r, int(cfg.get('cap') or ncpu_r))
+    load = float(p.get('load', 0.0))
+    if need_linux and hos != 'linux':
+        return {
+            'name': name, 'os': hos, 'ncpu': ncpu_r, 'cap': cap, 'load': round(load, 2),
+            'free': 0.0, 'speed': speed, 'score': 0.0, 'free_mb': free_mb, 'status': 'os!=linux',
+        }
+    if free_mb < min_free_mb:
+        return {
+            'name': name, 'os': hos, 'ncpu': ncpu_r, 'cap': cap, 'load': round(load, 2),
+            'free': 0.0, 'speed': speed, 'score': 0.0, 'free_mb': free_mb,
+            'status': 'low-disk(%dM)' % free_mb,
+        }
+    free_cpus = max(0.0, float(cap) - load)
+    score = free_cpus * speed
+    return {
+        'name': name, 'os': hos, 'ncpu': ncpu_r, 'cap': cap, 'load': round(load, 2),
+        'free': round(free_cpus, 2), 'speed': speed, 'score': round(score, 2), 'free_mb': free_mb,
+        'status': 'free' if free_cpus >= 0.5 else 'busy',
+    }
+
+
+def choose_optimal_host(local_row, remote_rows, cmd_info, locality_bonus=1.5):
+    """Decide optimal host ('local' or a remote name) from scored rows & cmd classification.
+    Returns (chosen_name, reason, all_rows)."""
+    rows = [local_row] + list(remote_rows)
+    if not cmd_info.get('offloadable'):
+        return 'local', 'local-only: ' + cmd_info.get('reason', 'not offloadable'), rows
+    eligible = [r for r in remote_rows if r['score'] > 0]
+    eligible.sort(key=lambda r: (-r['score'], -r['free'], -r.get('free_mb', 0), r['name']))
+    if not eligible:
+        return 'local', 'no free LAN host available', rows
+    best = eligible[0]
+    if local_row.get('blocked'):
+        return best['name'], 'local blocked (%s); spilling to %s (score %.1f)' % (
+            local_row.get('line') or 'busy', best['name'], best['score']), rows
+    if best['score'] > local_row['score'] + locality_bonus:
+        return best['name'], '%s has higher free capacity (score %.1f vs local %.1f)' % (
+            best['name'], best['score'], local_row['score']), rows
+    return 'local', 'local optimal (score %.1f vs best LAN %s %.1f)' % (
+        local_row['score'], best['name'], best['score']), rows
+
+
+def _build_cmd_to_remote_args(host, cmd, cmd_info=None):
+    """Translate `lock.py build CMD...` into `shared-test.py build` or `poco-ctil` arguments."""
     if not cmd:
         raise Refused('build requires a command')
+    info = cmd_info or classify_build_cmd(cmd)
+    if host == 'poco':
+        pargs = ['poco-ctil']
+        if info.get('src'):
+            pargs += ['--src', info['src']]
+        pargs += ['--'] + (info['ctil_args'] if info.get('ctil_args') else list(cmd))
+        return pargs
+
     args = ['build', '--host', host]
-    if os.environ.get('LOCK_REMOTE_SRC'):
-        args += ['--src', os.environ['LOCK_REMOTE_SRC']]
-    if os.environ.get('LOCK_REMOTE_MACHINE'):
-        args += ['--machine', os.environ['LOCK_REMOTE_MACHINE']]
+    src = info.get('src') or os.environ.get('LOCK_REMOTE_SRC', '').strip()
+    if src:
+        args += ['--src', src]
+    mach = (info.get('machine') if info.get('offloadable') else '') or os.environ.get('LOCK_REMOTE_MACHINE', '').strip()
+    if mach:
+        args += ['--machine', mach]
     if os.environ.get('LOCK_REMOTE_NO_CONFIGURE'):
         args += ['--no-configure']
-    # Preserve exact shell command line
-    cmd_str = ' '.join(shlex.quote(x) for x in cmd)
-    args += ['--cmd', cmd_str]
+
+    kind = info.get('kind')
+    if kind == 'ctest' and info.get('ctest_regex'):
+        if src and os.path.isfile(os.path.join(src, 'tools', 'ci', 'run-tests.py')):
+            args += ['--cmd', 'python3 tools/ci/run-tests.py --build "$BUILD" -R %s' % shlex.quote(info['ctest_regex'])]
+        else:
+            args += ['--ctest-regex', info['ctest_regex']]
+    elif kind == 'ctil' and info.get('ctil_args'):
+        args += ['--target', 'ctil', '--cmd',
+                 '"$BUILD/tools/ctil/ctil" ' + ' '.join(shlex.quote(x) for x in info['ctil_args'])]
+    elif kind == 'ninja' and info.get('targets'):
+        for t in info['targets']:
+            args += ['--target', t]
+    elif kind == 'run-tests':
+        rewritten = []
+        skip = False
+        for tok in cmd:
+            if skip:
+                rewritten.append('"$BUILD"')
+                skip = False
+                continue
+            if tok == '--build':
+                rewritten.append('--build'); skip = True; continue
+            if tok.startswith('--build='):
+                rewritten.append('--build="$BUILD"'); continue
+            rewritten.append(shlex.quote(tok))
+        args += ['--cmd', ' '.join(rewritten)]
+    else:
+        args += ['--cmd', ' '.join(shlex.quote(x) for x in cmd)]
     return args
 
 
-def _try_spillover(cmd, use_portable):
-    """If local machine is saturated and a remote host is configured in shared-test hosts.json, run remotely.
-    Returns exit code (int) if spilled over, else None to proceed locally."""
+def evaluate_auto_route(cmd, use_portable, include_poco=None):
+    """Live parallel probe of local + LAN hosts (and Poco F8 for ctil) + optimal host decision.
+    Returns (chosen, reason, rows, cmd_info, elapsed_ms)."""
+    t0 = time.perf_counter()
+    info = classify_build_cmd(cmd) if cmd else {'offloadable': True, 'kind': 'probe', 'reason': 'route inspection'}
     line = _probe_local_line(use_portable)
-    if not local_build_saturated(line):
-        return None
+
     st = _load_shared_test()
     hfile = st.default_hosts_file()
-    if not os.path.isfile(hfile):
-        return None
-    try:
-        cfg = st.load_hosts(hfile)
-        remotes = [k for k, v in cfg['hosts'].items() if v.get('ssh')]
-        if not remotes:
-            return None
-    except Exception:
-        return None
-    print('lock.py: local machine busy (%s); spilling build over to LAN (--host auto)' % line,
-          file=sys.stderr, flush=True)
-    return st.main(_build_cmd_to_remote_args('auto', cmd))
+    ws_cfg, remotes = None, {}
+    if os.path.isfile(hfile):
+        try:
+            cfg = st.load_hosts(hfile)
+            for k, v in cfg['hosts'].items():
+                if v.get('ssh'):
+                    remotes[k] = v
+                elif ws_cfg is None:
+                    ws_cfg = v
+        except Exception:
+            pass
+
+    local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg)
+    if not info['offloadable'] or not remotes:
+        chosen, reason, rows = choose_optimal_host(local_row, [], info)
+        return chosen, reason, rows, info, (time.perf_counter() - t0) * 1000.0
+
+    ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
+    probed = st.probe_remote_hosts_cached(remotes, ttl=ttl, timeout=3.5)
+    min_free = float(os.environ.get('LOCK_REMOTE_MIN_FREE_MB', '2048'))
+    remote_rows = [score_remote_host(k, v, probed.get(k), min_free_mb=min_free) for k, v in remotes.items()]
+
+    want_poco = (info.get('kind') in ('ctil', 'probe')) if include_poco is None else include_poco
+    if want_poco:
+        poco_ent = st.probe_poco_cached(ttl=ttl)
+        if poco_ent.get('ok'):
+            remote_rows.append(score_remote_host('poco', {'cap': 8, 'speed': 1.1}, poco_ent, min_free_mb=512))
+
+    chosen, reason, rows = choose_optimal_host(local_row, remote_rows, info)
+    return chosen, reason, rows, info, (time.perf_counter() - t0) * 1000.0
+
+
+def format_route_table(chosen, reason, rows, elapsed_ms):
+    lines = ['%-8s %-13s %4s %5s %6s %5s %6s  %s' % ('HOST', 'OS', 'CAP', 'LOAD', 'FREE', 'SPD', 'SCORE', 'STATUS')]
+    for r in rows:
+        mark = '*' if r['name'] == chosen else ' '
+        lines.append('%s%-7s %-13s %4d %5.2f %6.2f %5.2f %6.2f  %s' % (
+            mark, r['name'], str(r.get('os', '?'))[:13], r['cap'], r['load'], r['free'],
+            r['speed'], r['score'], r['status']))
+    lines.append('decision: %s (%s; probed in %.0f ms)' % (chosen, reason, elapsed_ms))
+    return '\n'.join(lines)
 
 
 # ---------------------------------------------------------------- CLI dispatch
 
 def parse_global_flags(argv):
-    """Peel leading global flags (--remote[=HOST], --spillover, --portable) before the mode."""
-    remote = os.environ.get('LOCK_REMOTE', '').strip() or None
+    """Peel leading global flags (--local, --host HOST, --remote[=HOST], --spillover, --portable) before the mode.
+    Returns (target_host, spillover, portable, rest) where target_host is:
+      None (default: smart auto-route for build), 'local' (--local / LOCK_LOCAL=1),
+      'auto' (--remote), or '<name>' (--remote=HOST / --host HOST / LOCK_REMOTE=HOST)."""
+    target_host = os.environ.get('LOCK_REMOTE', '').strip() or None
+    if os.environ.get('LOCK_LOCAL', '').strip() in ('1', 'true', 'yes', 'on'):
+        target_host = 'local'
     spillover = os.environ.get('LOCK_SPILLOVER', '').strip() in ('1', 'true', 'yes', 'on')
     portable = (os.environ.get('LOCK_ENGINE', '').strip().lower() == 'python') or (sys.platform != 'linux')
     rest = list(argv)
     while rest:
         a = rest[0]
-        if a == '--remote':
-            remote = 'auto'
+        if a == '--local':
+            target_host = 'local'
+            rest.pop(0)
+        elif a == '--host':
+            if len(rest) < 2:
+                raise Refused('--host requires a machine name (local, auto, popola, devola, zero, poco)')
+            val = rest[1].strip()
+            target_host = None if val == 'auto' else val
+            rest = rest[2:]
+        elif a.startswith('--host='):
+            val = a.split('=', 1)[1].strip()
+            target_host = None if val in ('', 'auto') else val
+            rest.pop(0)
+        elif a == '--remote':
+            target_host = 'auto'
             rest.pop(0)
         elif a.startswith('--remote='):
-            remote = a.split('=', 1)[1].strip() or 'auto'
+            target_host = a.split('=', 1)[1].strip() or 'auto'
             rest.pop(0)
         elif a == '--spillover':
             spillover = True
@@ -885,14 +1257,14 @@ def parse_global_flags(argv):
             sys.exit(0)
         else:
             break
-    return remote, spillover, portable, rest
+    return target_host, spillover, portable, rest
 
 
 def main(argv=None):
     if argv is None:
         argv = sys.argv[1:]
     try:
-        remote, spillover, portable, rest = parse_global_flags(argv)
+        target_host, spillover, portable, rest = parse_global_flags(argv)
         if not rest:
             print(__doc__, file=sys.stderr)
             return 2
@@ -907,7 +1279,13 @@ def main(argv=None):
                 return st.main(['build'] + tail)
             return st.main([mode] + tail)
 
-        # 2. `play` convenience alias -> `gpu` with watched-game label prefix
+        # 2. Live host-scoring inspection (`lock.py route [CMD...]`)
+        if mode == 'route':
+            chosen, reason, rows, _, ms = evaluate_auto_route(tail, portable)
+            print(format_route_table(chosen, reason, rows, ms))
+            return 0
+
+        # 3. `play` convenience alias -> `gpu` with watched-game label prefix
         if mode == 'play':
             if not tail:
                 raise Refused('play requires a command')
@@ -916,16 +1294,25 @@ def main(argv=None):
                 os.environ['LOCK_LABEL'] = '%s: %s' % (watched, oneline(' '.join(tail), 70))
             mode = 'gpu'
 
-        # 3. Explicit --remote / LOCK_REMOTE offload for `build`
-        if remote and mode == 'build':
-            st = _load_shared_test()
-            return st.main(_build_cmd_to_remote_args(remote, tail))
-
-        # 4. Automatic LAN spill-over for `build` when --spillover / LOCK_SPILLOVER=1
-        if spillover and mode == 'build':
-            rc = _try_spillover(tail, portable)
-            if rc is not None:
-                return rc
+        # 4. Smart routing & explicit remote pin for `build`
+        if mode == 'build':
+            if not tail:
+                raise Refused('build requires a command')
+            if tail[0].startswith('-'):
+                raise Refused("build '%s': no option goes after the mode, the command comes first" % tail[0])
+            if target_host and target_host != 'local':
+                st = _load_shared_test()
+                return st.main(_build_cmd_to_remote_args(target_host, tail))
+            if target_host is None:
+                # Default smart auto-placement & automatic LAN spillover (unless --local / LOCK_LOCAL=1)
+                chosen, reason, rows, info, ms = evaluate_auto_route(tail, portable)
+                if chosen != 'local':
+                    print('lock.py: auto-routing %s to %s (%s; %.0f ms)' % (
+                        info.get('kind', 'build'), chosen, reason, ms), file=sys.stderr, flush=True)
+                    st = _load_shared_test()
+                    return st.main(_build_cmd_to_remote_args(chosen, tail, cmd_info=info))
+                if rows and rows[0].get('blocked') and not info.get('offloadable'):
+                    print('lock.py: local busy, staying local (%s)' % reason, file=sys.stderr, flush=True)
 
         # 5. On Linux (unless --portable / LOCK_ENGINE=python), delegate local lock modes to lock.sh
         #    so 100% of Linux /proc/locks, PSI stall watch, taskset CPU split, rerun/requeue work identically.

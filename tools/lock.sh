@@ -119,11 +119,12 @@ set -u
 if [ -z "${LOCK_FROM_PY:-}" ]; then
     _lp_go=0
     case "${1:-}" in
-        --remote|--remote=*|--spillover|--portable|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
+        --local|--host|--host=*|--remote|--remote=*|--spillover|--portable|route|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
     esac
     [ "${LOCK_ENGINE:-}" = python ] && _lp_go=1
     [ -n "${LOCK_REMOTE:-}" ] && [ "${1:-}" = build ] && _lp_go=1
     case "${LOCK_SPILLOVER:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
+    case "${LOCK_AUTO_ROUTE:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
     case "${OSTYPE:-}" in linux*) ;; *) [ "$(uname -s 2>/dev/null)" = Linux ] || _lp_go=1 ;; esac
     if [ "$_lp_go" = 1 ]; then
         _lp_dir=$(dirname -- "$0")
