@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""shared-test.py: one queue of xspe tests at one commit, run on every machine at once.
+"""shared-test.py: one queue of xspe tests at one commit, run on every machine at once,
+plus remote build/ctil offload, Poco F8 ARM64 ctil runner, and uncompressed LAN cache.
 
   shared-test.py SHA [NAME...] [--tests-from-file F | -R REGEX | --range A..B] [--hosts NAME,NAME...]
                  [--machine M] [--dry-run] [--timeout S] [--min-batch S] [--default-weight S] [--hosts-file F]
-                 [--no-wait] [--accept | --accept-into DIR]
+                 [--no-wait] [--accept | --accept-into DIR] [--lan-cache]
+  shared-test.py build [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--machine M]
+                 [--target T...] [--ctest-regex RE] [--cmd CMD...] [--prebuilt-ctil BIN]
+                 [--sync-search | --no-sync-search] [--sync-ctil] [--no-cache] [--timeout S]
+  shared-test.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH]
+                 [--ccache-dir DIR] [--ctil-dir DIR]... [--search-dir DIR]
+  shared-test.py cache-sync <host|all> [--push | --pull | --both] [--namespaces search,ctil]
+                 [--max-mb N] [--min-free-mb 2048] [--workers 8]
+  shared-test.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]
 
 SHA is any revision of xspe (a sha, origin/main, a PR's head); it is resolved in the workstation's clone and every
 machine checks out that exact commit (fetched from origin, GIT_TERMINAL_PROMPT=0). The selection is resolved here,
@@ -49,11 +58,23 @@ kill) stops a run as Ctrl-C does, its children too.
 
 Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run; 2 on a refused
 argument (named, with the value given); 3 when every test passed but a host failed (said in the report)."""
-import argparse, contextlib, fcntl, glob, hashlib, io, json, os, re, shlex, shutil, signal, statistics, subprocess, sys
-import tarfile, threading, time
+import argparse, concurrent.futures, contextlib, fcntl, glob, hashlib, http.client, http.server, io, json, os, re
+import shlex, shutil, signal, socket, statistics, struct, subprocess, sys, tarfile, tempfile, threading, time
+import urllib.parse
 import xml.etree.ElementTree as ET
 
-HERE = os.path.dirname(os.path.abspath(__file__))
+HERE = os.path.dirname(os.path.realpath(__file__))
+SUBCOMMANDS = ('cache-server', 'build', 'cache-sync', 'poco-ctil')
+SSH_FAST_OPTS = (
+    '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30',
+    '-o', 'ServerAliveCountMax=6', '-o', 'Compression=no',
+    '-o', 'Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com',
+)
+SYNC_EXCLUDES = (
+    '.git', 'build', 'build-*', 'out', '*.o', '*.a', '__pycache__', '.cache', 'ctil-cache', 'search-cache',
+)
+DEFAULT_POCO_SERIAL = 'cf8a5797'
+DEFAULT_MIN_FREE_MB = 2048
 POLL = 20          # seconds between two looks at a host with no room or nothing to take
 SLOT_FD = 213     # the fd of this run's slot lock, which its local batches inherit
 MAX_TRIES = 3      # a unit sent back this many times is reported not run
@@ -439,6 +460,7 @@ class Host:
         self.busy = 0.0
         self.procs = []
         self.nsh = 0
+        self.crsh_sock = None
 
     def use_slot(self, k):
         """this host's checkout and build tree for slot K"""
@@ -453,16 +475,31 @@ class Host:
     def sh(self, script, log=None, timeout=None):
         """run SCRIPT with sh here, or with ssh on the host; (exit status, stdout bytes). LOG takes the output when
         given (stdout then holds nothing)"""
-        cmd = ['sh', '-s'] if not self.ssh else [
-            'ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30',
-            '-o', 'ServerAliveCountMax=6', self.ssh, 'sh -s']
+        rsock = None
+        if not self.ssh:
+            cmd = ['sh', '-s']
+        else:
+            cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=30',
+                   '-o', 'ServerAliveCountMax=6', '-o', 'Compression=no']
+            if self.crsh_sock:
+                rsock = '/tmp/st-crsh-%d-%s-%d.sock' % (os.getpid(), self.name, self.nsh + 1)
+                cmd += ['-o', 'ExitOnForwardFailure=no', '-R', '%s:%s' % (rsock, self.crsh_sock)]
+            cmd += [self.ssh, 'sh -s']
         pgfile = None
         if self.ssh:
             # sshd starts the command in a session of its own: its process group, kept in PGFILE, is what
             # stop_all kills there, so a stopped run leaves no batch running on (or holding the tree of) the host
             self.nsh += 1
             pgfile = '/tmp/shared-test-%d-%s-%d.pgid' % (os.getpid(), self.name, self.nsh)
-            script = 'ps -o pgid= -p $$ > %s\n%s\nrm -f %s\n' % (pgfile, script.rstrip('\n'), pgfile)
+            env_crsh = ''
+            if rsock:
+                env_crsh = (
+                    'if [ -S %s ] && ccache --version 2>/dev/null | grep -q crsh-storage; then '
+                    'export CCACHE_REMOTE_STORAGE=crsh:%s CCACHE_NOCOMPRESS=1 CCACHE_NOHASHDIR=1; fi\n'
+                    % (shlex.quote(rsock), shlex.quote(rsock))
+                )
+            cleanup = 'rm -f %s %s\n' % (pgfile, shlex.quote(rsock) if rsock else '')
+            script = 'ps -o pgid= -p $$ > %s\n%s%s\n%s' % (pgfile, env_crsh, script.rstrip('\n'), cleanup)
         out = open(log, 'ab') if log else subprocess.PIPE
         try:
             keep = (SLOT_FD,) if not self.ssh and slot_fd_open() else ()
@@ -1193,7 +1230,34 @@ def report(run, path_txt, path_tsv, sha, started):
     return text, bool(bad), bool(run.errors)
 
 
+def default_hosts_file():
+    return os.environ.get('SHARED_TEST_HOSTS') or os.path.join(
+        os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config'),
+        'shared-test', 'hosts.json')
+
+
 def main(argv):
+    if argv and argv[0] in SUBCOMMANDS:
+        sub = argv[0]
+        signal.signal(signal.SIGTERM, interrupt)
+        try:
+            if sub == 'cache-server':
+                return cmd_cache_server(argv[1:])
+            if sub == 'build':
+                return cmd_build(argv[1:])
+            if sub == 'cache-sync':
+                return cmd_cache_sync(argv[1:])
+            if sub == 'poco-ctil':
+                return cmd_poco_ctil(argv[1:])
+        except Refused as e:
+            print('shared-test %s: refused: %s' % (sub, e), file=sys.stderr)
+            return 2
+        except HostError as e:
+            print('shared-test %s: host error: %s' % (sub, e), file=sys.stderr)
+            return 3
+        except KeyboardInterrupt:
+            print('shared-test %s: stopped' % sub, file=sys.stderr)
+            return 130
     ap = argparse.ArgumentParser(prog='shared-test.py', description=__doc__.split('\n\n')[0],
                                  formatter_class=argparse.RawDescriptionHelpFormatter,
                                  epilog='\n\n'.join(__doc__.split('\n\n')[1:]))
@@ -1203,9 +1267,7 @@ def main(argv):
     ap.add_argument('-R', dest='regex', help="the tests whose name matches (ctest's -R)")
     ap.add_argument('--range', help='the tests a commit range reaches (affected-tests.py); it ends at SHA')
     ap.add_argument('--hosts', help='the hosts to use, by name, comma separated (default: every one in the file)')
-    ap.add_argument('--hosts-file', default=os.environ.get('SHARED_TEST_HOSTS') or os.path.join(
-        os.environ.get('XDG_CONFIG_HOME') or os.path.join(os.path.expanduser('~'), '.config'),
-        'shared-test', 'hosts.json'))
+    ap.add_argument('--hosts-file', default=default_hosts_file())
     ap.add_argument('--machine', default='ps3', help="the trees' XSPE_MACHINE (default ps3)")
     ap.add_argument('--timeout', type=int, default=1800, help="each test's limit in seconds (run-tests.py's)")
     ap.add_argument('--min-batch', type=float, default=30.0, help='seconds of work a lane of a batch gets at least')
@@ -1217,8 +1279,11 @@ def main(argv):
                          "them into the caller's tree (--accept-into, else the git tree of the current folder)")
     ap.add_argument('--accept-into', metavar='DIR',
                     help='the xspe tree at SHA that takes the goldens (implies --accept)')
+    ap.add_argument('--lan-cache', action='store_true', default=bool(os.environ.get('SHARED_TEST_LAN_CACHE')),
+                    help='tunnel an uncompressed LAN ccache CRSH cache to remote hosts during this run')
     a = ap.parse_args(argv)
     hosts = []
+    lan_srv = None
     signal.signal(signal.SIGTERM, interrupt)  # timeout(1) and kill stop the run as Ctrl-C does: its children too
     try:
         given = [x for x in (a.file, a.regex, a.range) if x] + ([a.names] if a.names else [])
@@ -1322,6 +1387,17 @@ def main(argv):
 
         run = Run(a, hosts, [], sha, outdir, slots, accept)
         run.logdir = logdir
+        if a.lan_cache and not a.dry_run and any(h.ssh for h in hosts):
+            cdirs = default_cache_dirs(cfg)
+            lan_srv = CacheServer(
+                bind='127.0.0.1', port=0, ccache_dir=cdirs['ccache'],
+                ctil_dirs=cdirs['ctil'], search_dir=cdirs['search'],
+            )
+            lan_srv.start()
+            for h in hosts:
+                if h.ssh:
+                    h.crsh_sock = lan_srv.crsh_sock
+            say('lan-cache active: crsh=%s http=%s' % (lan_srv.crsh_sock, lan_srv.http_url))
         threads = []
         if not a.dry_run:  # the others prepare while this machine resolves the selection
             for h in hosts:
@@ -1449,14 +1525,22 @@ def main(argv):
                                  sha, started)
         print(text, end='')
         say('report: %s' % os.path.join(outdir, 'report.txt'))
+        if lan_srv is not None:
+            st_sum = lan_srv.store.summary()
+            lan_srv.stop()
+            say('lan-cache: %s' % st_sum)
         if run.stop:
             return 130
         return 1 if bad else 3 if herr else 0
     except Refused as e:
+        if lan_srv is not None:
+            lan_srv.stop()
         stop_all(hosts)
         print('shared-test: refused: %s' % e, file=sys.stderr)
         return 2
     except KeyboardInterrupt:
+        if lan_srv is not None:
+            lan_srv.stop()
         stop_all(hosts)
         print('shared-test: stopped', file=sys.stderr)
         return 130
@@ -1544,6 +1628,1440 @@ def stop_all(hosts):
                 except (OSError, subprocess.TimeoutExpired):
                     say('%s: could not stop its batch (process group in %s); look there' % (h.name, p.pgfile))
             p.kill()
+
+
+# ---------------------------------------------------------------- LAN cache, build offload & Poco F8 ctil
+
+_RE_CCACHE_REL = re.compile(r'^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$')
+_RE_CTIL_NAME = re.compile(r'^[0-9a-f]{64}\.(?:run|inputs)$')
+_RE_SEARCH_NAME = re.compile(r'^[0-9a-f]{64}\.lisp$')
+_SOCK_BUF = 1 << 20
+_STREAM_CHUNK = 1 << 18
+
+
+def extract_cmake_defines(configure):
+    """{VAR: VAL} parsed from cmake -DVAR=VAL or -DVAR:TYPE=VAL arguments"""
+    out = {}
+    for arg in configure or ():
+        if not arg.startswith('-D') or '=' not in arg:
+            continue
+        lhs, val = arg[2:].split('=', 1)
+        var = lhs.split(':', 1)[0]
+        out[var] = val
+    return out
+
+
+def override_cmake_define(configure, var, val):
+    """CONFIGURE with -DVAR=VAL replaced (or appended if absent)"""
+    out = []
+    replaced = False
+    prefix = '-D' + var
+    for arg in configure or ():
+        if arg.startswith(prefix) and (arg[len(prefix):len(prefix) + 1] in ('=', ':')):
+            if not replaced:
+                out.append('-D%s=%s' % (var, val))
+                replaced = True
+        else:
+            out.append(arg)
+    if not replaced:
+        out.append('-D%s=%s' % (var, val))
+    return out
+
+
+def safe_cache_relpath(rel, namespace):
+    """validate REL for NAMESPACE ('ccache', 'ctil', 'search'); return normalized relpath or None"""
+    if not rel or '\x00' in rel or '\\' in rel or rel.startswith('/'):
+        return None
+    parts = rel.split('/')
+    if any(p in ('', '.', '..') for p in parts):
+        return None
+    if namespace == 'ccache':
+        return rel if _RE_CCACHE_REL.match(rel) else None
+    if namespace == 'ctil':
+        return rel if len(parts) == 1 and _RE_CTIL_NAME.match(rel) else None
+    if namespace == 'search':
+        return rel if len(parts) == 1 and _RE_SEARCH_NAME.match(rel) else None
+    return None
+
+
+def default_cache_dirs(cfg=None):
+    """{ccache, ctil: [dirs...], search} derived from hosts.json's local ws host + ~/.cache/xspe fallbacks"""
+    ws_cfg = None
+    if cfg and isinstance(cfg.get('hosts'), dict):
+        for hcfg in cfg['hosts'].values():
+            if not hcfg.get('ssh'):
+                ws_cfg = hcfg
+                break
+    defs = extract_cmake_defines(ws_cfg.get('configure', []) if ws_cfg else [])
+    home_cache = os.path.join(os.path.expanduser('~'), '.cache', 'xspe')
+    ctil_dirs = []
+    if defs.get('XSPE_CTIL_CACHE'):
+        ctil_dirs.append(defs['XSPE_CTIL_CACHE'])
+    fallback_ctil = os.path.join(home_cache, 'ctil-cache')
+    if fallback_ctil not in ctil_dirs and os.path.isdir(fallback_ctil):
+        ctil_dirs.append(fallback_ctil)
+    if not ctil_dirs:
+        ctil_dirs.append(fallback_ctil)
+    search_dir = defs.get('XSPE_SEARCH_CACHE') or os.path.join(home_cache, 'search-cache')
+    base_root = os.path.dirname(ctil_dirs[0].rstrip('/')) if ctil_dirs else home_cache
+    ccache_dir = os.path.join(base_root, 'lan-ccache')
+    return {'ccache': ccache_dir, 'ctil': ctil_dirs, 'search': search_dir}
+
+
+def is_aarch64_elf(path):
+    """True when PATH is a readable 64-bit little-endian AArch64 ELF binary (e_machine == 183)"""
+    try:
+        with open(path, 'rb') as f:
+            hdr = f.read(20)
+        return len(hdr) >= 20 and hdr[:4] == b'\x7fELF' and hdr[4] == 2 and hdr[5] == 1 and struct.unpack('<H', hdr[18:20])[0] == 183
+    except OSError:
+        return False
+
+
+class CacheStore:
+    """Thread-safe content-addressed disk store shared by the HTTP/1.1 and CRSH v1 servers."""
+
+    def __init__(self, ccache_dir, ctil_dirs, search_dir):
+        self.ccache_dir = os.path.abspath(ccache_dir)
+        self.ctil_dirs = [os.path.abspath(d) for d in (ctil_dirs or [])]
+        self.search_dir = os.path.abspath(search_dir)
+        os.makedirs(self.ccache_dir, exist_ok=True)
+        if self.ctil_dirs:
+            os.makedirs(self.ctil_dirs[0], exist_ok=True)
+        os.makedirs(self.search_dir, exist_ok=True)
+        self.mu = threading.Lock()
+        self.started = time.time()
+        self.stats = {
+            'ccache_hits': 0, 'ccache_misses': 0, 'ccache_puts': 0, 'ccache_removes': 0,
+            'ctil_hits': 0, 'ctil_misses': 0, 'ctil_puts': 0,
+            'search_hits': 0, 'search_misses': 0, 'search_puts': 0,
+            'bytes_sent': 0, 'bytes_recv': 0,
+        }
+
+    def _inc(self, **kw):
+        with self.mu:
+            for k, v in kw.items():
+                self.stats[k] = self.stats.get(k, 0) + v
+
+    def _read_roots(self, ns):
+        if ns == 'ccache':
+            return [self.ccache_dir]
+        if ns == 'ctil':
+            return self.ctil_dirs
+        if ns == 'search':
+            return [self.search_dir]
+        return []
+
+    def _write_root(self, ns):
+        roots = self._read_roots(ns)
+        return roots[0] if roots else None
+
+    @staticmethod
+    def _confined(root, rel):
+        full = os.path.abspath(os.path.join(root, rel))
+        if full == root or not full.startswith(root + os.sep):
+            return None
+        return full
+
+    def lookup(self, ns, rel):
+        """return (path, size) or None; does not update hit/miss counters"""
+        rel = safe_cache_relpath(rel, ns)
+        if not rel:
+            return None
+        for root in self._read_roots(ns):
+            p = self._confined(root, rel)
+            if not p:
+                continue
+            try:
+                st = os.stat(p)
+                if os.path.isfile(p):
+                    return p, st.st_size
+            except OSError:
+                continue
+        return None
+
+    def get_bytes(self, ns, rel):
+        """return raw bytes or None; updates hit/miss/bytes_sent stats"""
+        found = self.lookup(ns, rel)
+        if not found:
+            self._inc(**{ns + '_misses': 1})
+            return None
+        p, _ = found
+        try:
+            with open(p, 'rb') as f:
+                data = f.read()
+        except OSError:
+            self._inc(**{ns + '_misses': 1})
+            return None
+        self._inc(**{ns + '_hits': 1, 'bytes_sent': len(data)})
+        return data
+
+    def put_bytes(self, ns, rel, data, overwrite=True):
+        """atomic write-then-rename; immutable entries (search, ctil .run) are never overwritten.
+        Returns 'created', 'updated', 'exists', or None on invalid relpath."""
+        rel = safe_cache_relpath(rel, ns)
+        if not rel:
+            return None
+        root = self._write_root(ns)
+        if not root:
+            return None
+        immutable = (ns == 'search') or (ns == 'ctil' and rel.endswith('.run'))
+        existing = self.lookup(ns, rel)
+        if existing is not None:
+            if immutable or not overwrite:
+                return 'exists'
+        dst = self._confined(root, rel)
+        if not dst:
+            return None
+        parent = os.path.dirname(dst)
+        os.makedirs(parent, exist_ok=True)
+        tmp = os.path.join(parent, '.tmp.%d.%d.%d' % (os.getpid(), threading.get_ident(), time.time_ns()))
+        try:
+            with open(tmp, 'wb') as f:
+                f.write(data)
+            if immutable or not overwrite:
+                try:
+                    os.link(tmp, dst)
+                    os.unlink(tmp)
+                    tmp = None
+                except FileExistsError:
+                    os.unlink(tmp)
+                    tmp = None
+                    return 'exists'
+                except OSError:
+                    # filesystems without hard links fall back to check + replace
+                    if os.path.exists(dst):
+                        os.unlink(tmp)
+                        tmp = None
+                        return 'exists'
+                    os.replace(tmp, dst)
+                    tmp = None
+            else:
+                os.replace(tmp, dst)
+                tmp = None
+        finally:
+            if tmp and os.path.exists(tmp):
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
+        self._inc(**{ns + '_puts': 1, 'bytes_recv': len(data)})
+        return 'updated' if existing is not None else 'created'
+
+    def remove(self, ns, rel):
+        rel = safe_cache_relpath(rel, ns)
+        if not rel or ns != 'ccache':
+            return False
+        dst = self._confined(self.ccache_dir, rel)
+        if not dst:
+            return False
+        try:
+            os.unlink(dst)
+            self._inc(ccache_removes=1)
+            return True
+        except FileNotFoundError:
+            return False
+
+    def index(self, ns, since=0.0, max_mb=0):
+        """[(name, size, mtime)] for NS ('search' or 'ctil'), newest first, optional since & max_mb cap"""
+        if ns not in ('search', 'ctil'):
+            return []
+        seen = {}
+        for root in self._read_roots(ns):
+            if not os.path.isdir(root):
+                continue
+            try:
+                with os.scandir(root) as it:
+                    for entry in it:
+                        name = entry.name
+                        if name in seen or not safe_cache_relpath(name, ns):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if since and st.st_mtime < since:
+                            continue
+                        seen[name] = (name, st.st_size, st.st_mtime)
+            except OSError:
+                continue
+        items = sorted(seen.values(), key=lambda x: (-x[2], x[0]))
+        if max_mb and max_mb > 0:
+            cap = int(max_mb * 1024 * 1024)
+            out, used = [], 0
+            for it in items:
+                if used + it[1] > cap and out:
+                    break
+                out.append(it)
+                used += it[1]
+            return out
+        return items
+
+    @staticmethod
+    def crsh_key_to_rel(key_bytes):
+        h = key_bytes.hex()
+        return ('%s/%s' % (h[:2], h[2:])) if len(h) > 2 else h
+
+    def snapshot(self):
+        with self.mu:
+            d = dict(self.stats)
+        d['uptime_s'] = round(time.time() - self.started, 2)
+        return d
+
+    def summary(self):
+        s = self.snapshot()
+        parts = []
+        if s['ccache_hits'] or s['ccache_misses'] or s['ccache_puts']:
+            parts.append('ccache %d hit / %d miss / %d put' % (s['ccache_hits'], s['ccache_misses'], s['ccache_puts']))
+        if s['search_hits'] or s['search_puts']:
+            parts.append('search %d sent / %d recv' % (s['search_hits'], s['search_puts']))
+        if s['ctil_hits'] or s['ctil_puts']:
+            parts.append('ctil %d sent / %d recv' % (s['ctil_hits'], s['ctil_puts']))
+        if s['bytes_sent'] or s['bytes_recv']:
+            parts.append('%.1f MB sent, %.1f MB recv' % (s['bytes_sent'] / 1e6, s['bytes_recv'] / 1e6))
+        return '; '.join(parts) or 'no cache traffic'
+
+
+class _FastHTTPServer(http.server.ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 128
+
+    def get_request(self):
+        sock, addr = super().get_request()
+        with contextlib.suppress(OSError):
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SOCK_BUF)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _SOCK_BUF)
+        return sock, addr
+
+
+def _make_cache_handler(store, meta_fn):
+    class CacheHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def _send_empty(self, code):
+            self.send_response(code)
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+        def _send_bytes(self, code, data, ctype='application/octet-stream'):
+            self.send_response(code)
+            self.send_header('Content-Type', ctype)
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            if data:
+                self.wfile.write(data)
+
+        def _parse_ns_rel(self):
+            u = urllib.parse.urlsplit(self.path)
+            p = u.path.lstrip('/')
+            if p == 'health':
+                return 'health', '', u.query
+            if '/' not in p:
+                return None, None, u.query
+            ns, rel = p.split('/', 1)
+            return ns, rel, u.query
+
+        def _handle_get(self, send_body):
+            ns, rel, query = self._parse_ns_rel()
+            if ns == 'health':
+                payload = json.dumps(meta_fn()).encode()
+                if send_body:
+                    self._send_bytes(200, payload, 'application/json')
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Type', 'application/json')
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                return
+            if ns == 'index':
+                qs = urllib.parse.parse_qs(query)
+                try:
+                    since = float(qs.get('since', ['0'])[0])
+                    max_mb = float(qs.get('max_mb', ['0'])[0])
+                except ValueError:
+                    self._send_empty(400)
+                    return
+                if rel not in ('search', 'ctil'):
+                    self._send_empty(404)
+                    return
+                lines = ['%s\t%d\t%.3f\n' % it for it in store.index(rel, since=since, max_mb=max_mb)]
+                payload = ''.join(lines).encode()
+                if send_body:
+                    self._send_bytes(200, payload, 'text/plain')
+                else:
+                    self.send_response(200)
+                    self.send_header('Content-Length', str(len(payload)))
+                    self.end_headers()
+                return
+            if ns not in ('ccache', 'ctil', 'search') or not safe_cache_relpath(rel, ns):
+                self._send_empty(400 if ns in ('ccache', 'ctil', 'search') else 404)
+                return
+            found = store.lookup(ns, rel)
+            if not found:
+                store._inc(**{ns + '_misses': 1})
+                self._send_empty(404)
+                return
+            path, size = found
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(size))
+            self.end_headers()
+            if send_body:
+                try:
+                    with open(path, 'rb') as f:
+                        while True:
+                            chunk = f.read(_STREAM_CHUNK)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
+                    store._inc(**{ns + '_hits': 1, 'bytes_sent': size})
+                except OSError:
+                    self.close_connection = True
+
+        def do_GET(self):
+            self._handle_get(True)
+
+        def do_HEAD(self):
+            self._handle_get(False)
+
+        def do_PUT(self):
+            ns, rel, _ = self._parse_ns_rel()
+            if ns not in ('ccache', 'ctil', 'search') or not safe_cache_relpath(rel, ns):
+                self._send_empty(400)
+                return
+            cl = self.headers.get('Content-Length')
+            if cl is None:
+                self._send_empty(411)
+                return
+            try:
+                length = int(cl)
+                if length < 0:
+                    raise ValueError
+            except ValueError:
+                self._send_empty(400)
+                return
+            buf = bytearray()
+            rem = length
+            while rem > 0:
+                chunk = self.rfile.read(min(rem, _STREAM_CHUNK))
+                if not chunk:
+                    self._send_empty(400)
+                    return
+                buf.extend(chunk)
+                rem -= len(chunk)
+            res = store.put_bytes(ns, rel, bytes(buf), overwrite=(ns == 'ccache'))
+            if res is None:
+                self._send_empty(400)
+            elif res == 'created':
+                self._send_empty(201)
+            else:
+                self._send_empty(200)
+
+        def do_DELETE(self):
+            ns, rel, _ = self._parse_ns_rel()
+            if ns != 'ccache' or not safe_cache_relpath(rel, 'ccache'):
+                self._send_empty(400 if ns == 'ccache' else 405)
+                return
+            self._send_empty(204 if store.remove('ccache', rel) else 404)
+
+    return CacheHandler
+
+
+def _recv_exact(conn, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            raise EOFError
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class CacheServer:
+    """Dual uncompressed LAN cache server:
+      1. HTTP/1.1 keep-alive (GET/HEAD/PUT/DELETE /ccache, /ctil, /search, /index, /health)
+      2. Native ccache 4.x CRSH v1 binary Unix-domain socket (crsh:/path/to/sock)
+    Both share the same atomic CacheStore. Refuses wildcard bind unless allow_any=True."""
+
+    def __init__(self, bind='127.0.0.1', port=0, ccache_dir=None, ctil_dirs=None, search_dir=None,
+                 crsh_sock=None, allow_any=False):
+        if bind in ('', '0.0.0.0', '::', '*') and not allow_any:
+            raise Refused('cache-server refuses wildcard bind %r without --allow-any (use 127.0.0.1 or a LAN IP)' % bind)
+        cdirs = default_cache_dirs(None)
+        self.store = CacheStore(
+            ccache_dir or cdirs['ccache'],
+            ctil_dirs if ctil_dirs is not None else cdirs['ctil'],
+            search_dir or cdirs['search'],
+        )
+        self.bind = bind
+        self.port = int(port)
+        self._own_sock_dir = None
+        if crsh_sock:
+            self.crsh_sock = os.path.abspath(crsh_sock)
+        else:
+            self._own_sock_dir = tempfile.mkdtemp(prefix='st-crsh-')
+            self.crsh_sock = os.path.join(self._own_sock_dir, 'crsh.sock')
+        self._http = None
+        self._http_thread = None
+        self._crsh = None
+        self._crsh_thread = None
+        self._stop = threading.Event()
+
+    @property
+    def http_url(self):
+        return 'http://%s:%d' % (self.bind, self.port)
+
+    def _meta(self):
+        d = self.store.snapshot()
+        d.update({'ok': True, 'bind': self.bind, 'port': self.port, 'http_url': self.http_url,
+                  'crsh_sock': self.crsh_sock})
+        return d
+
+    def _crsh_client(self, conn):
+        try:
+            with contextlib.suppress(OSError):
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, _SOCK_BUF)
+                conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, _SOCK_BUF)
+            # CRSH v1 greeting: protocol_ver=0x01, cap_len=1, cap=0x00 (get/put/remove)
+            conn.sendall(b'\x01\x01\x00')
+            while not self._stop.is_set():
+                op = conn.recv(1)
+                if not op:
+                    break
+                code = op[0]
+                if code == 0x00:  # GET
+                    klen = _recv_exact(conn, 1)[0]
+                    key = _recv_exact(conn, klen)
+                    rel = self.store.crsh_key_to_rel(key)
+                    val = self.store.get_bytes('ccache', rel)
+                    if val is None:
+                        conn.sendall(b'\x01')
+                    else:
+                        conn.sendall(b'\x00' + struct.pack('<Q', len(val)))
+                        conn.sendall(val)
+                elif code == 0x01:  # PUT
+                    klen = _recv_exact(conn, 1)[0]
+                    key = _recv_exact(conn, klen)
+                    flags = _recv_exact(conn, 1)[0]
+                    vlen = struct.unpack('<Q', _recv_exact(conn, 8))[0]
+                    val = _recv_exact(conn, vlen)
+                    rel = self.store.crsh_key_to_rel(key)
+                    res = self.store.put_bytes('ccache', rel, val, overwrite=bool(flags & 1))
+                    conn.sendall(b'\x00' if res in ('created', 'updated') else b'\x01')
+                elif code == 0x02:  # REMOVE
+                    klen = _recv_exact(conn, 1)[0]
+                    key = _recv_exact(conn, klen)
+                    rel = self.store.crsh_key_to_rel(key)
+                    conn.sendall(b'\x00' if self.store.remove('ccache', rel) else b'\x01')
+                elif code == 0x03:  # STOP (close this client connection gracefully)
+                    conn.sendall(b'\x00')
+                    break
+                else:
+                    msg = ('unknown CRSH opcode %d' % code).encode()
+                    conn.sendall(b'\x02' + bytes([len(msg)]) + msg)
+                    break
+        except (EOFError, OSError):
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                conn.close()
+
+    def _crsh_loop(self):
+        self._crsh.settimeout(0.25)
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._crsh.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._crsh_client, args=(conn,), daemon=True).start()
+
+    def start(self):
+        handler = _make_cache_handler(self.store, self._meta)
+        self._http = _FastHTTPServer((self.bind, self.port), handler)
+        self.port = self._http.server_address[1]
+        self._http_thread = threading.Thread(target=self._http.serve_forever, kwargs={'poll_interval': 0.25},
+                                             daemon=True)
+        self._http_thread.start()
+
+        os.makedirs(os.path.dirname(self.crsh_sock), exist_ok=True)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.crsh_sock)
+        self._crsh = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self._crsh.bind(self.crsh_sock)
+        os.chmod(self.crsh_sock, 0o600)
+        self._crsh.listen(128)
+        self._crsh_thread = threading.Thread(target=self._crsh_loop, daemon=True)
+        self._crsh_thread.start()
+        return self
+
+    def stop(self):
+        self._stop.set()
+        if self._http is not None:
+            with contextlib.suppress(Exception):
+                self._http.shutdown()
+                self._http.server_close()
+            self._http = None
+        if self._crsh is not None:
+            with contextlib.suppress(OSError):
+                self._crsh.close()
+            self._crsh = None
+        with contextlib.suppress(OSError):
+            os.unlink(self.crsh_sock)
+        if self._own_sock_dir:
+            shutil.rmtree(self._own_sock_dir, ignore_errors=True)
+            self._own_sock_dir = None
+
+    def __enter__(self):
+        return self.start()
+
+    def __exit__(self, *exc):
+        self.stop()
+
+
+# ---- remote offload probe, limits, source sync & HTTP cache sync helper
+
+OFFLOAD_PROBE = script('''
+L=/proc/loadavg
+if [ -r "$L" ]; then
+  read a b c r rest < "$L"
+  echo "load $a"
+  echo "run $(( ${r%/*} - 1 ))"
+  echo "mem_mb $(awk '/^MemTotal:/ {printf "%d", $2/1024}' /proc/meminfo)"
+  echo "os linux"
+else
+  echo "load $(sysctl -n vm.loadavg | awk '{print $2}')"
+  echo "run $(ps -AH -o stat= -o comm= | awk '$1 ~ /^R/ && $2 !~ /^idle/ && $2 != "ps" && $2 != "awk"' | wc -l)"
+  echo "mem_mb $(sysctl -n hw.physmem | awk '{printf "%d", $1/1048576}')"
+  echo "os $(uname -s | tr A-Z a-z)"
+fi
+echo "ncpu $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
+W=${OFFLOAD_WORK_DIR:-/}
+[ -d "$W" ] || W=/
+echo "free_mb $(df -Pm "$W" | awk 'NR==2 {print $4}')"
+command -v rsync >/dev/null 2>&1 && echo "has_rsync 1" || echo "has_rsync 0"
+ccache --version 2>/dev/null | grep -q crsh-storage && echo "has_crsh 1" || echo "has_crsh 0"
+''')
+
+
+def parse_offload_probe(text):
+    """parse OFFLOAD_PROBE output into {load, run, ncpu, mem_mb, free_mb, os, has_rsync, has_crsh}"""
+    out = {}
+    for line in text.splitlines():
+        p = line.split()
+        if len(p) != 2:
+            continue
+        k, v = p
+        if k in ('load', 'run', 'ncpu', 'mem_mb', 'free_mb'):
+            try:
+                out[k] = float(v) if k == 'load' else int(float(v))
+            except ValueError:
+                pass
+        elif k in ('has_rsync', 'has_crsh'):
+            out[k] = v == '1'
+        elif k == 'os':
+            out[k] = v
+    for k in ('load', 'run', 'ncpu'):
+        if k not in out:
+            raise HostError('offload probe missing %s: %r' % (k, text[-200:]))
+    out.setdefault('mem_mb', 8192)
+    out.setdefault('free_mb', 16384)
+    out.setdefault('os', 'linux')
+    out.setdefault('has_rsync', False)
+    out.setdefault('has_crsh', False)
+    return out
+
+
+def offload_limits(name, cfg, probe):
+    """safe per-host limits dict: {build_jobs, ctil_workers, ctest_jobs, remote_only_ccache, search_budget_mb}"""
+    cap = int(cfg.get('cap') or probe.get('ncpu') or 2)
+    ncpu = int(probe.get('ncpu') or cap)
+    cap = min(cap, ncpu)
+    mem_mb = int(probe.get('mem_mb', 8192))
+    free_mb = int(probe.get('free_mb', 16384))
+    low_ram = mem_mb <= 4500
+    low_disk = free_mb < 16384
+    build_jobs = int(cfg.get('build_jobs') or (min(cap, 3) if low_ram else min(cap, 6)))
+    ctil_workers = int(cfg.get('ctil_workers') or (min(cap, 2) if low_ram else min(cap, 4)))
+    ctest_jobs = int(cfg.get('ctest_jobs') or (min(cap, 2) if low_ram else min(cap, 4)))
+    remote_only = bool(cfg.get('remote_only_ccache', True))
+    search_budget_mb = int(cfg.get('search_budget_mb') or (256 if low_disk else 512))
+    return {
+        'build_jobs': max(1, build_jobs),
+        'ctil_workers': max(1, ctil_workers),
+        'ctest_jobs': max(1, ctest_jobs),
+        'remote_only_ccache': remote_only,
+        'search_budget_mb': search_budget_mb,
+    }
+
+
+def pick_offload_host(candidates, need_linux=False, min_free_mb=DEFAULT_MIN_FREE_MB):
+    """pick the best remote host from [(name, cfg, probe)] by (free_lanes * speed, free_mb).
+    Returns (name, cfg, probe) or raises HostError if none qualify."""
+    eligible = []
+    reasons = []
+    for name, cfg, probe in candidates:
+        if need_linux and probe.get('os') != 'linux':
+            reasons.append('%s: os=%s (need linux)' % (name, probe.get('os')))
+            continue
+        if probe.get('free_mb', 0) < min_free_mb:
+            reasons.append('%s: only %d MiB free (< %d MiB)' % (name, probe.get('free_mb', 0), min_free_mb))
+            continue
+        lanes = room_of(probe, int(cfg.get('cap') or probe['ncpu']))
+        score = lanes * float(cfg.get('speed', 1.0))
+        eligible.append((score, lanes, probe.get('free_mb', 0), name, cfg, probe))
+    if not eligible:
+        raise HostError('no eligible remote host (%s)' % ('; '.join(reasons) or 'none configured'))
+    eligible.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
+    _, _, _, name, cfg, probe = eligible[0]
+    return name, cfg, probe
+
+
+def probe_remote_host(name, cfg):
+    work_dir = os.path.dirname(cfg['repo'].rstrip('/'))
+    cmd = ['ssh', *SSH_FAST_OPTS, cfg['ssh'], 'OFFLOAD_WORK_DIR=%s sh -s' % shlex.quote(work_dir)]
+    r = subprocess.run(cmd, input=OFFLOAD_PROBE, capture_output=True, text=True, timeout=20)
+    if r.returncode != 0:
+        raise HostError('%s: ssh probe failed (%d): %s' % (name, r.returncode, r.stderr.strip()[-200:]))
+    return parse_offload_probe(r.stdout)
+
+
+def _list_source_files(src_dir):
+    """list relative file paths in SRC_DIR (tracked + untracked non-ignored if git repo, else walk minus excludes)"""
+    src_dir = os.path.abspath(src_dir)
+    if os.path.exists(os.path.join(src_dir, '.git')):
+        r = subprocess.run(['git', '-C', src_dir, 'ls-files', '-co', '--exclude-standard', '-z'],
+                           capture_output=True)
+        if r.returncode == 0:
+            files = []
+            for p in r.stdout.decode('utf-8', 'surrogateescape').split('\0'):
+                if not p:
+                    continue
+                full = os.path.join(src_dir, p)
+                if os.path.isfile(full) or os.path.islink(full):
+                    files.append(p)
+            return sorted(files)
+    files = []
+    for root, dirs, fnames in os.walk(src_dir):
+        dirs[:] = sorted(d for d in dirs if d not in ('.git', 'build', 'out', '__pycache__', '.cache',
+                                                       'ctil-cache', 'search-cache') and not d.startswith('build-'))
+        rel_root = os.path.relpath(root, src_dir)
+        for fn in sorted(fnames):
+            if fn.endswith(('.o', '.a')):
+                continue
+            rel = fn if rel_root == '.' else os.path.join(rel_root, fn)
+            files.append(rel)
+    return files
+
+
+def sync_source(src_dir, ssh_target, remote_src, has_rsync):
+    """uncompressed incremental source sync to REMOTE_SRC (rsync -a --no-compress on Linux,
+    incremental mtime/size-preserving tar stream over ssh on FreeBSD without rsync)"""
+    src_dir = os.path.abspath(src_dir)
+    if has_rsync:
+        ssh_cmd = 'ssh ' + ' '.join(shlex.quote(x) for x in SSH_FAST_OPTS)
+        cmd = ['rsync', '-a', '--delete', '--no-compress', '-e', ssh_cmd]
+        for pat in SYNC_EXCLUDES:
+            cmd += ['--exclude', pat]
+        cmd += [src_dir.rstrip('/') + '/', '%s:%s/' % (ssh_target, remote_src.rstrip('/'))]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            raise HostError('rsync to %s:%s failed (%d): %s' % (ssh_target, remote_src, r.returncode,
+                                                                 r.stderr.strip()[-300:]))
+        return {'method': 'rsync', 'sent': None, 'deleted': None}
+
+    # FreeBSD / no-rsync fast incremental sync: compare (size, int(mtime)) with remote manifest,
+    # then stream ONLY changed/new files via uncompressed tar + unlink deleted paths.
+    manifest_py = (
+        'import os, sys\n'
+        'root = sys.argv[1]\n'
+        'os.makedirs(root, exist_ok=True)\n'
+        'for r, ds, fs in os.walk(root):\n'
+        '    rr = os.path.relpath(r, root)\n'
+        '    for fn in fs:\n'
+        '        rel = fn if rr == "." else os.path.join(rr, fn)\n'
+        '        try:\n'
+        '            st = os.lstat(os.path.join(r, fn))\n'
+        '            sys.stdout.write("%s\\t%d\\t%d\\n" % (rel, st.st_size, int(st.st_mtime)))\n'
+        '        except OSError:\n'
+        '            pass\n'
+    )
+    r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target, 'python3', '-', remote_src],
+                       input=manifest_py, capture_output=True, text=True, timeout=120)
+    if r.returncode != 0:
+        raise HostError('remote manifest on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
+    remote_map = {}
+    for line in r.stdout.splitlines():
+        p = line.split('\t')
+        if len(p) == 3:
+            remote_map[p[0]] = (int(p[1]), int(p[2]))
+
+    local_files = _list_source_files(src_dir)
+    local_set = set(local_files)
+    to_send = []
+    for rel in local_files:
+        try:
+            st = os.lstat(os.path.join(src_dir, rel))
+        except OSError:
+            continue
+        if remote_map.get(rel) != (st.st_size, int(st.st_mtime)):
+            to_send.append(rel)
+    to_del = sorted(set(remote_map) - local_set)
+
+    if to_send:
+        recv_cmd = 'mkdir -p %s && tar -xf - -C %s' % (shlex.quote(remote_src), shlex.quote(remote_src))
+        p = subprocess.Popen(['ssh', *SSH_FAST_OPTS, ssh_target, recv_cmd],
+                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            with tarfile.open(fileobj=p.stdin, mode='w|') as tf:
+                for rel in to_send:
+                    tf.add(os.path.join(src_dir, rel), arcname=rel, recursive=False)
+            p.stdin.close()
+        except BrokenPipeError:
+            pass
+        _, err = p.communicate()
+        if p.returncode != 0:
+            raise HostError('tar sync to %s failed (%d): %s' % (ssh_target, p.returncode,
+                                                                 err.decode(errors='replace')[-300:]))
+    if to_del:
+        del_py = (
+            'import os, sys\n'
+            'root = sys.argv[1]\n'
+            'for line in sys.stdin:\n'
+            '    rel = line.rstrip("\\n")\n'
+            '    if not rel or rel.startswith("/") or ".." in rel.split("/"):\n'
+            '        continue\n'
+            '    p = os.path.join(root, rel)\n'
+            '    try: os.unlink(p)\n'
+            '    except OSError: pass\n'
+        )
+        r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target,
+                            'python3 -c %s %s' % (shlex.quote(del_py), shlex.quote(remote_src))],
+                           input='\n'.join(to_del) + '\n', capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise HostError('remote delete on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
+    return {'method': 'tar-inc', 'sent': len(to_send), 'deleted': len(to_del)}
+
+
+# Tiny self-contained remote HTTP/1.1 keep-alive parallel cache syncer (runs on Linux & FreeBSD stdlib python3)
+_REMOTE_HTTP_SYNC_PY = r'''
+import concurrent.futures, http.client, os, sys, threading, time
+
+mode, url_base, ns, local_dir, max_mb, min_free_mb, workers = (
+    sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4],
+    float(sys.argv[5]), float(sys.argv[6]), int(sys.argv[7]),
+)
+os.makedirs(local_dir, exist_ok=True)
+host_port = url_base.split("://", 1)[1].split("/", 1)[0]
+host, port_s = host_port.split(":")
+port = int(port_s)
+tls = threading.local()
+
+def conn():
+    c = getattr(tls, "c", None)
+    if c is None:
+        c = http.client.HTTPConnection(host, port, timeout=30)
+        tls.c = c
+    return c
+
+def reset_conn():
+    c = getattr(tls, "c", None)
+    if c is not None:
+        try: c.close()
+        except Exception: pass
+        tls.c = None
+
+def req(method, path, body=None):
+    for attempt in range(2):
+        try:
+            c = conn()
+            hdrs = {"Connection": "keep-alive"}
+            if body is not None:
+                hdrs["Content-Length"] = str(len(body))
+            c.request(method, path, body=body, headers=hdrs)
+            resp = c.getresponse()
+            data = resp.read()
+            return resp.status, data
+        except Exception:
+            reset_conn()
+            if attempt == 1:
+                raise
+
+def free_mb(path):
+    st = os.statvfs(path)
+    return (st.f_bavail * st.f_frsize) / (1024 * 1024)
+
+def get_remote_index(cap_mb):
+    q = ("?max_mb=%g" % cap_mb) if cap_mb > 0 else ""
+    st, data = req("GET", "/index/%s%s" % (ns, q))
+    if st != 200:
+        return {}
+    out = {}
+    for line in data.decode(errors="replace").splitlines():
+        p = line.split("\t")
+        if len(p) >= 2:
+            out[p[0]] = int(p[1])
+    return out
+
+t0 = time.time()
+pulled, pushed, b_pull, b_push = 0, 0, 0, 0
+
+if mode in ("pull", "both"):
+    fm = free_mb(local_dir)
+    if fm <= min_free_mb:
+        print("cache-sync %s pull: skipped (disk guard: %.0f MiB free <= %.0f MiB floor)" % (ns, fm, min_free_mb), flush=True)
+    else:
+        avail_bytes = int((fm - min_free_mb) * 1024 * 1024)
+        budget = min(avail_bytes, int(max_mb * 1024 * 1024)) if max_mb > 0 else avail_bytes
+        ridx = get_remote_index(max_mb)
+        existing = set(os.listdir(local_dir))
+        todo, planned = [], 0
+        for name, sz in ridx.items():
+            if name in existing:
+                continue
+            if planned + sz > budget:
+                continue
+            todo.append(name)
+            planned += sz
+        def fetch(name):
+            st, data = req("GET", "/%s/%s" % (ns, name))
+            if st != 200:
+                return 0
+            dst = os.path.join(local_dir, name)
+            tmp = os.path.join(local_dir, ".tmp.%d.%d" % (os.getpid(), threading.get_ident()))
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, dst)
+            return len(data)
+        if todo:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+                for n in ex.map(fetch, todo):
+                    if n:
+                        pulled += 1
+                        b_pull += n
+
+if mode in ("push", "both"):
+    ridx = get_remote_index(0)
+    todo = []
+    for name in os.listdir(local_dir):
+        if name.startswith(".") or name in ridx:
+            continue
+        p = os.path.join(local_dir, name)
+        if os.path.isfile(p):
+            todo.append(name)
+    def send(name):
+        p = os.path.join(local_dir, name)
+        try:
+            with open(p, "rb") as f:
+                data = f.read()
+        except OSError:
+            return 0
+        st, _ = req("PUT", "/%s/%s" % (ns, name), body=data)
+        return len(data) if st in (200, 201) else 0
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
+            for n in ex.map(send, todo):
+                if n:
+                    pushed += 1
+                    b_push += n
+
+dt = time.time() - t0
+print("cache-sync %s (%s): pulled %d (%.1f MB), pushed %d (%.1f MB) in %.2fs" % (
+    ns, mode, pulled, b_pull / 1e6, pushed, b_push / 1e6, dt), flush=True)
+'''
+
+
+def cmd_cache_server(argv):
+    ap = argparse.ArgumentParser(prog='shared-test.py cache-server',
+                                 description='Uncompressed LAN HTTP/1.1 + ccache CRSH v1 cache server')
+    ap.add_argument('--bind', default='127.0.0.1',
+                    help='bind address (default 127.0.0.1; use a LAN IP for direct LAN, never 0.0.0.0 unless --allow-any)')
+    ap.add_argument('--port', type=int, default=17842, help='HTTP/1.1 port (default 17842; 0 for ephemeral)')
+    ap.add_argument('--crsh-sock', help='Unix socket path for ccache 4.x CRSH remote storage')
+    ap.add_argument('--ccache-dir', help='directory for shared ccache objects')
+    ap.add_argument('--ctil-dir', action='append', dest='ctil_dirs',
+                    help='ctil-cache directory (repeatable; first is writable primary, rest are read-through)')
+    ap.add_argument('--search-dir', help='search-cache directory')
+    ap.add_argument('--hosts-file', default=default_hosts_file())
+    ap.add_argument('--allow-any', action='store_true', help='allow wildcard bind (0.0.0.0 / ::)')
+    a = ap.parse_args(argv)
+    cfg = load_hosts(a.hosts_file) if os.path.isfile(a.hosts_file) else None
+    cdirs = default_cache_dirs(cfg)
+    with CacheServer(
+        bind=a.bind, port=a.port,
+        ccache_dir=a.ccache_dir or cdirs['ccache'],
+        ctil_dirs=a.ctil_dirs or cdirs['ctil'],
+        search_dir=a.search_dir or cdirs['search'],
+        crsh_sock=a.crsh_sock,
+        allow_any=a.allow_any,
+    ) as srv:
+        say('cache-server listening: http=%s crsh=crsh:%s' % (srv.http_url, srv.crsh_sock))
+        say('  ccache: %s' % srv.store.ccache_dir)
+        say('  ctil:   %s' % ', '.join(srv.store.ctil_dirs))
+        say('  search: %s' % srv.store.search_dir)
+        try:
+            while True:
+                time.sleep(1)
+        except KeyboardInterrupt:
+            say('cache-server stopping: %s' % srv.store.summary())
+    return 0
+
+
+def cmd_cache_sync(argv):
+    ap = argparse.ArgumentParser(prog='shared-test.py cache-sync',
+                                 description='Sync content-addressed search/ctil caches with remote hosts over uncompressed HTTP/1.1')
+    ap.add_argument('target', help='host name from hosts.json, or "all"')
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--push', action='store_true', help='push PC -> remote only')
+    mode.add_argument('--pull', action='store_true', help='pull remote -> PC only')
+    mode.add_argument('--both', action='store_true', help='bidirectional sync (default)')
+    ap.add_argument('--namespaces', default='search',
+                    help='comma-separated cache namespaces to sync: search,ctil (default: search)')
+    ap.add_argument('--max-mb', type=float, default=256.0,
+                    help='max MiB to push per namespace per host (0: unlimited; default 256)')
+    ap.add_argument('--min-free-mb', type=float, default=float(DEFAULT_MIN_FREE_MB),
+                    help='never push past this free-space floor on remote host in MiB (default 2048)')
+    ap.add_argument('--workers', type=int, default=8, help='parallel HTTP/1.1 keep-alive workers (default 8)')
+    ap.add_argument('--hosts-file', default=default_hosts_file())
+    a = ap.parse_args(argv)
+    cfg = load_hosts(a.hosts_file)
+    allh = cfg['hosts']
+    remotes = [k for k, v in allh.items() if v.get('ssh')]
+    if a.target == 'all':
+        targets = remotes
+    elif a.target in allh and allh[a.target].get('ssh'):
+        targets = [a.target]
+    else:
+        raise Refused('host %r is not a remote host in %s (have: %s)' % (a.target, a.hosts_file, ', '.join(remotes)))
+    nss = [x.strip() for x in a.namespaces.split(',') if x.strip()]
+    bad_ns = [x for x in nss if x not in ('search', 'ctil')]
+    if bad_ns:
+        raise Refused('unknown cache namespace(s) %s (use search, ctil)' % ', '.join(bad_ns))
+    # Note: from the remote's perspective, PC --push means remote pulls, PC --pull means remote pushes!
+    rmode = 'pull' if a.push else 'push' if a.pull else 'both'
+    cdirs = default_cache_dirs(cfg)
+    rc_all = 0
+    with CacheServer(bind='127.0.0.1', port=0, ccache_dir=cdirs['ccache'],
+                     ctil_dirs=cdirs['ctil'], search_dir=cdirs['search']) as srv:
+        for name in targets:
+            hcfg = allh[name]
+            defs = extract_cmake_defines(hcfg.get('configure', []))
+            work_dir = os.path.dirname(hcfg['repo'].rstrip('/'))
+            for ns in nss:
+                rdir = defs.get('XSPE_SEARCH_CACHE' if ns == 'search' else 'XSPE_CTIL_CACHE') or os.path.join(
+                    work_dir, 'cache', ns)
+                cmd = [
+                    'ssh', *SSH_FAST_OPTS,
+                    '-o', 'ExitOnForwardFailure=yes',
+                    '-R', '127.0.0.1:%d:127.0.0.1:%d' % (srv.port, srv.port),
+                    hcfg['ssh'],
+                    'python3 - %s %s %s %s %g %g %d' % (
+                        shlex.quote(rmode), shlex.quote('http://127.0.0.1:%d' % srv.port),
+                        shlex.quote(ns), shlex.quote(rdir), a.max_mb, a.min_free_mb, a.workers),
+                ]
+                r = subprocess.run(cmd, input=_REMOTE_HTTP_SYNC_PY, capture_output=True, text=True, timeout=600)
+                if r.stdout.strip():
+                    for line in r.stdout.strip().splitlines():
+                        say('%s: %s' % (name, line))
+                if r.returncode != 0:
+                    say('%s: cache-sync %s failed (%d): %s' % (name, ns, r.returncode, r.stderr.strip()[-200:]))
+                    rc_all = 1
+        say('cache-sync totals: %s' % srv.store.summary())
+    return rc_all
+
+
+def _discover_arm64_ctil(explicit=None):
+    if explicit:
+        if not os.path.isfile(explicit):
+            raise Refused('--bin %s: no such file' % explicit)
+        if not is_aarch64_elf(explicit):
+            raise Refused('--bin %s: not an AArch64 ELF binary' % explicit)
+        return os.path.abspath(explicit)
+    # Check canonical standalone build first, then scan build/*{android,a64,arm64}*/tools/ctil/ctil
+    canonical = '/home/dravee/BuildDir/aogo-scarlet/build/xspe-ctil-arm64/tools/ctil/ctil'
+    if is_aarch64_elf(canonical):
+        return canonical
+    roots = [
+        '/home/dravee/BuildDir/aogo-scarlet/build',
+    ]
+    for root in roots:
+        if not os.path.isdir(root):
+            continue
+        for pat in ('*ctil-arm64*/tools/ctil/ctil', '*android*/tools/ctil/ctil', '*a64*/tools/ctil/ctil', '*arm64*/tools/ctil/ctil'):
+            for cand in sorted(glob.glob(os.path.join(root, pat))):
+                if is_aarch64_elf(cand):
+                    return cand
+    return None
+
+
+def cmd_poco_ctil(argv):
+    ap = argparse.ArgumentParser(prog='shared-test.py poco-ctil',
+                                 description='Run pure-Lisp ctil tasks natively on Poco F8 Pro (8 Oryon ARM64 cores)')
+    ap.add_argument('--serial', default=os.environ.get('POCO_SERIAL', DEFAULT_POCO_SERIAL),
+                    help='adb device serial (default %s)' % DEFAULT_POCO_SERIAL)
+    ap.add_argument('--bin', dest='ctil_bin', help='path to an ARM64 Android ctil ELF binary (else auto-discovered)')
+    ap.add_argument('--src', help='local directory to sync into /data/local/tmp/xspe-farm/src before running')
+    ap.add_argument('--workers', type=int, default=8, help='ctil --workers count on Poco F8 (default 8)')
+    ap.add_argument('--remote-dir', default='/data/local/tmp/xspe-farm', help='working dir on phone')
+    ap.add_argument('--timeout', type=int, default=1800, help='command timeout in seconds')
+    ap.add_argument('ctil_args', nargs=argparse.REMAINDER, help='arguments passed to ctil (prefix with --)')
+    a = ap.parse_args(argv)
+    ctil_args = list(a.ctil_args)
+    if ctil_args and ctil_args[0] == '--':
+        ctil_args = ctil_args[1:]
+    if not ctil_args:
+        raise Refused('pass ctil arguments after -- (e.g. shared-test.py poco-ctil -- --eval file.lisp)')
+
+    adb = ['adb', '-s', a.serial]
+    st = subprocess.run(adb + ['get-state'], capture_output=True, text=True, timeout=10)
+    if st.returncode != 0 or st.stdout.strip() != 'device':
+        raise HostError('adb device %s not ready: %s' % (a.serial, (st.stderr or st.stdout).strip()))
+
+    rdir = a.remote_dir.rstrip('/')
+    rbin = rdir + '/ctil'
+    subprocess.run(adb + ['shell', 'mkdir -p %s/src %s/cache' % (shlex.quote(rdir), shlex.quote(rdir))],
+                   check=True, timeout=15)
+
+    local_bin = _discover_arm64_ctil(a.ctil_bin)
+    if local_bin:
+        lsz = os.path.getsize(local_bin)
+        rsz = subprocess.run(adb + ['shell', 'stat -c %s ' + shlex.quote(rbin) + ' 2>/dev/null || echo 0'],
+                             capture_output=True, text=True, timeout=10).stdout.strip()
+        if rsz != str(lsz):
+            say('poco-ctil: pushing ARM64 ctil (%s, %.1f MB) -> %s' % (local_bin, lsz / 1e6, rbin))
+            subprocess.run(adb + ['push', local_bin, rbin], check=True, timeout=60)
+            subprocess.run(adb + ['shell', 'chmod 755 ' + shlex.quote(rbin)], check=True, timeout=10)
+    else:
+        chk = subprocess.run(adb + ['shell', '[ -x %s ] && echo ok' % shlex.quote(rbin)],
+                             capture_output=True, text=True, timeout=10)
+        if chk.stdout.strip() != 'ok':
+            raise Refused(
+                'no ARM64 ctil binary found locally or at %s on %s.\n'
+                'Build once with Android NDK (or pass --bin PATH):\n'
+                '  cmake -S <xspe> -B <build-arm64-ctil> -G Ninja '
+                '-DCMAKE_TOOLCHAIN_FILE=$HOME/Android/Sdk/ndk/30.0.16248370/build/cmake/android.toolchain.cmake '
+                '-DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-31 && ninja -C <build-arm64-ctil> ctil'
+                % (rbin, a.serial))
+
+    t0 = time.time()
+    if a.src:
+        src_abs = os.path.abspath(a.src)
+        if not os.path.isdir(src_abs):
+            raise Refused('--src %s: not a directory' % a.src)
+        say('poco-ctil: syncing %s -> %s/src' % (src_abs, rdir))
+        p = subprocess.Popen(adb + ['shell', 'tar -xf - -C ' + shlex.quote(rdir + '/src')],
+                             stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+        with tarfile.open(fileobj=p.stdin, mode='w|') as tf:
+            for rel in _list_source_files(src_abs):
+                tf.add(os.path.join(src_abs, rel), arcname=rel, recursive=False)
+        p.stdin.close()
+        _, err = p.communicate(timeout=180)
+        if p.returncode != 0:
+            raise HostError('adb tar sync failed: %s' % err.decode(errors='replace')[-200:])
+
+    # Add --workers unless caller already passed it
+    if not any(x == '--workers' or x.startswith('--workers=') for x in ctil_args):
+        ctil_args = ['--workers', str(a.workers)] + ctil_args
+    remote_cmd = 'cd %s/src && %s %s' % (shlex.quote(rdir), shlex.quote(rbin),
+                                         ' '.join(shlex.quote(x) for x in ctil_args))
+    say('poco-ctil (%s): %s' % (a.serial, ' '.join(ctil_args[:8])))
+    r = subprocess.run(adb + ['shell', remote_cmd], timeout=a.timeout)
+    say('poco-ctil: finished rc=%d in %.2fs' % (r.returncode, time.time() - t0))
+    return r.returncode
+
+
+def cmd_build(argv):
+    ap = argparse.ArgumentParser(prog='shared-test.py build',
+                                 description='Offload an xspe cmake/ninja/ctest or ctil command to a remote host with LAN cache')
+    ap.add_argument('--host', default='auto',
+                    help='target host: auto (default), popola, devola, zero, or poco')
+    ap.add_argument('--src', help='local xspe worktree to sync uncompressed (default: current git tree when no --sha)')
+    ap.add_argument('--sha', help='xspe commit SHA to check out in the remote host clone instead of syncing --src')
+    ap.add_argument('--machine', default='ps3', help='XSPE_MACHINE (default ps3)')
+    ap.add_argument('--target', action='append', dest='targets', default=[],
+                    help='ninja target(s) to build (repeatable)')
+    ap.add_argument('--ctest-regex', '-R', dest='ctest_regex', help='run ctest -R REGEX after building')
+    ap.add_argument('--cmd', help='custom shell command to run inside remote src (env: $SRC, $BUILD, $XSPE_PREBUILT_CTIL)')
+    ap.add_argument('--prebuilt-ctil', help='push a local x86-64 ctil binary to remote for pure-Lisp/CI runs (great for zero)')
+    ap.add_argument('--cmake-arg', action='append', dest='cmake_args', default=[],
+                    help='extra -D... cmake configure argument (repeatable)')
+    ap.add_argument('--reconfigure', action='store_true', help='force cmake reconfigure even if configure signature matches')
+    ap.add_argument('--no-configure', action='store_true', help='skip cmake configure (use with --cmd / --prebuilt-ctil)')
+    ap.add_argument('-j', '--jobs', type=int, help='override ninja build parallelism')
+    ap.add_argument('--ctil-workers', type=int, help='override XSPE_CTIL_WORKERS')
+    ap.add_argument('--no-cache', action='store_true', help='disable ephemeral LAN CRSH/HTTP cache tunnel')
+    ap.add_argument('--remote-only', dest='remote_only', action='store_true', default=None,
+                    help='force CCACHE_REMOTE_ONLY=1 (0 MB local ccache disk on remote host)')
+    ap.add_argument('--no-remote-only', dest='remote_only', action='store_false',
+                    help='allow remote host to also populate its local ccache')
+    ap.add_argument('--sync-search', dest='sync_search', action='store_true', default=True,
+                    help='sync XSPE_SEARCH_CACHE over HTTP/1.1 keep-alive before & after run (default: on)')
+    ap.add_argument('--no-sync-search', dest='sync_search', action='store_false',
+                    help='do not sync XSPE_SEARCH_CACHE')
+    ap.add_argument('--sync-ctil', action='store_true',
+                    help='push newly generated XSPE_CTIL_CACHE entries back to PC after run')
+    ap.add_argument('--cache-budget-mb', type=float, default=0.0,
+                    help='override max MiB pulled for search-cache (0: host default)')
+    ap.add_argument('--min-free-mb', type=float, default=float(DEFAULT_MIN_FREE_MB),
+                    help='disk free-space floor in MiB on remote host (default 2048)')
+    ap.add_argument('--poco-serial', default=DEFAULT_POCO_SERIAL, help='adb serial when --host poco')
+    ap.add_argument('--timeout', type=int, default=3600, help='overall remote command timeout in seconds')
+    ap.add_argument('--hosts-file', default=default_hosts_file())
+    a = ap.parse_args(argv)
+
+    if a.host == 'poco':
+        pargs = ['--serial', a.poco_serial, '--timeout', str(a.timeout)]
+        if a.src:
+            pargs += ['--src', a.src]
+        if a.prebuilt_ctil:
+            pargs += ['--bin', a.prebuilt_ctil]
+        if a.ctil_workers:
+            pargs += ['--workers', str(a.ctil_workers)]
+        cmd_tail = shlex.split(a.cmd) if a.cmd else []
+        pargs += ['--'] + cmd_tail
+        return cmd_poco_ctil(pargs)
+
+    cfg = load_hosts(a.hosts_file)
+    allh = cfg['hosts']
+    remotes = {k: v for k, v in allh.items() if v.get('ssh')}
+    if not remotes:
+        raise Refused('no remote ssh hosts in %s' % a.hosts_file)
+
+    if a.prebuilt_ctil and not os.path.isfile(a.prebuilt_ctil):
+        raise Refused('--prebuilt-ctil %s: no such file' % a.prebuilt_ctil)
+
+    # Resolve source mode (--sha vs --src)
+    src_dir = None
+    if not a.sha:
+        if a.src:
+            src_dir = os.path.abspath(a.src)
+            if not os.path.isdir(src_dir):
+                raise Refused('--src %s: not a directory' % a.src)
+        else:
+            r = subprocess.run(['git', 'rev-parse', '--show-toplevel'], capture_output=True, text=True)
+            if r.returncode != 0:
+                raise Refused('not inside a git tree: pass --src DIR or --sha SHA')
+            src_dir = r.stdout.strip()
+
+    # Probe target host(s)
+    t_all = time.time()
+    need_linux = bool(a.prebuilt_ctil)
+    if a.host == 'auto':
+        candidates = []
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(remotes)) as ex:
+            futs = {ex.submit(probe_remote_host, k, v): (k, v) for k, v in remotes.items()}
+            for f, (k, v) in futs.items():
+                try:
+                    candidates.append((k, v, f.result()))
+                except Exception as e:
+                    say('auto probe: skipping %s (%s)' % (k, e))
+        host_name, hcfg, probe = pick_offload_host(candidates, need_linux=need_linux, min_free_mb=a.min_free_mb)
+    else:
+        if a.host not in remotes:
+            raise Refused('--host %r is not a remote host in %s (have: %s, poco)' % (
+                a.host, a.hosts_file, ', '.join(sorted(remotes))))
+        host_name = a.host
+        hcfg = remotes[host_name]
+        probe = probe_remote_host(host_name, hcfg)
+
+    lim = offload_limits(host_name, hcfg, probe)
+    build_jobs = a.jobs or lim['build_jobs']
+    ctil_workers = a.ctil_workers or lim['ctil_workers']
+    ctest_jobs = lim['ctest_jobs']
+    remote_only = lim['remote_only_ccache'] if a.remote_only is None else a.remote_only
+    search_budget_mb = a.cache_budget_mb if a.cache_budget_mb > 0 else lim['search_budget_mb']
+
+    work_dir = os.path.dirname(hcfg['repo'].rstrip('/'))
+    remote_src = os.path.join(work_dir, 'offload-src-sha' if a.sha else 'offload-src')
+    remote_build = os.path.join(work_dir, 'offload-build-' + a.machine.replace('/', '-'))
+    remote_lock = os.path.join(work_dir, 'offload.lock')
+    rdefs = extract_cmake_defines(hcfg.get('configure', []))
+    remote_search_cache = rdefs.get('XSPE_SEARCH_CACHE') or os.path.join(work_dir, 'cache', 'search')
+    remote_ctil_cache = rdefs.get('XSPE_CTIL_CACHE') or os.path.join(work_dir, 'cache', 'ctil')
+
+    say('build on %s (%s, %dc, %d MiB RAM, %d MiB free): j=%d ctil_workers=%d crsh=%s rsync=%s' % (
+        host_name, probe['os'], probe['ncpu'], probe['mem_mb'], probe['free_mb'],
+        build_jobs, ctil_workers, 'yes' if probe['has_crsh'] else 'no', 'yes' if probe['has_rsync'] else 'no'))
+
+    # Step 1: Sync source (or checkout SHA) uncompressed
+    t_sync = time.time()
+    if src_dir:
+        sinfo = sync_source(src_dir, hcfg['ssh'], remote_src, probe['has_rsync'])
+        sync_s = time.time() - t_sync
+        detail = '' if sinfo['sent'] is None else ' (%d sent, %d deleted)' % (sinfo['sent'], sinfo['deleted'])
+        say('source synced to %s:%s via %s%s in %.2fs' % (host_name, remote_src, sinfo['method'], detail, sync_s))
+    else:
+        sync_s = 0.0
+
+    # Optional prebuilt x86-64 ctil push (uncompressed, skipped if identical size)
+    remote_prebuilt = ''
+    if a.prebuilt_ctil:
+        remote_prebuilt = os.path.join(work_dir, 'offload-bin', 'ctil')
+        lsz = os.path.getsize(a.prebuilt_ctil)
+        chk = subprocess.run(['ssh', *SSH_FAST_OPTS, hcfg['ssh'],
+                              'stat -c %%s %s 2>/dev/null || echo 0' % shlex.quote(remote_prebuilt)],
+                             capture_output=True, text=True, timeout=15)
+        if chk.stdout.strip() != str(lsz):
+            say('pushing prebuilt ctil (%s, %.1f MB) -> %s:%s' % (
+                a.prebuilt_ctil, lsz / 1e6, host_name, remote_prebuilt))
+            subprocess.run(['ssh', *SSH_FAST_OPTS, hcfg['ssh'],
+                            'mkdir -p %s && cat > %s.tmp && chmod 755 %s.tmp && mv %s.tmp %s' % (
+                                shlex.quote(os.path.dirname(remote_prebuilt)),
+                                shlex.quote(remote_prebuilt), shlex.quote(remote_prebuilt),
+                                shlex.quote(remote_prebuilt), shlex.quote(remote_prebuilt))],
+                           input=open(a.prebuilt_ctil, 'rb').read(), check=True, timeout=60)
+
+    # Step 2: Build remote shell command & configure arguments
+    cfg_args = override_cmake_define(list(hcfg.get('configure', [])), 'XSPE_CTIL_WORKERS', str(ctil_workers))
+    cfg_args = ['-G', 'Ninja', '-DXSPE_MACHINE=' + a.machine, '-DXSPE_ENABLE_TESTING=ON'] + cfg_args + list(a.cmake_args)
+    cfg_sig = hashlib.sha256('\0'.join(cfg_args).encode()).hexdigest()
+
+    user_cmd = (a.cmd or '').strip()
+    if not user_cmd and not a.targets and not a.ctest_regex:
+        a.targets = ['ctil']
+
+    cdirs = default_cache_dirs(cfg)
+    bid = 'shared-build-%d-%s' % (os.getpid(), host_name)
+    what_desc = ' '.join(a.targets) or (('-R ' + a.ctest_regex) if a.ctest_regex else user_cmd[:60])
+    board('open', bid, host=host_name, needs='%d CPUs' % build_jobs, what='shared-build on %s: %s' % (host_name, what_desc))
+
+    srv_cm = contextlib.nullcontext(None) if a.no_cache else CacheServer(
+        bind='127.0.0.1', port=0, ccache_dir=cdirs['ccache'], ctil_dirs=cdirs['ctil'], search_dir=cdirs['search'])
+
+    t_run = time.time()
+    rc = 1
+    try:
+        with srv_cm as srv:
+            ssh_cmd = ['ssh', *SSH_FAST_OPTS]
+            rsock = ''
+            http_url = ''
+            if srv is not None:
+                http_url = 'http://127.0.0.1:%d' % srv.port
+                ssh_cmd += ['-o', 'ExitOnForwardFailure=yes',
+                            '-R', '127.0.0.1:%d:127.0.0.1:%d' % (srv.port, srv.port)]
+                if probe['has_crsh']:
+                    rsock = '/tmp/st-crsh-%d-%s.sock' % (os.getpid(), host_name)
+                    ssh_cmd += ['-R', '%s:%s' % (rsock, srv.crsh_sock)]
+            ssh_cmd += [hcfg['ssh'], 'sh -s']
+
+            q = shlex.quote
+            nice_pref = 'nice -n %d %s' % (int(hcfg.get('nice', 0)),
+                                           ('taskset -c %s ' % q(hcfg['pin'])) if hcfg.get('pin') else '')
+            lines = [
+                'set -u',
+                'WORK=%s SRC=%s BUILD=%s LOCK=%s' % (q(work_dir), q(remote_src), q(remote_build), q(remote_lock)),
+                'export WORK SRC BUILD',
+                'mkdir -p "$WORK" "$WORK/cache/ccache-meta" %s %s' % (q(remote_search_cache), q(remote_ctil_cache)),
+                'RSOCK=%s' % q(rsock),
+                'cleanup() { [ -n "$RSOCK" ] && rm -f "$RSOCK"; }',
+                'trap cleanup EXIT',
+                # Per-host exclusive offload lock (flock on Linux, portable fcntl.flock on FreeBSD)
+                'exec 9>>"$LOCK"',
+                'if command -v flock >/dev/null 2>&1; then',
+                '  flock -n 9 || { echo "== waiting for offload lock on %s ($LOCK)" >&2; flock 9; }' % host_name,
+                'else',
+                '  python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"',
+                'fi',
+            ]
+            if a.sha:
+                lines += [
+                    'R=%s SHA=%s' % (q(hcfg['repo']), q(a.sha)),
+                    'if ! git -C "$R" cat-file -e "$SHA^{commit}" 2>/dev/null; then git -C "$R" fetch -q origin "$SHA" 9>&-; fi',
+                    'if [ -e "$SRC/.git" ]; then git -C "$SRC" checkout -q --detach "$SHA" 9>&-; '
+                    'else rm -rf "$SRC" && git -C "$R" worktree prune 9>&- && git -C "$R" worktree add -q --detach "$SRC" "$SHA" 9>&-; fi',
+                ]
+            if rsock:
+                lines += [
+                    'if [ -S "$RSOCK" ]; then',
+                    '  export CCACHE_REMOTE_STORAGE="crsh:$RSOCK"',
+                    '  export CCACHE_NOCOMPRESS=1',
+                    '  export CCACHE_NOHASHDIR=1',
+                    '  export CCACHE_DIR="$WORK/cache/ccache-meta"',
+                    '  %s' % ('export CCACHE_REMOTE_ONLY=1' if remote_only else 'unset CCACHE_REMOTE_ONLY'),
+                    'fi',
+                ]
+            if remote_prebuilt:
+                lines += [
+                    'export XSPE_PREBUILT_CTIL=%s' % q(remote_prebuilt),
+                    'export PATH="%s:$PATH"' % os.path.dirname(remote_prebuilt),
+                ]
+            lines.append('export XSPE_SEARCH_CACHE=%s XSPE_CTIL_CACHE=%s' % (q(remote_search_cache), q(remote_ctil_cache)))
+            lines.append('export XSPE_CTIL_WORKERS=%d' % ctil_workers)
+
+            # Pull search-cache before build/test (parallel HTTP/1.1 keep-alive with disk guard)
+            if srv is not None and a.sync_search:
+                lines.append('python3 -c %s pull %s search %s %g %g 8 || true' % (
+                    q(_REMOTE_HTTP_SYNC_PY), q(http_url), q(remote_search_cache), search_budget_mb, a.min_free_mb))
+
+            lines.append('RC=0')
+            if not a.no_configure:
+                args_str = ' '.join(q(x) for x in cfg_args)
+                lines += [
+                    'SIG=%s' % q(cfg_sig),
+                    'CUR=$(cat "$BUILD/.offload-cfg.sha256" 2>/dev/null || true)',
+                    'if %s || [ ! -f "$BUILD/build.ninja" ] || [ "$CUR" != "$SIG" ]; then' % (
+                        'true' if a.reconfigure else 'false'),
+                    '  echo "== cmake -S $SRC -B $BUILD"',
+                    '  if %scmake -S "$SRC" -B "$BUILD" %s; then' % (nice_pref, args_str),
+                    '    printf "%s\\n" "$SIG" > "$BUILD/.offload-cfg.sha256"',
+                    '  else RC=$?; fi',
+                    'fi',
+                ]
+            if a.targets:
+                tstr = ' '.join(q(t) for t in a.targets)
+                lines += [
+                    'if [ "$RC" = 0 ]; then',
+                    '  echo "== ninja -C $BUILD -j %d %s"' % (build_jobs, tstr),
+                    '  %sninja -C "$BUILD" -j %d %s || RC=$?' % (nice_pref, build_jobs, tstr),
+                    'fi',
+                ]
+            if a.ctest_regex:
+                lines += [
+                    'if [ "$RC" = 0 ]; then',
+                    '  echo "== ctest --test-dir $BUILD -j %d -R %s"' % (ctest_jobs, a.ctest_regex),
+                    '  env -u DISPLAY -u WAYLAND_DISPLAY %sctest --test-dir "$BUILD" --output-on-failure -j %d -R %s || RC=$?' % (
+                        nice_pref, ctest_jobs, q(a.ctest_regex)),
+                    'fi',
+                ]
+            if user_cmd:
+                lines += [
+                    'if [ "$RC" = 0 ]; then',
+                    '  echo "== cmd: %s"' % user_cmd.replace('\\', '\\\\').replace('"', '\\"').replace('$', '\\$'),
+                    '  (cd "$SRC" && %ssh -c %s) || RC=$?' % (nice_pref, q(user_cmd)),
+                    'fi',
+                ]
+
+            # Push newly produced search (and optionally ctil) entries back to PC
+            if srv is not None and a.sync_search:
+                lines.append('python3 -c %s push %s search %s 0 %g 8 || true' % (
+                    q(_REMOTE_HTTP_SYNC_PY), q(http_url), q(remote_search_cache), a.min_free_mb))
+            if srv is not None and a.sync_ctil:
+                lines.append('python3 -c %s push %s ctil %s 0 %g 8 || true' % (
+                    q(_REMOTE_HTTP_SYNC_PY), q(http_url), q(remote_ctil_cache), a.min_free_mb))
+
+            lines.append('exit "$RC"')
+            rscript = script('\n'.join(lines))
+            p = subprocess.Popen(ssh_cmd, stdin=subprocess.PIPE)
+            try:
+                p.communicate(rscript.encode(), timeout=a.timeout)
+                rc = p.returncode
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.communicate()
+                raise HostError('%s: build timed out after %ds' % (host_name, a.timeout))
+            if srv is not None:
+                say('cache (%s): %s' % (host_name, srv.store.summary()))
+    finally:
+        board('done', bid, host=host_name, rc=rc)
+
+    run_s = time.time() - t_run
+    tot_s = time.time() - t_all
+    say('build on %s finished: rc=%d (sync %.2fs, run %.2fs, total %.2fs)' % (host_name, rc, sync_s, run_s, tot_s))
+    return rc
 
 
 if __name__ == '__main__':

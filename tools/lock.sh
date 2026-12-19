@@ -114,6 +114,25 @@
 # exit status is the command's. A TERM, INT or HUP to a measure, gpu, gpu-shared or gpu-measure lock.sh whose command
 # runs goes on to the command, and the locks stay held until it ends.
 set -u
+# Cross-platform & unified LAN offload hook: delegate non-Linux OSes (FreeBSD, macOS, Windows),
+# LOCK_ENGINE=python, remote/spillover offload, play alias, and shared-test subcommands to lock.py.
+if [ -z "${LOCK_FROM_PY:-}" ]; then
+    _lp_go=0
+    case "${1:-}" in
+        --remote|--remote=*|--spillover|--portable|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
+    esac
+    [ "${LOCK_ENGINE:-}" = python ] && _lp_go=1
+    [ -n "${LOCK_REMOTE:-}" ] && [ "${1:-}" = build ] && _lp_go=1
+    case "${LOCK_SPILLOVER:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
+    case "${OSTYPE:-}" in linux*) ;; *) [ "$(uname -s 2>/dev/null)" = Linux ] || _lp_go=1 ;; esac
+    if [ "$_lp_go" = 1 ]; then
+        _lp_dir=$(dirname -- "$0")
+        [ -f "$_lp_dir/lock.py" ] || _lp_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")
+        if [ -f "$_lp_dir/lock.py" ]; then
+            exec python3 "$_lp_dir/lock.py" "$@"
+        fi
+    fi
+fi
 LOCKDIR=${CLAUDE_LOCK_DIR:-$HOME/.local/state/claude-locks}
 PROC_LOCKS=${LOCK_PROC_LOCKS:-/proc/locks} # the gate test gives a file of its own
 CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCKDIR/who P=$LOCKDIR/prio PRIOS=$LOCKDIR/priorities NOTES=$LOCKDIR/notices

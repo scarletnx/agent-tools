@@ -364,6 +364,7 @@ out=$(cat "$T/a.out" "$T/b.out")
 check "two runs at once take the two slots, each with its own trees" 'has "slot 1 of 2" "$out" && has "slot 2 of 2" "$out" && [ -d "$T/area/st2-src" ] && [ -d "$T/area/st2-src-s2" ] && [ -d "$T/area/build/st2-ps3" ] && [ -d "$T/area/build/st2-ps3-s2" ]'
 out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
 check "--no-wait refuses when every slot is taken, saying who holds them and since when" '[ $rc = 2 ] && has "all 2 slots are taken" "$out" && has "pid $pa AO55-a in wa: " "$out" && has "pid $pb in wb: " "$out" && has "1 test, since " "$out" && has "--no-wait refuses" "$out"'
+rm -f "$T/c.out"
 (cd "$T/wc" && exec $ST HEAD freq1) > "$T/c.out" 2>&1 & pc=$!
 wait_for "$T/c.out" "waiting, 1st in line" 1
 out=$(cat "$T/c.out")
@@ -379,6 +380,7 @@ check "the line is empty once it is served" '[ -z "$(ls "$T/archive2/.queue")" ]
 (cd "$T/wa" && FAKE_HOLD=p2 exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
 (cd "$T/wb" && FAKE_HOLD=p2 exec $ST HEAD good2) > "$T/b.out" 2>&1 & pb=$!
 wait_for "$F/holding" "p2 " 2
+rm -f "$T/c.out"
 (cd "$T/wc" && exec $ST HEAD freq1) > "$T/c.out" 2>&1 & pc=$!
 wait_for "$T/c.out" "waiting, 1st in line" 1
 cp "$T/hosts2.json" "$T/hosts2.keep"
@@ -396,13 +398,13 @@ out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
 check "a one-run version holding ARCHIVE/.lock keeps slot 1's trees: the run takes slot 2" '[ $rc = 0 ] && has "slot 2 of 2" "$out"'
 kill $pold; wait $pold 2>/dev/null
 
-(FAKE_HOLD=p2 exec python3 -I $TOOLS/shared-test.py HEAD good1 --hosts far) > "$T/d.out" 2>&1 & pd=$!
-wait_for "$F/holding" "p2 " 1
+(FAKE_HOLD=p2b exec python3 -I $TOOLS/shared-test.py HEAD good1 --hosts far) > "$T/d.out" 2>&1 & pd=$!
+wait_for "$F/holding" "p2b " 1
 out=$($FT HEAD good1 good2 --dry-run 2>&1) rc=$?
 check "the lanes a run holds on a host come off the other runs' room there, said" '[ $rc = 0 ] && grep -qE "far: speed 0.90, .*2 lanes held by other runs \(slot [12]: 2\)" <<<"$out"'
 out=$($FT HEAD good1 good2 2>&1) rc=$?
 check "... so with its cap held, a host takes nothing of the other run" '[ $rc = 0 ] && grep -qE "^ +far +ready +0 batches" <<<"$out" && has "2 pass" "$out"'
-touch "$F/release-p2"
+touch "$F/release-p2b"
 wait $pd; rd=$?
 check "... and the run that held it ends well" '[ $rd = 0 ] && grep -qE "^ +far +ready +1 batches" "$T/d.out"'
 
@@ -432,5 +434,176 @@ check "--accept from a folder in no git tree is refused" '[ $rc = 2 ] && has "is
 sed 's/"slots": 2/"slots": 0/' "$T/hosts2.json" > "$T/hosts0.json"
 out=$(python3 -I $TOOLS/shared-test.py HEAD good1 --hosts-file "$T/hosts0.json" 2>&1) rc=$?
 check "a slot count below 1 is refused, named" '[ $rc = 2 ] && has "\"slots\" 0 is no whole number of 1 or more" "$out"'
+
+# ---- LAN cache (HTTP/1.1 + CRSH v1), offload helpers & subcommand refusals
+out=$(python3 -I - "$TOOLS/shared-test.py" "$T" <<'PY' 2>&1
+import http.client, importlib.util, json, os, shutil, socket, struct, subprocess, sys, tempfile
+spec = importlib.util.spec_from_file_location('st', sys.argv[1])
+st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
+tmp = sys.argv[2]
+bad = []
+def ok(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond: bad.append(name)
+
+# cmake define helpers
+defs = st.extract_cmake_defines(['-DXSPE_CTIL_WORKERS=8', '-DXSPE_SEARCH_CACHE:PATH=/a/b', '-G', 'Ninja'])
+ok('extract_cmake_defines parses -DVAR=VAL and -DVAR:TYPE=VAL',
+   defs == {'XSPE_CTIL_WORKERS': '8', 'XSPE_SEARCH_CACHE': '/a/b'})
+ov = st.override_cmake_define(['-DXSPE_CTIL_WORKERS=8', '-DFOO=1'], 'XSPE_CTIL_WORKERS', '4')
+ok('override_cmake_define replaces existing define', ov == ['-DXSPE_CTIL_WORKERS=4', '-DFOO=1'])
+ov2 = st.override_cmake_define(['-DFOO=1'], 'XSPE_CTIL_WORKERS', '2')
+ok('override_cmake_define appends missing define', ov2 == ['-DFOO=1', '-DXSPE_CTIL_WORKERS=2'])
+
+# safe_cache_relpath strict validation
+h64 = 'a' * 64
+ok('safe_cache_relpath accepts valid ccache/ctil/search keys',
+   st.safe_cache_relpath('ab/cdef0123-45R', 'ccache') == 'ab/cdef0123-45R'
+   and st.safe_cache_relpath(h64 + '.run', 'ctil') == h64 + '.run'
+   and st.safe_cache_relpath(h64 + '.inputs', 'ctil') == h64 + '.inputs'
+   and st.safe_cache_relpath(h64 + '.lisp', 'search') == h64 + '.lisp')
+ok('safe_cache_relpath rejects traversal, bad chars, and wrong extensions',
+   st.safe_cache_relpath('../etc/passwd', 'ccache') is None
+   and st.safe_cache_relpath('/abs/path', 'ccache') is None
+   and st.safe_cache_relpath('a\\b', 'ccache') is None
+   and st.safe_cache_relpath('short.run', 'ctil') is None
+   and st.safe_cache_relpath(h64 + '.exe', 'ctil') is None
+   and st.safe_cache_relpath(h64 + '.run', 'search') is None)
+
+# AArch64 ELF detection
+elf_a64 = os.path.join(tmp, 'fake-a64.elf')
+elf_x86 = os.path.join(tmp, 'fake-x86.elf')
+open(elf_a64, 'wb').write(b'\x7fELF\x02\x01\x01' + b'\x00' * 11 + struct.pack('<H', 183))
+open(elf_x86, 'wb').write(b'\x7fELF\x02\x01\x01' + b'\x00' * 11 + struct.pack('<H', 62))
+ok('is_aarch64_elf distinguishes aarch64 from x86-64',
+   st.is_aarch64_elf(elf_a64) and not st.is_aarch64_elf(elf_x86))
+
+# offload probe, per-host safe limits & auto host selection
+pr_pop = st.parse_offload_probe('load 0.5\nrun 0\nncpu 4\nmem_mb 3800\nfree_mb 7800\nos linux\nhas_rsync 1\nhas_crsh 1\n')
+pr_dev = st.parse_offload_probe('load 1.0\nrun 1\nncpu 8\nmem_mb 16000\nfree_mb 80000\nos freebsd\nhas_rsync 0\nhas_crsh 0\n')
+pr_low = st.parse_offload_probe('load 0.0\nrun 0\nncpu 8\nmem_mb 16000\nfree_mb 512\nos linux\nhas_rsync 1\nhas_crsh 1\n')
+lim_pop = st.offload_limits('popola', {'cap': 4}, pr_pop)
+lim_dev = st.offload_limits('devola', {'cap': 8}, pr_dev)
+ok('offload_limits caps low-RAM/low-disk popola and high-RAM devola safely',
+   lim_pop['build_jobs'] == 3 and lim_pop['ctil_workers'] == 2 and lim_pop['remote_only_ccache']
+   and lim_pop['search_budget_mb'] == 256
+   and lim_dev['build_jobs'] == 6 and lim_dev['ctil_workers'] == 4 and lim_dev['search_budget_mb'] == 512)
+cands = [
+    ('popola', {'cap': 4, 'speed': 0.5}, pr_pop),
+    ('devola', {'cap': 8, 'speed': 0.9}, pr_dev),
+    ('full', {'cap': 8, 'speed': 1.0}, pr_low),
+]
+picked, _, _ = st.pick_offload_host(cands, need_linux=False, min_free_mb=2048)
+ok('pick_offload_host skips low-disk host and picks highest free_lanes*speed', picked == 'devola')
+picked_lin, _, _ = st.pick_offload_host(cands, need_linux=True, min_free_mb=2048)
+ok('pick_offload_host respects need_linux=True', picked_lin == 'popola')
+
+# CacheServer refuses wildcard bind without allow_any
+try:
+    st.CacheServer(bind='0.0.0.0', port=0, ccache_dir=os.path.join(tmp, 'cc0'),
+                   ctil_dirs=[os.path.join(tmp, 'ct0')], search_dir=os.path.join(tmp, 'sr0'))
+    ok('CacheServer refuses 0.0.0.0 without allow_any', False)
+except st.Refused:
+    ok('CacheServer refuses 0.0.0.0 without allow_any', True)
+
+# CacheServer HTTP/1.1 keep-alive + CRSH v1 binary socket end-to-end
+croot = os.path.join(tmp, 'lan-cache-test')
+ct1, ct2 = os.path.join(croot, 'ctil1'), os.path.join(croot, 'ctil2')
+os.makedirs(ct2, exist_ok=True)
+open(os.path.join(ct2, h64 + '.run'), 'wb').write(b'fallback-ctil-bytes')
+with st.CacheServer(bind='127.0.0.1', port=0, ccache_dir=os.path.join(croot, 'ccache'),
+                    ctil_dirs=[ct1, ct2], search_dir=os.path.join(croot, 'search')) as srv:
+    conn = http.client.HTTPConnection('127.0.0.1', srv.port, timeout=5)
+    # 1. HTTP /ccache PUT/GET/HEAD/DELETE
+    conn.request('GET', '/ccache/ab/key1')
+    r = conn.getresponse(); r.read()
+    miss_ok = (r.status == 404)
+    conn.request('PUT', '/ccache/ab/key1', body=b'obj-v1', headers={'Content-Length': '6'})
+    r = conn.getresponse(); r.read()
+    put_ok = (r.status == 201)
+    conn.request('GET', '/ccache/ab/key1')
+    r = conn.getresponse(); b1 = r.read()
+    get_ok = (r.status == 200 and b1 == b'obj-v1')
+    conn.request('DELETE', '/ccache/ab/key1')
+    r = conn.getresponse(); r.read()
+    del_ok = (r.status == 204)
+    ok('CacheServer HTTP/1.1 keep-alive GET/PUT/DELETE on /ccache', miss_ok and put_ok and get_ok and del_ok)
+
+    # 2. HTTP /search immutable no-overwrite + /index/search
+    skey = 'b' * 64 + '.lisp'
+    conn.request('PUT', '/search/' + skey, body=b'(plan 1)', headers={'Content-Length': '8'})
+    r = conn.getresponse(); r.read(); st1 = r.status
+    conn.request('PUT', '/search/' + skey, body=b'(evil 2)', headers={'Content-Length': '8'})
+    r = conn.getresponse(); r.read(); st2 = r.status
+    conn.request('GET', '/search/' + skey)
+    r = conn.getresponse(); sb = r.read()
+    conn.request('GET', '/index/search')
+    r = conn.getresponse(); idx = r.read().decode()
+    ok('CacheServer /search is immutable (no overwrite) and listed in /index/search',
+       st1 == 201 and st2 == 200 and sb == b'(plan 1)' and skey in idx)
+
+    # 3. HTTP /ctil read-through across fallback dir + traversal 400
+    conn.request('GET', '/ctil/' + h64 + '.run')
+    r = conn.getresponse(); cb = r.read()
+    conn.request('GET', '/ccache/../secret')
+    r = conn.getresponse(); r.read(); bad_st = r.status
+    conn.request('GET', '/health')
+    r = conn.getresponse(); health = json.loads(r.read().decode())
+    ok('CacheServer /ctil read-through, traversal rejected (400), /health stats',
+       cb == b'fallback-ctil-bytes' and bad_st == 400 and health['ok'] and health['ctil_hits'] == 1)
+    conn.close()
+
+    # 4. CRSH v1 binary Unix socket protocol (GET/PUT/overwrite/REMOVE/STOP)
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(srv.crsh_sock)
+    greet = s.recv(3)
+    k = b'\xde\xad\xbe\xef'
+    s.sendall(b'\x00' + bytes([len(k)]) + k)  # GET miss
+    g0 = s.recv(1)
+    s.sendall(b'\x01' + bytes([len(k)]) + k + b'\x00' + struct.pack('<Q', 5) + b'hello')  # PUT
+    p0 = s.recv(1)
+    s.sendall(b'\x01' + bytes([len(k)]) + k + b'\x00' + struct.pack('<Q', 5) + b'other')  # PUT no-overwrite -> noop
+    p1 = s.recv(1)
+    s.sendall(b'\x00' + bytes([len(k)]) + k)  # GET hit
+    gh = s.recv(1)
+    gl = struct.unpack('<Q', s.recv(8))[0]
+    gv = s.recv(gl)
+    s.sendall(b'\x02' + bytes([len(k)]) + k)  # REMOVE
+    rm0 = s.recv(1)
+    s.sendall(b'\x03')  # STOP
+    st0 = s.recv(1)
+    s.close()
+    ok('CacheServer CRSH v1 binary protocol (greeting, GET, PUT, no-overwrite, REMOVE, STOP)',
+       greet == b'\x01\x01\x00' and g0 == b'\x01' and p0 == b'\x00' and p1 == b'\x01'
+       and gh == b'\x00' and gv == b'hello' and rm0 == b'\x00' and st0 == b'\x00')
+
+    # 5. Live ccache 4.x CRSH hit test when ccache with crsh-storage + a C compiler are installed
+    cc = shutil.which('ccache')
+    compiler = shutil.which('clang') or shutil.which('cc')
+    if cc and compiler and 'crsh-storage' in subprocess.run([cc, '--version'], capture_output=True, text=True).stdout:
+        csrc = os.path.join(croot, 'sample.c'); cobj = os.path.join(croot, 'sample.o')
+        open(csrc, 'w').write('int add1(int x) { return x + 1; }\n')
+        cenv = dict(os.environ, CCACHE_DIR=os.path.join(croot, 'local-cc'),
+                    CCACHE_REMOTE_STORAGE='crsh:' + srv.crsh_sock, CCACHE_REMOTE_ONLY='1', CCACHE_NOCOMPRESS='1')
+        before_hits = srv.store.snapshot()['ccache_hits']
+        r1 = subprocess.run([cc, compiler, '-c', csrc, '-o', cobj], env=cenv, capture_output=True)
+        os.unlink(cobj)
+        r2 = subprocess.run([cc, compiler, '-c', csrc, '-o', cobj], env=cenv, capture_output=True)
+        after = srv.store.snapshot()
+        ok('live ccache 4.x CRSH remote compile hit over Unix socket',
+           r1.returncode == 0 and r2.returncode == 0 and after['ccache_hits'] > before_hits and after['ccache_puts'] >= 2)
+
+sys.exit(1 if bad else 0)
+PY
+)
+echo "$out"
+grep -q "^FAIL " <<<"$out" && fail=1
+
+out=$(python3 -I $TOOLS/shared-test.py build --host nope --hosts-file "$T/hosts2.json" --src "$T" 2>&1) rc=$?
+check "build with unknown host is refused, named" '[ $rc = 2 ] && has "--host '\''nope'\'' is not a remote host" "$out"'
+out=$(python3 -I $TOOLS/shared-test.py cache-sync nope --hosts-file "$T/hosts2.json" 2>&1) rc=$?
+check "cache-sync with unknown host is refused, named" '[ $rc = 2 ] && has "host '\''nope'\'' is not a remote host" "$out"'
+out=$(python3 -I $TOOLS/shared-test.py poco-ctil 2>&1) rc=$?
+check "poco-ctil with no args is refused" '[ $rc = 2 ] && has "pass ctil arguments after --" "$out"'
 
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }
