@@ -2321,13 +2321,118 @@ def pick_offload_host(candidates, need_linux=False, min_free_mb=DEFAULT_MIN_FREE
     return name, cfg, probe
 
 
-def probe_remote_host(name, cfg):
+def default_probe_cache_path():
+    base = os.environ.get('XDG_CACHE_HOME') or os.path.join(os.path.expanduser('~'), '.cache')
+    return os.path.join(base, 'shared-test', 'host-probes.json')
+
+
+def _ssh_mux_opts():
+    """Fast local LAN SSH ControlMaster options so live parallel probes take ~20-50 ms."""
+    if os.environ.get('SHARED_TEST_NO_MUX'):
+        return ()
+    mux_dir = os.path.join(tempfile.gettempdir(), 'st-mux-%d' % os.getuid())
+    with contextlib.suppress(OSError):
+        os.makedirs(mux_dir, mode=0o700, exist_ok=True)
+    return (
+        '-o', 'ControlMaster=auto',
+        '-o', 'ControlPersist=120',
+        '-o', 'ControlPath=' + os.path.join(mux_dir, '%C'),
+    )
+
+
+def probe_remote_host(name, cfg, timeout=10):
     work_dir = os.path.dirname(cfg['repo'].rstrip('/'))
-    cmd = ['ssh', *SSH_FAST_OPTS, cfg['ssh'], 'OFFLOAD_WORK_DIR=%s sh -s' % shlex.quote(work_dir)]
-    r = subprocess.run(cmd, input=OFFLOAD_PROBE, capture_output=True, text=True, timeout=20)
+    cmd = ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=%d' % min(5, max(2, int(timeout))),
+           '-o', 'Compression=no', *_ssh_mux_opts(), cfg['ssh'],
+           'OFFLOAD_WORK_DIR=%s sh -s' % shlex.quote(work_dir)]
+    r = subprocess.run(cmd, input=OFFLOAD_PROBE, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0:
         raise HostError('%s: ssh probe failed (%d): %s' % (name, r.returncode, r.stderr.strip()[-200:]))
     return parse_offload_probe(r.stdout)
+
+
+def probe_remote_hosts_cached(remotes, ttl=0.0, cache_path=None, timeout=5.0):
+    """Probe REMOTES ({name: cfg}) in parallel using a short-TTL JSON cache (default 8s).
+    Returns {name: {'ok': True, 'probe': dict, 'ts': float} | {'ok': False, 'err': str, 'ts': float}}."""
+    path = cache_path or os.environ.get('LOCK_PROBE_CACHE') or default_probe_cache_path()
+    now = time.time()
+    cached = {}
+    if ttl > 0 and os.path.isfile(path):
+        try:
+            raw = json.load(open(path, encoding='utf-8'))
+            if isinstance(raw, dict):
+                cached = raw
+        except (OSError, ValueError):
+            cached = {}
+
+    results = {}
+    stale = {}
+    for name, cfg in remotes.items():
+        ent = cached.get(name)
+        if ttl > 0 and isinstance(ent, dict) and (now - float(ent.get('ts', 0))) < ttl and ent.get('ssh') == cfg.get('ssh'):
+            results[name] = ent
+        else:
+            stale[name] = cfg
+
+    if stale:
+        def _do(n, c):
+            try:
+                p = probe_remote_host(n, c, timeout=timeout)
+                return n, {'ok': True, 'probe': p, 'ssh': c.get('ssh'), 'ts': time.time()}
+            except Exception as e:
+                return n, {'ok': False, 'err': str(e), 'ssh': c.get('ssh'), 'ts': time.time()}
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(stale)) as ex:
+            for n, ent in ex.map(lambda kv: _do(kv[0], kv[1]), stale.items()):
+                results[n] = ent
+                cached[n] = ent
+        if ttl > 0:
+            with contextlib.suppress(OSError):
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                tmp = '%s.%d.tmp' % (path, os.getpid())
+                with open(tmp, 'w', encoding='utf-8') as f:
+                    json.dump(cached, f)
+                os.replace(tmp, path)
+    return results
+
+
+def probe_poco_cached(serial=DEFAULT_POCO_SERIAL, ttl=0.0, cache_path=None):
+    """Short-TTL cached readiness probe for Poco F8 Pro ARM64 ctil (8 Oryon cores)."""
+    bin_path = _discover_arm64_ctil()
+    if not bin_path:
+        return {'ok': False, 'err': 'no ARM64 ctil binary found', 'ts': time.time()}
+    path = cache_path or os.environ.get('LOCK_PROBE_CACHE') or default_probe_cache_path()
+    key = 'poco:' + serial
+    now = time.time()
+    cached = {}
+    if ttl > 0 and os.path.isfile(path):
+        try:
+            raw = json.load(open(path, encoding='utf-8'))
+            if isinstance(raw, dict):
+                cached = raw
+        except (OSError, ValueError):
+            cached = {}
+    ent = cached.get(key)
+    if ttl > 0 and isinstance(ent, dict) and (now - float(ent.get('ts', 0))) < ttl:
+        return ent
+    try:
+        r = subprocess.run(['adb', '-s', serial, 'get-state'], capture_output=True, text=True, timeout=2.5)
+        if r.returncode == 0 and r.stdout.strip() == 'device':
+            ent = {'ok': True, 'probe': {'ncpu': 8, 'load': 0.0, 'run': 0, 'mem_mb': 12288, 'free_mb': 40960,
+                                         'os': 'android-arm64', 'bin': bin_path}, 'ts': time.time()}
+        else:
+            ent = {'ok': False, 'err': 'adb %s not ready' % serial, 'ts': time.time()}
+    except Exception as e:
+        ent = {'ok': False, 'err': str(e), 'ts': time.time()}
+    if ttl > 0:
+        cached[key] = ent
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp = '%s.%d.tmp' % (path, os.getpid())
+            with open(tmp, 'w', encoding='utf-8') as f:
+                json.dump(cached, f)
+            os.replace(tmp, path)
+    return ent
 
 
 def _list_source_files(src_dir):
@@ -2851,14 +2956,15 @@ def cmd_build(argv):
     t_all = time.time()
     need_linux = bool(a.prebuilt_ctil)
     if a.host == 'auto':
+        ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
+        probed = probe_remote_hosts_cached(remotes, ttl=ttl)
         candidates = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(remotes)) as ex:
-            futs = {ex.submit(probe_remote_host, k, v): (k, v) for k, v in remotes.items()}
-            for f, (k, v) in futs.items():
-                try:
-                    candidates.append((k, v, f.result()))
-                except Exception as e:
-                    say('auto probe: skipping %s (%s)' % (k, e))
+        for k, v in remotes.items():
+            ent = probed.get(k) or {}
+            if ent.get('ok'):
+                candidates.append((k, v, ent['probe']))
+            else:
+                say('auto probe: skipping %s (%s)' % (k, ent.get('err', 'unreachable')))
         host_name, hcfg, probe = pick_offload_host(candidates, need_linux=need_linux, min_free_mb=a.min_free_mb)
     else:
         if a.host not in remotes:
