@@ -13,10 +13,11 @@ export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
     LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT \
-    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE
+    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE \
+    LOCK_MEASURE_REQUEUE_AFTER LOCK_MEASURE_REQUEUE_QUEUE LOCK_MEASURE_REQUEUE_UTIL LOCK_MEASURE_CPU_BUSY
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
-export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0
+export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0 LOCK_MEASURE_REQUEUE_AFTER=0
 # The CPU gate and the stall watch only in their own cases: the machine's running processes are not the cases'
 export LOCK_RUNNABLE_MAX=0 LOCK_STALL_WINDOW=0
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
@@ -2232,13 +2233,63 @@ case_multiline_line() { # a multiline command (e.g. bash -c $'...\n...') stays a
     go ml; wait
 }
 
+case_measure_requeue() { # automatic measure-starvation / underutilized-holder requeue
+    local out rc bpid
+    out=$(LOCK_MEASURE_REQUEUE_AFTER=bad lk build true 2>&1); rc=$?
+    check "measure_requeue: invalid LOCK_MEASURE_REQUEUE_AFTER refused (exit 2)" \
+        "[ $rc = 2 ] && grep -q \"LOCK_MEASURE_REQUEUE_AFTER='bad'\" <<<\"\$out\""
+
+    # (a) Slow shared build runs; measure arrives with LOCK_MEASURE_REQUEUE_AFTER=1 and 2 yielding builds (plus low CPU busy)
+    #     -> measure automatically requeues the shared holder, finishes immediately, then holder restarts cleanly (rc=0)
+    LOCK_LABEL="slow-build" lk build sh -c "
+        n=\$(cat '$T/runs' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/runs'
+        touch '$T/b.run'\$n
+        if [ \$n = 1 ]; then sleep 20; fi
+        $(stamp b.done)
+    " > "$T/b.out" 2>&1 & bpid=$!
+    wait_for "[ -e '$T/b.run1' ]"
+    LOAD_MAX=1000 LOCK_LABEL="quick-meas" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=2 LOCK_MEASURE_REQUEUE_UTIL=60 LOCK_MEASURE_CPU_BUSY=1.0 \
+        lk measure sh -c "$(stamp m.ran)" > "$T/m.out" 2>&1 & mpid=$!
+    wait_for "[ \$(inkernel cpu waits WRITE) = 1 ]"
+    LOCK_LABEL="queued-1" lk build true & q1=$!
+    LOCK_LABEL="queued-2" lk build true & q2=$!
+    wait "$mpid"; mrc=$?
+    wait "$bpid"; brc=$?
+    wait "$q1" "$q2"
+    check "measure_requeue: measure requeued holder and ran immediately (mrc=$mrc, brc=$brc)" \
+        "[ $mrc = 0 ] && [ $brc = 0 ] && [ -e '$T/b.run2' ] && before m.ran b.done"
+    check "measure_requeue: logged clear requeue notice on stderr" \
+        "grep -q 'requeuing shared holder pid ' '$T/m.out'"
+
+    # (b) Urgent holder (coordinator-build) is NEVER requeued by measure
+    LOCK_LABEL="coordinator-build" LOCK_PRIORITY=urgent lk build sh -c "$(hold_until urg)" > "$T/u.out" 2>&1 & upid=$!
+    wait_for "[ -e '$T/urg' ]"
+    LOAD_MAX=1000 LOCK_LABEL="meas-vs-urg" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lk measure sh -c "$(stamp m2.ran)" > "$T/m2.out" 2>&1 & m2pid=$!
+    sleep 2.2
+    check "measure_requeue: urgent holder is never requeued" "[ ! -e '$T/m2.ran' ] && ! grep -q 'requeuing shared holder' '$T/m2.out'"
+    go urg; wait "$upid" "$m2pid"
+
+    # (c) Holder already requeued twice is NEVER requeued a 3rd time
+    LOCK_LABEL="requeued-twice" lk build sh -c "$(hold_until rt)" > "$T/rt.out" 2>&1 & rtpid=$!
+    wait_for "[ -e '$T/rt' ]"
+    local sf rpid s_rt
+    for sf in "$T"/prio/*.slot; do rpid=${sf##*/}; rpid=${rpid%%.*}; s_rt=$(awk '{print $3}' "$sf" 2>/dev/null); break; done
+    echo "$s_rt 2" > "$T/prio/$rpid.requeues"
+    LOAD_MAX=1000 LOCK_LABEL="meas-vs-rt" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lk measure sh -c "$(stamp m3.ran)" > "$T/m3.out" 2>&1 & m3pid=$!
+    sleep 2.2
+    check "measure_requeue: holder already requeued twice is never requeued" "[ ! -e '$T/m3.ran' ] && ! grep -q 'requeuing shared holder' '$T/m3.out'"
+    go rt; wait "$rtpid" "$m3pid"
+}
+
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt stage age option gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age option gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

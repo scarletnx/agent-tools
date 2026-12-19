@@ -103,6 +103,12 @@
 # queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
 # one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
 # getconf's (the gate test's)
+# LOCK_MEASURE_REQUEUE_AFTER (seconds, default 90, 0 off), LOCK_MEASURE_REQUEUE_QUEUE (builds yielding, default 2, 0 off),
+# LOCK_MEASURE_REQUEUE_UTIL (percent of CPUs busy threshold, default 60, 0 off): while an exclusive measure or gpu-measure
+# waits past LOCK_MEASURE_REQUEUE_AFTER for shared holders to drain AND either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield
+# behind it OR total CPUs busy stay under LOCK_MEASURE_REQUEUE_UTIL% of NCPU, the waiting measure automatically requeues
+# eligible shared build holders (never urgent, watched game, or one already requeued twice) so the measure finishes fast
+# and unblocks the queue (caches keep completed work).
 # LOCK_MEASURE_CPUS and LOCK_BUILD_CPUS (CPU lists, such as 0-3,6-9): the CPUs a measurement runs on and those the
 # builds, holds and gpu-shared tests run on, at the same time. Unset, no split (DraVee, 2026-12-05): builds take the CPU
 # lock shared on every CPU and give way to measurements, as before the split. LOCK_SPLIT=topology splits by the topology
@@ -399,6 +405,7 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     minutes LOCK_LOAD_WAIT 2 || return 2
     loadwait=$us loadwait_min=$mins
     preempt_given || return 2
+    measure_requeue_given || return 2
     gate_given || return 2
     stall_given || return 2
     case ${LOCK_STAGE-} in
@@ -442,6 +449,25 @@ preempt_given() { # LOCK_PREEMPT_AFTER (minutes, 5 unset, 0 off) in preempt (us)
     [[ $eidle =~ ^[1-9][0-9]{0,5}$ ]] && return 0
     echo "lock.sh: LOCK_ELASTIC_IDLE='$eidle' is not whole seconds from 1 to 999999; unset, it is 60" >&2
     return 2
+}
+measure_requeue_given() { # LOCK_MEASURE_REQUEUE_AFTER (seconds, 90 unset, 0 off), LOCK_MEASURE_REQUEUE_QUEUE (default 2),
+    # LOCK_MEASURE_REQUEUE_UTIL (percent of NCPU, default 60): auto-requeue underutilized/starving shared holders for measure
+    mreq_after=${LOCK_MEASURE_REQUEUE_AFTER-90}
+    if ! [[ $mreq_after =~ ^[0-9]{1,5}$ ]] || [ "$mreq_after" -gt 86400 ]; then
+        echo "lock.sh: LOCK_MEASURE_REQUEUE_AFTER='$mreq_after' is not whole seconds from 0 (off) to 86400; unset, it is 90" >&2
+        return 2
+    fi
+    mreq_after_us=$((mreq_after * 1000000))
+    mreq_queue=${LOCK_MEASURE_REQUEUE_QUEUE-2}
+    if ! [[ $mreq_queue =~ ^[0-9]{1,3}$ ]]; then
+        echo "lock.sh: LOCK_MEASURE_REQUEUE_QUEUE='$mreq_queue' is not a whole number from 0 (off) to 999; unset, it is 2" >&2
+        return 2
+    fi
+    mreq_util=${LOCK_MEASURE_REQUEUE_UTIL-60}
+    if ! [[ $mreq_util =~ ^[0-9]{1,3}$ ]] || [ "$mreq_util" -gt 100 ]; then
+        echo "lock.sh: LOCK_MEASURE_REQUEUE_UTIL='$mreq_util' is not a whole percent from 0 (off) to 100; unset, it is 60" >&2
+        return 2
+    fi
 }
 slots_file() { # the count lock.sh slots N wrote in nfile, the CPUs' (slots_auto) when there is none; nfsrc says which
     # (file, computed). 2 when the file holds anything but a whole number from 1 (nfile then holds what it read)
@@ -1093,6 +1119,81 @@ preempt_one() {
     exec {pfd}>&-
 }
 
+measure_yielding_count() { # count of live shared requests currently yielding on CPU behind a waiting measure
+    local f p k l s st rest n=0
+    for f in "$P"/*.cpu; do
+        [ -e "$f" ] || break
+        p=${f##*/}; p=${p%%.*}
+        [ "$p" != "$$" ] || continue
+        read -r k l s st rest 2> /dev/null < "$f" || continue
+        [ "$k" = shared ] && [ "$st" = yields ] || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        n=$((n + 1))
+    done
+    echo "$n"
+}
+
+measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >= LOCK_MEASURE_REQUEUE_AFTER behind
+    # shared holders and either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield or CPUs busy < LOCK_MEASURE_REQUEUE_UTIL% of NCPU,
+    # requeue eligible shared build holders (never urgent, watched game, or requeued >= 2) so measure finishes fast.
+    local prev_stat=${1:-} cur_stat busy_s nq underutil=0 trig_q=0 pfd f p k l s state at n rest q c label m cw now waited_s did=0
+    [ "$mreq_after" -gt 0 ] || return 1
+    [ "$deferred" = 0 ] || return 1
+    cpu_holders
+    [ -n "$hs" ] && [ "$hx" = 0 ] || return 1
+    now=${EPOCHREALTIME/[.,]/}
+    [ $((now - asked)) -ge "$mreq_after_us" ] || return 1
+    [ -z "${mreq_last:-}" ] || [ $((now - mreq_last)) -ge "$mreq_after_us" ] || return 1
+
+    slots_auto || return 1
+    nq=$(measure_yielding_count)
+    if [ -n "${LOCK_MEASURE_CPU_BUSY:-}" ]; then
+        busy_s=$LOCK_MEASURE_CPU_BUSY
+    elif [ -n "$prev_stat" ]; then
+        cur_stat=$(stat_sum "")
+        busy_s=$(awk -v a="$prev_stat" -v b="$cur_stat" -v n="$ncpu" 'BEGIN {
+            split(a, x, " "); split(b, y, " "); t = y[2] - x[2];
+            printf "%.1f", (t > 0 ? (y[1] - x[1]) / t * n : 0) }')
+    else
+        busy_s=$(cpu_busy "")
+    fi
+    [ "$mreq_queue" -gt 0 ] && [ "$nq" -ge "$mreq_queue" ] && trig_q=1
+    if [ "$mreq_util" -gt 0 ] && [ -n "$busy_s" ]; then
+        awk -v b="$busy_s" -v u="$mreq_util" -v n="$ncpu" 'BEGIN { exit !(b + 0 < (u * n) / 100.0) }' && underutil=1
+    fi
+    [ "$trig_q" = 1 ] || [ "$underutil" = 1 ] || return 1
+
+    exec {pfd}> "$LOCKDIR/preempt.lock"
+    flock -n "$pfd" 8>&- 9>&- || { exec {pfd}>&-; return 1; }
+    waited_s=$(((now - asked) / 1000000))
+    mys=$since0
+    for f in "$P"/*.slot; do
+        [ -e "$f" ] || break
+        p=${f##*/}; p=${p%%.*}
+        [ "$p" != "$$" ] || continue
+        read -r k l s state at n rest 2> /dev/null < "$f" || continue
+        [ "$state" = holds ] || continue
+        started "$p"; [ "$since" = "$s" ] || continue
+        prank "$p" "$l"; [ "$r" -lt 4 ] || continue
+        read -r label 2> /dev/null < "$WHO/$p" || continue
+        [[ $label != "$WATCHED"* ]] || continue
+        if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
+        gpu_mode "$p"; m=$gm
+        cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
+        restartable "$p" "$m" - "$cw" || continue
+        local forwhat="measure '$(cat "$WHO/$$" 2>/dev/null)' (waiting ${waited_s}s, ${nq} queued, ${busy_s}/${ncpu} CPUs busy)"
+        echo "lock.sh: measure waiting ${waited_s}s with ${nq} queued and ${busy_s}/${ncpu} CPUs busy; requeuing shared holder pid $p '$label' so measure can finish" >&2
+        if requeue_one "$p" "$label" "$forwhat" > /dev/null 2>&1; then
+            printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$p" "$l" "$(span_us "$jat")" "$label" "$forwhat" >> "$PREEMPTS"
+            tail -n 20 "$PREEMPTS" > "$PREEMPTS.$$" && mv -f "$PREEMPTS.$$" "$PREEMPTS"
+            did=$((did + 1))
+        fi
+    done
+    mreq_last=${EPOCHREALTIME/[.,]/}
+    exec {pfd}>&-
+    [ "$did" -gt 0 ]
+}
+
 slot_try() { # the first free of slots 1 to nslots, on descriptor slotfd and its number in slot; 1 when all are held,
     # and when nslots or more are held in all: after lock.sh slots lowered the count, the builds on the slots above it
     # end and none starts until fewer hold
@@ -1265,7 +1366,7 @@ slot_free() { # is a build slot free: fewer than nslots held in all, the count r
     [ "$held" -lt "$nslots" ]
 }
 take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one gives way to waiting
-    local now due rc secs end left
+    local now due rc secs end left mreq_last= prev_st=
     minutes LOCK_BUILD_GAP 10 || exit 2 # still checked; no effect since 2026-12-03 (said once by the caller)
     exec 8> "$CPU"
     marked= deferred=0 asks_at=0 blockers=
@@ -1277,7 +1378,7 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
             # measurement moved them off. Resumed, its patience starts again: a pause is no wait
             if [ -n "$BC" ]; then cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"; fi
             pause_wait
-            deferred=0 asks_at=0 blockers= asked=${EPOCHREALTIME/[.,]/}
+            deferred=0 asks_at=0 blockers= mreq_last= asked=${EPOCHREALTIME/[.,]/}
             continue
         fi
         now=${EPOCHREALTIME/[.,]/}
@@ -1287,7 +1388,7 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
                 deferred=$now asks_at=$((now + retry)) blockers=$hs
             fi
         elif [ "$now" -ge "$asks_at" ] && ! blocked; then
-            deferred=0 asks_at=0 blockers= asked=$now
+            deferred=0 asks_at=0 blockers= mreq_last= asked=$now
         fi
         if [ "$deferred" = 0 ] && outranked cpu exclusive; then # one second of giving way to a higher request
             xmark yields; sleep 1 8>&- 9>&-; continue
@@ -1301,11 +1402,13 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
         while :; do
             left=$((end - ${EPOCHREALTIME/[.,]/})); [ "$left" -ge 10000 ] || left=10000; [ "$left" -le 1000000 ] || left=1000000
             printf -v secs '%d.%06d' $((left / 1000000)) $((left % 1000000))
+            [ "$mreq_after" -gt 0 ] && [ "$deferred" = 0 ] && prev_st=$(stat_sum "") || prev_st=
             LC_ALL=C flock -w "$secs" -x 8; rc=$?
             [ "$rc" = 1 ] && [ "${EPOCHREALTIME/[.,]/}" -lt "$end" ] || break
             look
             paused && break
             [ -z "$lvchg" ] || break
+            measure_requeue_check "$prev_st" && break
         done
         case $rc in
             0) ;;

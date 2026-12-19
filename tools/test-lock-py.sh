@@ -88,8 +88,11 @@ ok('classify_build_cmd marks run-tests.py offloadable and --accept local-only',
 c_art = lk.classify_build_cmd(['ninja', '-C', mock_bld, 'kit.ps3.cell.hle'], cwd=tmp)
 c_chk = lk.classify_build_cmd(['ninja', '-C', mock_bld, 'check_all'], cwd=tmp)
 c_sh = lk.classify_build_cmd(['echo', 'hi'], cwd=tmp)
-ok('classify_build_cmd keeps local artifact builds & shell cmds local, allows check targets',
-   not c_art['offloadable'] and c_chk['offloadable'] and not c_sh['offloadable'])
+c_wrap = lk.classify_build_cmd(['bash', '-c', 'ninja -C %s ctil_value_test && ctest --test-dir %s -R ^ctil_value$' % (mock_bld, mock_bld)], cwd=tmp)
+c_wrap_unsafe = lk.classify_build_cmd(['bash', '-c', 'echo hi > /tmp/x && ctest --test-dir %s -R ^ctil_value$' % mock_bld], cwd=tmp)
+ok('classify_build_cmd keeps local artifact builds & shell cmds local, allows check targets & clean build&&ctest wrappers',
+   not c_art['offloadable'] and c_chk['offloadable'] and not c_sh['offloadable']
+   and c_wrap['offloadable'] and c_wrap['kind'] == 'ctest' and not c_wrap_unsafe['offloadable'])
 
 # Smart host scoring & auto-routing decisions
 rem = [
@@ -266,5 +269,34 @@ if [ "$(uname -s)" = Linux ]; then
     out="$out_st"
     check "symlinked lock.py status on Linux delegates to lock.sh (not py-state)" 'has "sym-holder" "$out_st" && ! has "engine: python" "$out_st"'
 fi
+
+# 13. PortableLockEngine automatic measure-starvation requeue (trigger + urgent protection)
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    python3 "$TOOLS/lock.py" build sh -c "
+        n=\$(cat '$T/py-runs' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/py-runs'
+        touch '$T/py-b.run'\$n
+        if [ \$n = 1 ]; then sleep 15; fi
+        date +%s.%N > '$T/py-b.done'
+    " > "$T/py-b.out" 2>&1 & pyb=$!
+wait_for "[ -e '$T/py-b.run1' ]"
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=60 LOCK_MEASURE_CPU_BUSY=1.0 \
+    python3 "$TOOLS/lock.py" measure sh -c "date +%s.%N > '$T/py-m.ran'" > "$T/py-m.out" 2>&1 & pym=$!
+wait "$pym"; pmrc=$?
+wait "$pyb"; pbrc=$?
+out=$(cat "$T/py-m.out" "$T/py-b.out")
+check "portable measure_requeue: requeues underutilized holder, runs measure, restarts holder cleanly" \
+    '[ $pmrc = 0 ] && [ $pbrc = 0 ] && [ -e "$T/py-b.run2" ] && has "requeuing shared holder pid" "$out"'
+
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build" \
+    python3 "$TOOLS/lock.py" build sh -c "touch '$T/py-u.started'; until [ -e '$T/py-u.go' ]; do sleep 0.05; done" & pyu=$!
+wait_for "[ -e '$T/py-u.started' ]"
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/py-m2.ran'" > "$T/py-m2.out" 2>&1 & pym2=$!
+sleep 1.6
+check "portable measure_requeue: urgent holder is never requeued" '[ ! -e "$T/py-m2.ran" ]'
+touch "$T/py-u.go"; wait "$pyu" "$pym2"
 
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }

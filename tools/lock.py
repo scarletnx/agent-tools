@@ -282,13 +282,19 @@ class PortableLockEngine:
             f.write(data.get('label', '') + '\n')
         os.replace(tmp, self._who_path())
 
-    def _cleanup_self(self):
+    def _requeue_path(self, pid=None):
+        return os.path.join(self.state_dir, '%d.requeue' % (pid if pid is not None else self.pid))
+
+    def _release_locks(self):
         for f in list(self._open_fds):
             with contextlib.suppress(OSError):
                 os_flock_unlock(f.fileno())
                 f.close()
         self._open_fds.clear()
-        for p in (self._state_path(), self._who_path()):
+
+    def _cleanup_self(self):
+        self._release_locks()
+        for p in (self._state_path(), self._who_path(), self._requeue_path()):
             with contextlib.suppress(OSError):
                 os.unlink(p)
 
@@ -382,12 +388,91 @@ class PortableLockEngine:
                     return True
         return False
 
+    def _measure_requeue_params(self):
+        after = parse_positive_int('LOCK_MEASURE_REQUEUE_AFTER',
+                                   os.environ.get('LOCK_MEASURE_REQUEUE_AFTER', '90').strip() or '90', 0, 86400)
+        qmin = parse_positive_int('LOCK_MEASURE_REQUEUE_QUEUE',
+                                  os.environ.get('LOCK_MEASURE_REQUEUE_QUEUE', '2').strip() or '2', 0, 999)
+        util = parse_positive_int('LOCK_MEASURE_REQUEUE_UTIL',
+                                  os.environ.get('LOCK_MEASURE_REQUEUE_UTIL', '60').strip() or '60', 0, 100)
+        return after, qmin, util
+
+    def _measure_requeue_check(self, state, asked_at, last_at):
+        """If this waiting exclusive measure has waited >= LOCK_MEASURE_REQUEUE_AFTER behind shared build holders
+        and either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield or CPUs busy < LOCK_MEASURE_REQUEUE_UTIL% of NCPU,
+        requeue eligible shared build holders (never urgent, watched game, or requeued >= 2)."""
+        after, qmin, util = self._measure_requeue_params()
+        if after <= 0:
+            return last_at
+        now = time.time()
+        if (now - asked_at) < after:
+            return last_at
+        if last_at is not None and (now - last_at) < after:
+            return last_at
+
+        states = self._live_states()
+        if any((d.get('holds') or {}).get('cpu') == 'exclusive' for d in states if d.get('pid') != self.pid):
+            return last_at
+        shared_holders = [d for d in states if d.get('pid') != self.pid
+                          and (d.get('holds') or {}).get('cpu') == 'shared']
+        if not shared_holders:
+            return last_at
+
+        yielding = sum(1 for d in states if d.get('pid') != self.pid
+                       and d.get('mode') == 'build' and d.get('waiting_for') in ('cpu', 'slot'))
+        total_cpus = ncpu()
+        raw_busy = os.environ.get('LOCK_MEASURE_CPU_BUSY', '').strip()
+        busy = float(raw_busy) if raw_busy else loadavg_1m()
+        trig_q = (qmin > 0 and yielding >= qmin)
+        trig_u = (util > 0 and busy < (util * total_cpus) / 100.0)
+        if not (trig_q or trig_u):
+            return last_at
+
+        pf = self._open_lockfile(os.path.join(self.dir, 'preempt.lock'))
+        try:
+            if not os_flock_try(pf.fileno(), exclusive=True):
+                return last_at
+            waited_s = int(now - asked_at)
+            did = 0
+            for d in shared_holders:
+                if d.get('mode') != 'build' or d.get('status') != 'running':
+                    continue
+                if self._effective_rank(d) >= 4:
+                    continue
+                if self.watched_prefix and d.get('label', '').startswith(self.watched_prefix):
+                    continue
+                if int(d.get('requeues', 0)) >= 2:
+                    continue
+                cpid = int(d.get('child_pid') or 0)
+                if not cpid or not pid_alive(cpid):
+                    continue
+                rpath = self._requeue_path(d['pid'])
+                if os.path.exists(rpath):
+                    continue
+                note = "measure '%s' waiting %ds (%d queued, %.1f/%d CPUs busy)" % (
+                    state.get('label', 'measure'), waited_s, yielding, busy, total_cpus)
+                with open(rpath, 'w', encoding='utf-8') as rf:
+                    rf.write(note + '\n')
+                print("lock.py: measure waiting %ds with %d queued and %.1f/%d CPUs busy; "
+                      "requeuing shared holder pid %d '%s' so measure can finish" % (
+                          waited_s, yielding, busy, total_cpus, d['pid'], d.get('label', '')),
+                      file=sys.stderr, flush=True)
+                with contextlib.suppress(OSError):
+                    os.kill(cpid, signal.SIGTERM)
+                did += 1
+            return time.time() if did > 0 else last_at
+        finally:
+            os_flock_unlock(pf.fileno())
+            pf.close()
+
     def _take_lock(self, state, lock_name, path, exclusive, timeout=None):
         """Acquire OS lock on PATH with priority/fairness yielding. Returns open file object or None on timeout."""
         kind = 'exclusive' if exclusive else 'shared'
         my_rank = self._effective_rank(state)
         my_since = state['asked']
         deadline = (time.time() + timeout) if timeout is not None else None
+        asked_at = time.time()
+        mreq_last = None
         f = self._open_lockfile(path)
         try:
             while True:
@@ -412,6 +497,8 @@ class PortableLockEngine:
                             self._open_fds.append(f)
                             return f
                         os_flock_unlock(f.fileno())
+                    elif lock_name == 'cpu' and exclusive and state.get('mode') in ('measure', 'gpu-measure'):
+                        mreq_last = self._measure_requeue_check(state, asked_at, mreq_last)
                 if deadline is not None and time.time() >= deadline:
                     f.close()
                     return None
@@ -540,16 +627,42 @@ class PortableLockEngine:
         if stage and stage != 'final':
             raise Refused("LOCK_STAGE=%r is not 'final'" % stage)
 
+        if mode in ('measure', 'gpu-measure'):
+            self._measure_requeue_params()
         state = {
             'pid': self.pid, 'mode': mode, 'label': label, 'level': level, 'stage': stage,
             'asked': time.time(), 'status': 'starting', 'waiting_for': '', 'want_kind': '',
-            'holds': {}, 'slot': 0, 'jobs': 0, 'child_pid': 0,
+            'holds': {}, 'slot': 0, 'jobs': 0, 'child_pid': 0, 'requeues': 0,
         }
         self._write_state(state)
         try:
             if mode == 'build':
-                self._take_slot(state)
-                self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=False)
+                while True:
+                    self._take_slot(state)
+                    self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=False)
+                    jobs, env = self._compute_jobs(mode)
+                    state['jobs'] = jobs
+                    if not env.get('MACHINE_LOCK_MODE'):
+                        env['MACHINE_LOCK_MODE'] = mode
+                    rc = self._run_child(cmd, env, state, mode)
+                    rpath = self._requeue_path()
+                    if os.path.isfile(rpath):
+                        note = ''
+                        with contextlib.suppress(OSError):
+                            note = open(rpath, encoding='utf-8', errors='replace').read().strip()
+                            os.unlink(rpath)
+                        state['requeues'] = int(state.get('requeues', 0)) + 1
+                        state['holds'] = {}
+                        state['slot'] = 0
+                        state['child_pid'] = 0
+                        state['status'] = 'requeued'
+                        self._release_locks()
+                        self._write_state(state)
+                        print('lock.py: requeued (%s); waiting to restart cleanly' % (note or 'measure'),
+                              file=sys.stderr, flush=True)
+                        time.sleep(0.15)
+                        continue
+                    return rc
             elif mode == 'measure':
                 self._take_lock(state, 'cpu', self.cpu_lock_path, exclusive=True)
             elif mode == 'gpu-measure':
@@ -1027,6 +1140,47 @@ def classify_build_cmd(cmd, cwd=None):
                     return base
                 base['reason'] = 'compiles local artifacts in %s (use --remote or lock.py remote to offload)' % bdir
                 return base
+
+    # 6. Clean `bash -c` / `sh -c` wrapper running xspe build && ctest -R (no redirects/mutations)
+    if exe in ('bash', 'sh') and len(cmd) >= 3 and cmd[-2] in ('-c', '-lc'):
+        script_str = cmd[-1].strip()
+        if script_str and not re.search(r'[><|;`]|\$\(|\$\{|\$[A-Za-z_]', script_str):
+            segs = [s.strip() for s in script_str.split('&&') if s.strip()]
+            if segs:
+                parsed = []
+                ok_all = True
+                for s in segs:
+                    try:
+                        toks = shlex.split(s)
+                    except ValueError:
+                        ok_all = False
+                        break
+                    if not toks:
+                        continue
+                    sub_exe = os.path.basename(toks[0])
+                    if sub_exe in ('ctest', 'ninja', 'cmake', 'ctil', 'ctil1', 'ctil2', 'ctil3'):
+                        parsed.append((sub_exe, toks))
+                    else:
+                        ok_all = False
+                        break
+                if ok_all and parsed and parsed[-1][0] == 'ctest':
+                    cinfo = classify_build_cmd(parsed[-1][1], cwd=cwd)
+                    if cinfo.get('offloadable') and cinfo.get('kind') == 'ctest':
+                        same_src = True
+                        for sub_exe, toks in parsed[:-1]:
+                            if sub_exe in ('ninja', 'cmake'):
+                                bdir = None
+                                for idx, t in enumerate(toks):
+                                    if t in ('-C', '--build') and idx + 1 < len(toks):
+                                        bdir = toks[idx + 1]; break
+                                if not bdir:
+                                    same_src = False; break
+                                s2, _ = read_cmake_cache(os.path.abspath(os.path.join(cwd, bdir)))
+                                if s2 != cinfo['src']:
+                                    same_src = False; break
+                        if same_src:
+                            cinfo['reason'] = 'shell-wrapped xspe build && ctest -R'
+                            return cinfo
 
     return base
 
