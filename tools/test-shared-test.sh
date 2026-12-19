@@ -497,6 +497,9 @@ picked, _, _ = st.pick_offload_host(cands, need_linux=False, min_free_mb=2048)
 ok('pick_offload_host skips low-disk host and picks highest free_lanes*speed', picked == 'devola')
 picked_lin, _, _ = st.pick_offload_host(cands, need_linux=True, min_free_mb=2048)
 ok('pick_offload_host respects need_linux=True', picked_lin == 'popola')
+pr_dev_busy = st.parse_offload_probe('load 1.0\nrun 1\nncpu 8\nmem_mb 16000\nfree_mb 80000\nos freebsd\nhas_rsync 0\nhas_crsh 0\noffload_busy 1\n')
+picked_unbusy, _, _ = st.pick_offload_host([('devola', {'cap': 8, 'speed': 0.9}, pr_dev_busy), ('popola', {'cap': 4, 'speed': 0.5}, pr_pop)], min_free_mb=2048)
+ok('pick_offload_host avoids offload_busy=1 host and picks free popola', pr_dev_busy['offload_busy'] and picked_unbusy == 'popola')
 
 # CacheServer refuses wildcard bind without allow_any
 try:

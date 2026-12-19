@@ -126,6 +126,48 @@ ch_e, why_e, _ = lk.choose_optimal_host(loc_meas, rem, c_sh)
 ok('auto-route (e): un-offloadable local-only command safely stays local',
    ch_e == 'local' and 'local-only' in why_e)
 
+# (f) Remote host with offload_busy=True or active_jobs>0 is penalized to 0.0 -> spreads to popola
+r_dev_busy = lk.score_remote_host('devola', {'cap': 8, 'speed': 0.9},
+                                  {'ok': True, 'probe': {'os': 'freebsd', 'ncpu': 8, 'load': 1.0, 'free_mb': 80000, 'offload_busy': True}})
+r_pop_free = lk.score_remote_host('popola', {'cap': 4, 'speed': 0.5},
+                                  {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.1, 'free_mb': 7800, 'offload_busy': False}})
+r_zero_act = lk.score_remote_host('zero', {'cap': 2, 'speed': 0.45},
+                                  {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.0, 'free_mb': 50000}}, active_jobs=1)
+ch_f, _, _ = lk.choose_optimal_host(loc_meas, [r_dev_busy, r_pop_free, r_zero_act], c_ctest)
+ok('auto-route (f): offload-locked devola & active zero score 0.0 -> spreads to free popola',
+   r_dev_busy['score'] == 0.0 and 'offload-locked' in r_dev_busy['status']
+   and r_zero_act['score'] == 0.0 and 'active=1' in r_zero_act['status']
+   and ch_f == 'popola')
+
+# (g) should_pullback pure logic + live run_remote_with_pullback cancellation test
+ok('should_pullback: False before threshold or when local blocked; True when elapsed & local free',
+   not lk.should_pullback(50, 120, loc_idle, 6.0)
+   and not lk.should_pullback(150, 120, loc_meas, 6.0)
+   and not lk.should_pullback(150, 0, loc_idle, 6.0)
+   and lk.should_pullback(125, 120, loc_idle, 6.0))
+
+fake_st = os.path.join(tmp, 'fake-slow-st.py')
+open(fake_st, 'w').write('import time; time.sleep(20)\n')
+orig_st = lk.SHARED_TEST_PY
+orig_load = lk.loadavg_1m
+lk.SHARED_TEST_PY = fake_st
+lk.loadavg_1m = lambda: 0.2
+os.environ['LOCK_REMOTE_PULLBACK_AFTER'] = '1'
+os.environ['LOCK_REMOTE_PULLBACK_POLL'] = '1'
+os.environ['CLAUDE_LOCK_DIR'] = os.path.join(tmp, 'pb-locks')
+os.environ['LOCK_NCPU'] = '4'
+try:
+    t0 = lk.time.time()
+    pb_rc = lk.run_remote_with_pullback('devola', ['build'], 2.0, True)
+    pb_dt = lk.time.time() - t0
+    ok('run_remote_with_pullback cancels slow remote child after threshold and returns None for local fallback',
+       pb_rc is None and pb_dt < 6.0)
+finally:
+    lk.SHARED_TEST_PY = orig_st
+    lk.loadavg_1m = orig_load
+    os.environ.pop('LOCK_REMOTE_PULLBACK_AFTER', None)
+    os.environ.pop('LOCK_REMOTE_PULLBACK_POLL', None)
+
 sys.exit(1 if bad else 0)
 PY
 )

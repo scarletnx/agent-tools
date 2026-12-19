@@ -44,8 +44,9 @@
 #                           rebased onto REF (origin/main, fetched, by default) with nothing of it moved until the rebase
 #                           is known to apply, its command stopped, then run again in the same request, which keeps its
 #                           slot; its agent sees no error, and one line at the end. --dry-run says what it would do
-#   lock.sh requeue TEXT... the running builds and tests whose label contains TEXT are stopped and go back to the queue,
-#                           each in its place, so that an urgent request gets their slot; the same command then runs again
+#   lock.sh requeue TEXT...|PID the running builds and tests whose label contains TEXT (or whose lock.sh/command PID is PID)
+#                           are stopped and go back to the queue, each in its place, so that an urgent request gets their slot;
+#                           the same command then runs again
 # LOCK_PRIORITY=urgent|high|medium|low orders the requests that wait. Unset, the file priorities in the lock folder
 # gives it, by lines "<label prefix> <level>" (the longest prefix the label starts with wins), else it is medium.
 # LOCK_STAGE=final (DraVee, 2026-12-08, after a last check before Ready waited 51 min 5th in line): the request is the
@@ -2450,14 +2451,21 @@ requeue_one() { # PID LABEL FOR [NOTE]: stops request PID's command and puts it 
     put_restart "$1" requeue "$note"
     echo "lock.sh: requeued: pid $1 '$2', stopped after $(span_us "$jat") for $3: it waits in its place and runs again"
 }
-requeue_cmd() { # TEXT...: the running builds and tests whose label contains TEXT stopped and put back in the queue, each
-    # in its place, so that an urgent request gets their slot; 2 when TEXT names nothing, 1 when one was refused
-    local text="$*" p st m lv inn cw l n=0 bad=0 forwhat
-    [ -n "$text" ] || { echo "lock.sh: requeue takes the text of a label: the running builds and tests whose label contains it go back to the queue" >&2; return 2; }
+requeue_cmd() { # TEXT...|PID: the running builds and tests whose label contains TEXT (or whose lock.sh/command PID is PID)
+    # stopped and put back in the queue, each in its place, so that an urgent request gets their slot; 2 when none matches, 1 when refused
+    local text="$*" p st m lv inn cw l n=0 bad=0 forwhat is_pid=0
+    [ -n "$text" ] || { echo "lock.sh: requeue takes the text of a label (or a numeric PID): the running builds and tests that match go back to the queue" >&2; return 2; }
+    [[ $text =~ ^[0-9]+$ ]] && is_pid=1
     started $$; mys=$since
     if urgent_waiter; then forwhat="'$uw'"; else forwhat="$(asker) (no urgent request waited for a slot)"; fi
     while read -r p st m lv inn cw l; do
-        [[ $l == *"$text"* ]] || continue
+        if [ "$is_pid" = 1 ]; then
+            if [ "$p" != "$text" ]; then
+                if ! { cmd_of "$p" && [ "$jc" = "$text" ]; } && [[ $l != *"$text"* ]]; then continue; fi
+            fi
+        else
+            [[ $l == *"$text"* ]] || continue
+        fi
         n=$((n + 1))
         if [ "$st" = waits ]; then echo "lock.sh: requeue: pid $p ($m) '$l' waits already: left in its place"; continue; fi
         if ! restartable "$p" "$m" "$inn" "$cw"; then echo "lock.sh: requeue refused: pid $p ($m) '$l' $why; left as it is" >&2; bad=1; continue; fi
