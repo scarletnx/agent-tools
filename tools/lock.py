@@ -1205,8 +1205,9 @@ def score_local_host(local_line, local_ncpu, local_load, ws_cfg=None):
     }
 
 
-def score_remote_host(name, cfg, probe_ent, min_free_mb=2048, need_linux=False):
-    """Score one remote host from its live probe entry."""
+def score_remote_host(name, cfg, probe_ent, min_free_mb=2048, need_linux=False, active_jobs=0):
+    """Score one remote host from its live probe entry.
+    Penalizes score to 0.0 when the host already holds offload.lock or has an active local offload lease."""
     speed = float(cfg.get('speed', 1.0))
     if not probe_ent or not probe_ent.get('ok'):
         return {
@@ -1231,6 +1232,13 @@ def score_remote_host(name, cfg, probe_ent, min_free_mb=2048, need_linux=False):
             'free': 0.0, 'speed': speed, 'score': 0.0, 'free_mb': free_mb,
             'status': 'low-disk(%dM)' % free_mb,
         }
+    if p.get('offload_busy') or int(active_jobs or 0) > 0:
+        why = 'offload-locked' if p.get('offload_busy') else ('active=%d' % int(active_jobs))
+        return {
+            'name': name, 'os': hos, 'ncpu': ncpu_r, 'cap': cap, 'load': round(load, 2),
+            'free': 0.0, 'speed': speed, 'score': 0.0, 'free_mb': free_mb,
+            'status': 'busy(%s)' % why,
+        }
     free_cpus = max(0.0, float(cap) - load)
     score = free_cpus * speed
     return {
@@ -1238,6 +1246,71 @@ def score_remote_host(name, cfg, probe_ent, min_free_mb=2048, need_linux=False):
         'free': round(free_cpus, 2), 'speed': speed, 'score': round(score, 2), 'free_mb': free_mb,
         'status': 'free' if free_cpus >= 0.5 else 'busy',
     }
+
+
+def should_pullback(elapsed_s, pullback_after, local_row, remote_score):
+    """True when an auto-spilled remote run has run >= PULLBACK_AFTER and main PC is now free & faster."""
+    if pullback_after <= 0 or elapsed_s < pullback_after:
+        return False
+    if local_row.get('blocked'):
+        return False
+    return local_row.get('score', 0.0) > float(remote_score) or local_row.get('free', 0.0) >= 2.0
+
+
+def run_remote_with_pullback(chosen, remote_args, remote_score, use_portable, ws_cfg=None):
+    """Run an auto-spilled remote job in a child process; if it exceeds LOCK_REMOTE_PULLBACK_AFTER (default 120s)
+    and main PC becomes free/faster, cleanly terminate the remote job (releasing remote offload.lock) and return
+    None so the caller runs locally. Returns int exit code when the remote job completes on its own."""
+    pullback_after = parse_positive_int(
+        'LOCK_REMOTE_PULLBACK_AFTER',
+        os.environ.get('LOCK_REMOTE_PULLBACK_AFTER', '120').strip() or '120', 0, 86400)
+    poll_s = parse_positive_int(
+        'LOCK_REMOTE_PULLBACK_POLL',
+        os.environ.get('LOCK_REMOTE_PULLBACK_POLL', '15').strip() or '15', 1, 300)
+
+    if pullback_after <= 0:
+        st = _load_shared_test()
+        return st.main(remote_args)
+
+    cmd = [sys.executable, SHARED_TEST_PY] + list(remote_args)
+    kwargs = {'start_new_session': True} if sys.platform != 'win32' else {}
+    proc = subprocess.Popen(cmd, **kwargs)
+    started = time.time()
+    next_check = started + pullback_after
+
+    def _stop_child():
+        if proc.poll() is not None:
+            return
+        with contextlib.suppress(OSError):
+            proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=8)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(OSError):
+                proc.kill()
+            with contextlib.suppress(OSError):
+                proc.wait(timeout=3)
+
+    try:
+        while True:
+            rc = proc.poll()
+            if rc is not None:
+                return rc
+            now = time.time()
+            if now >= next_check:
+                line = _probe_local_line(use_portable)
+                local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg)
+                if should_pullback(now - started, pullback_after, local_row, remote_score):
+                    print("lock.py: remote %s slow (>=%ds) and main PC is free (%s, score %.1f); "
+                          "pulling back to local" % (chosen, int(now - started), line or 'free', local_row['score']),
+                          file=sys.stderr, flush=True)
+                    _stop_child()
+                    return None
+                next_check = now + poll_s
+            time.sleep(min(0.5, max(0.05, next_check - time.time())))
+    except KeyboardInterrupt:
+        _stop_child()
+        raise
 
 
 def choose_optimal_host(local_row, remote_rows, cmd_info, locality_bonus=1.5):
@@ -1343,7 +1416,10 @@ def evaluate_auto_route(cmd, use_portable, include_poco=None):
     ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
     probed = st.probe_remote_hosts_cached(remotes, ttl=ttl, timeout=3.5)
     min_free = float(os.environ.get('LOCK_REMOTE_MIN_FREE_MB', '2048'))
-    remote_rows = [score_remote_host(k, v, probed.get(k), min_free_mb=min_free) for k, v in remotes.items()]
+    remote_rows = [
+        score_remote_host(k, v, probed.get(k), min_free_mb=min_free, active_jobs=st.remote_active_count(k))
+        for k, v in remotes.items()
+    ]
 
     want_poco = (info.get('kind') in ('ctil', 'probe')) if include_poco is None else include_poco
     if want_poco:
@@ -1463,9 +1539,13 @@ def main(argv=None):
                 if chosen != 'local':
                     print('lock.py: auto-routing %s to %s (%s; %.0f ms)' % (
                         info.get('kind', 'build'), chosen, reason, ms), file=sys.stderr, flush=True)
-                    st = _load_shared_test()
-                    return st.main(_build_cmd_to_remote_args(chosen, tail, cmd_info=info))
-                if rows and rows[0].get('blocked') and not info.get('offloadable'):
+                    rscore = next((r['score'] for r in rows if r['name'] == chosen), 0.0)
+                    rargs = _build_cmd_to_remote_args(chosen, tail, cmd_info=info)
+                    rc = run_remote_with_pullback(chosen, rargs, rscore, portable)
+                    if rc is not None:
+                        return rc
+                    # Pulled back to local: fall through to local lock execution!
+                elif rows and rows[0].get('blocked') and not info.get('offloadable'):
                     print('lock.py: local busy, staying local (%s)' % reason, file=sys.stderr, flush=True)
 
         # 5. On Linux (unless --portable / LOCK_ENGINE=python), delegate local lock modes to lock.sh

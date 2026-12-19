@@ -2281,6 +2281,20 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
     sleep 2.2
     check "measure_requeue: holder already requeued twice is never requeued" "[ ! -e '$T/m3.ran' ] && ! grep -q 'requeuing shared holder' '$T/m3.out'"
     go rt; wait "$rtpid" "$m3pid"
+
+    # (d) lock.sh requeue accepts numeric PID directly (both lock.sh PID and running command PID)
+    LOCK_LABEL="pid-requeue-target" lk build sh -c "
+        n=\$(cat '$T/pruns' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/pruns'
+        touch '$T/pr.run'\$n
+        if [ \$n = 1 ]; then sleep 20; fi
+    " > "$T/pr.out" 2>&1 & prpid=$!
+    wait_for "[ -e '$T/pr.run1' ]"
+    local pr_cmd_pid
+    for sf in "$T"/prio/*.run; do pr_cmd_pid=$(awk '{print $1}' "$sf" 2>/dev/null); break; done
+    out=$(lk requeue "$pr_cmd_pid" 2>&1); rc=$?
+    wait "$prpid"; pr_rc=$?
+    check "requeue accepts running command numeric PID directly ($pr_cmd_pid)" \
+        "[ $rc = 0 ] && [ $pr_rc = 0 ] && [ -e '$T/pr.run2' ] && grep -q 'requeued:' <<<\"\$out\""
 }
 
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread

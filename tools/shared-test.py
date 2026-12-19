@@ -2245,11 +2245,22 @@ W=${OFFLOAD_WORK_DIR:-/}
 echo "free_mb $(df -Pm "$W" | awk 'NR==2 {print $4}')"
 command -v rsync >/dev/null 2>&1 && echo "has_rsync 1" || echo "has_rsync 0"
 ccache --version 2>/dev/null | grep -q crsh-storage && echo "has_crsh 1" || echo "has_crsh 0"
+if [ -e "$W/offload.lock" ]; then
+  python3 -c 'import fcntl, sys
+f = open(sys.argv[1], "a+")
+try:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    print("offload_busy 0")
+except BlockingIOError:
+    print("offload_busy 1")' "$W/offload.lock" 2>/dev/null || echo "offload_busy 0"
+else
+  echo "offload_busy 0"
+fi
 ''')
 
 
 def parse_offload_probe(text):
-    """parse OFFLOAD_PROBE output into {load, run, ncpu, mem_mb, free_mb, os, has_rsync, has_crsh}"""
+    """parse OFFLOAD_PROBE output into {load, run, ncpu, mem_mb, free_mb, os, has_rsync, has_crsh, offload_busy}"""
     out = {}
     for line in text.splitlines():
         p = line.split()
@@ -2261,7 +2272,7 @@ def parse_offload_probe(text):
                 out[k] = float(v) if k == 'load' else int(float(v))
             except ValueError:
                 pass
-        elif k in ('has_rsync', 'has_crsh'):
+        elif k in ('has_rsync', 'has_crsh', 'offload_busy'):
             out[k] = v == '1'
         elif k == 'os':
             out[k] = v
@@ -2273,7 +2284,57 @@ def parse_offload_probe(text):
     out.setdefault('os', 'linux')
     out.setdefault('has_rsync', False)
     out.setdefault('has_crsh', False)
+    out.setdefault('offload_busy', False)
     return out
+
+
+def remote_active_dir(host=None):
+    base = os.environ.get('CLAUDE_LOCK_DIR') or os.path.join(os.path.expanduser('~'), '.local', 'state', 'claude-locks')
+    d = os.path.join(base, 'remote-active')
+    return os.path.join(d, host) if host else d
+
+
+def remote_active_count(host):
+    """Number of live local processes currently running/syncing an offload job on HOST (reaps dead PIDs)."""
+    d = remote_active_dir(host)
+    if not os.path.isdir(d):
+        return 0
+    n = 0
+    for path in glob.glob(os.path.join(d, '*.json')):
+        try:
+            data = json.load(open(path, encoding='utf-8'))
+            pid = int(data.get('pid', 0))
+        except (OSError, ValueError, TypeError):
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            continue
+        if alive(pid):
+            n += 1
+        else:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+    return n
+
+
+@contextlib.contextmanager
+def remote_active_lease(host, what=''):
+    """Track an active local offload on HOST under $CLAUDE_LOCK_DIR/remote-active/<host>/<pid>.json."""
+    d = remote_active_dir(host)
+    path = os.path.join(d, '%d.json' % os.getpid())
+    try:
+        os.makedirs(d, exist_ok=True)
+        tmp = '%s.tmp' % path
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump({'pid': os.getpid(), 'host': host, 'what': what, 'since': time.time()}, f)
+        os.replace(tmp, path)
+    except OSError:
+        path = None
+    try:
+        yield
+    finally:
+        if path:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
 
 
 def offload_limits(name, cfg, probe):
@@ -2300,7 +2361,8 @@ def offload_limits(name, cfg, probe):
 
 
 def pick_offload_host(candidates, need_linux=False, min_free_mb=DEFAULT_MIN_FREE_MB):
-    """pick the best remote host from [(name, cfg, probe)] by (free_lanes * speed, free_mb).
+    """pick the best remote host from [(name, cfg, probe)] by (not busy, free_lanes * speed, free_mb).
+    Avoids piling onto a host that already holds offload.lock or has an active local lease.
     Returns (name, cfg, probe) or raises HostError if none qualify."""
     eligible = []
     reasons = []
@@ -2311,13 +2373,14 @@ def pick_offload_host(candidates, need_linux=False, min_free_mb=DEFAULT_MIN_FREE
         if probe.get('free_mb', 0) < min_free_mb:
             reasons.append('%s: only %d MiB free (< %d MiB)' % (name, probe.get('free_mb', 0), min_free_mb))
             continue
+        busy = bool(probe.get('offload_busy')) or (remote_active_count(name) > 0)
         lanes = room_of(probe, int(cfg.get('cap') or probe['ncpu']))
-        score = lanes * float(cfg.get('speed', 1.0))
-        eligible.append((score, lanes, probe.get('free_mb', 0), name, cfg, probe))
+        score = 0.0 if busy else (lanes * float(cfg.get('speed', 1.0)))
+        eligible.append((0 if busy else 1, score, lanes, probe.get('free_mb', 0), name, cfg, probe))
     if not eligible:
         raise HostError('no eligible remote host (%s)' % ('; '.join(reasons) or 'none configured'))
-    eligible.sort(key=lambda x: (-x[0], -x[1], -x[2], x[3]))
-    _, _, _, name, cfg, probe = eligible[0]
+    eligible.sort(key=lambda x: (-x[0], -x[1], -x[2], -x[3], x[4]))
+    _, _, _, _, name, cfg, probe = eligible[0]
     return name, cfg, probe
 
 
@@ -2993,6 +3056,22 @@ def cmd_build(argv):
         host_name, probe['os'], probe['ncpu'], probe['mem_mb'], probe['free_mb'],
         build_jobs, ctil_workers, 'yes' if probe['has_crsh'] else 'no', 'yes' if probe['has_rsync'] else 'no'))
 
+    user_cmd = (a.cmd or '').strip()
+    if not user_cmd and not a.targets and not a.ctest_regex:
+        a.targets = ['ctil']
+    what_desc = ' '.join(a.targets) or (('-R ' + a.ctest_regex) if a.ctest_regex else user_cmd[:60])
+
+    with remote_active_lease(host_name, what_desc):
+        return _cmd_build_exec(
+            a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
+            remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
+            search_budget_mb, user_cmd, what_desc, t_all,
+        )
+
+
+def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
+                    remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
+                    search_budget_mb, user_cmd, what_desc, t_all):
     # Step 1: Sync source (or checkout SHA) uncompressed
     t_sync = time.time()
     if src_dir:
@@ -3026,13 +3105,8 @@ def cmd_build(argv):
     cfg_args = ['-G', 'Ninja', '-DXSPE_MACHINE=' + a.machine, '-DXSPE_ENABLE_TESTING=ON'] + cfg_args + list(a.cmake_args)
     cfg_sig = hashlib.sha256('\0'.join(cfg_args).encode()).hexdigest()
 
-    user_cmd = (a.cmd or '').strip()
-    if not user_cmd and not a.targets and not a.ctest_regex:
-        a.targets = ['ctil']
-
     cdirs = default_cache_dirs(cfg)
     bid = 'shared-build-%d-%s' % (os.getpid(), host_name)
-    what_desc = ' '.join(a.targets) or (('-R ' + a.ctest_regex) if a.ctest_regex else user_cmd[:60])
     board('open', bid, host=host_name, needs='%d CPUs' % build_jobs, what='shared-build on %s: %s' % (host_name, what_desc))
 
     srv_cm = contextlib.nullcontext(None) if a.no_cache else CacheServer(
@@ -3040,6 +3114,16 @@ def cmd_build(argv):
 
     t_run = time.time()
     rc = 1
+    pgfile = '/tmp/st-offload-%d-%s.pgid' % (os.getpid(), host_name)
+
+    def _kill_remote_pg():
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                ['ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=5', hcfg['ssh'],
+                 'g=$(cat %s 2>/dev/null) && [ -n "$g" ] && kill -TERM -- -$g 2>/dev/null; sleep 1; '
+                 '[ -n "$g" ] && kill -KILL -- -$g 2>/dev/null; rm -f %s' % (shlex.quote(pgfile), shlex.quote(pgfile))],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+
     try:
         with srv_cm as srv:
             ssh_cmd = ['ssh', *SSH_FAST_OPTS]
@@ -3059,11 +3143,13 @@ def cmd_build(argv):
                                            ('taskset -c %s ' % q(hcfg['pin'])) if hcfg.get('pin') else '')
             lines = [
                 'set -u',
+                'PGFILE=%s' % q(pgfile),
+                'ps -o pgid= -p $$ > "$PGFILE"',
                 'WORK=%s SRC=%s BUILD=%s LOCK=%s' % (q(work_dir), q(remote_src), q(remote_build), q(remote_lock)),
                 'export WORK SRC BUILD',
                 'mkdir -p "$WORK" "$WORK/cache/ccache-meta" %s %s' % (q(remote_search_cache), q(remote_ctil_cache)),
                 'RSOCK=%s' % q(rsock),
-                'cleanup() { [ -n "$RSOCK" ] && rm -f "$RSOCK"; }',
+                'cleanup() { [ -n "$RSOCK" ] && rm -f "$RSOCK"; rm -f "$PGFILE"; }',
                 'trap cleanup EXIT',
                 # Per-host exclusive offload lock (flock on Linux, portable fcntl.flock on FreeBSD)
                 'exec 9>>"$LOCK"',
@@ -3156,9 +3242,15 @@ def cmd_build(argv):
                 p.communicate(rscript.encode(), timeout=a.timeout)
                 rc = p.returncode
             except subprocess.TimeoutExpired:
+                _kill_remote_pg()
                 p.kill()
                 p.communicate()
                 raise HostError('%s: build timed out after %ds' % (host_name, a.timeout))
+            except KeyboardInterrupt:
+                _kill_remote_pg()
+                p.kill()
+                p.communicate()
+                raise
             if srv is not None:
                 say('cache (%s): %s' % (host_name, srv.store.summary()))
     finally:
