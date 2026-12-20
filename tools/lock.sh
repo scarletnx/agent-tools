@@ -122,17 +122,36 @@
 # runs goes on to the command, and the locks stay held until it ends.
 set -u
 # Cross-platform & unified LAN offload hook: delegate non-Linux OSes (FreeBSD, macOS, Windows),
-# LOCK_ENGINE=python, remote/spillover offload, play alias, and shared-test subcommands to lock.py.
-if [ -z "${LOCK_FROM_PY:-}" ]; then
+# LOCK_ENGINE=python, remote/spillover offload, transparent `build` auto-spill, play alias,
+# and shared-test subcommands to lock.py.
+if [ -z "${LOCK_FROM_PY:-}" ] && [ -z "${LOCK_SH_FROM_PY:-}" ]; then
     _lp_go=0
     case "${1:-}" in
         --local|--host|--host=*|--remote|--remote=*|--spillover|--portable|route|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
     esac
     [ "${LOCK_ENGINE:-}" = python ] && _lp_go=1
-    [ -n "${LOCK_REMOTE:-}" ] && [ "${1:-}" = build ] && _lp_go=1
+    [ -n "${LOCK_REMOTE:-}" ] && [ "${LOCK_REMOTE:-}" != local ] && [ "${1:-}" = build ] && _lp_go=1
     case "${LOCK_SPILLOVER:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
     case "${LOCK_AUTO_ROUTE:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
     case "${OSTYPE:-}" in linux*) ;; *) [ "$(uname -s 2>/dev/null)" = Linux ] || _lp_go=1 ;; esac
+    # Transparent LAN auto-spill for `lock.sh build CMD...` (opt-out: LOCK_LOCAL=1, LOCK_REMOTE=local,
+    # LOCK_NO_AUTO_SPILL=1, LOCK_AUTO_ROUTE=0, XSPE_ACCEPT=ON, or synthetic test CLAUDE_LOCK_DIR/LOCK_PROC_*).
+    if [ "$_lp_go" = 0 ] && [ "${1:-}" = build ] && [ $# -ge 2 ]; then
+        _lp_skip=0
+        case "${LOCK_LOCAL:-}" in 1|true|yes|on) _lp_skip=1 ;; esac
+        case "${LOCK_NO_AUTO_SPILL:-}" in 1|true|yes|on) _lp_skip=1 ;; esac
+        case "${LOCK_AUTO_ROUTE:-}" in 0|false|no|off) _lp_skip=1 ;; esac
+        [ "${LOCK_REMOTE:-}" = local ] && _lp_skip=1
+        case "${XSPE_ACCEPT:-}" in 1|ON|on|true|TRUE|yes|YES) _lp_skip=1 ;; esac
+        if [ -n "${CLAUDE_LOCK_DIR:-}" ] && [ "${CLAUDE_LOCK_DIR}" != "$HOME/.local/state/claude-locks" ]; then
+            _lp_skip=1
+        fi
+        [ -n "${LOCK_PROC_LOCKS:-}${LOCK_PROC_LOADAVG:-}${LOCK_PROC_STAT:-}${LOCK_PROC_PRESSURE:-}" ] && _lp_skip=1
+        case "${2:-}" in
+            -*|true|false|echo|sleep|adb|perf|gdb|lldb|valgrind|strace) _lp_skip=1 ;;
+        esac
+        [ "$_lp_skip" = 0 ] && _lp_go=1
+    fi
     if [ "$_lp_go" = 1 ]; then
         _lp_dir=$(dirname -- "$0")
         [ -f "$_lp_dir/lock.py" ] || _lp_dir=$(dirname -- "$(readlink -f -- "$0" 2>/dev/null || echo "$0")")

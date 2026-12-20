@@ -226,6 +226,10 @@ case_misc() { # the exit status, an unknown mode, status and line with nobody th
     check "no label is left behind" "wait_for nomarks"
     check "status exits 0 with nothing to clean" "bash '$L' status >/dev/null"
     check "line says free when nobody holds" "[ \"\$(bash '$L' line)\" = 'cpu free | gpu free' ]"
+    LOCK_SH_FROM_PY=1 lk build sh -c 'exit 9'; rc=$?
+    check "LOCK_SH_FROM_PY=1 stays local with no recursion (exit 9)" "[ $rc = 9 ]"
+    LOCK_NO_AUTO_SPILL=1 lk build sh -c 'exit 5'; rc=$?
+    check "LOCK_NO_AUTO_SPILL=1 stays local (exit 5)" "[ $rc = 5 ]"
 }
 
 case_leftover() {

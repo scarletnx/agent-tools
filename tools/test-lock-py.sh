@@ -8,6 +8,8 @@ TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 export XDG_STATE_HOME="$T/state"
 export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
+printf 'procs_running 1\n' > "$T/idle-stat"
+export LOCK_PROC_STAT="$T/idle-stat"
 trap 'kill $(jobs -p) 2>/dev/null; sleep 0.2; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -20; fail=1; fi; }
@@ -96,6 +98,32 @@ ok('classify_build_cmd keeps local artifact builds & shell cmds local, allows ch
    not c_art['offloadable'] and c_chk['offloadable'] and not c_sh['offloadable']
    and c_wrap['offloadable'] and c_wrap['kind'] == 'ctest' and not c_wrap_unsafe['offloadable'])
 
+# New safety guards + env unwrapping + set -e shell wrappers
+c_env_ok = lk.classify_build_cmd(['env', 'XSPE_ACCEPT=OFF', 'XSPE_CTIL_WORKERS=4', 'XSPE_ISEL_SUPEROPT=OFF',
+                                  'ctest', '--test-dir', mock_bld, '-R', '^core_uarch$'], cwd=tmp)
+rargs_env = lk._build_cmd_to_remote_args('devola', ['ctest'], cmd_info=c_env_ok)
+c_env_acc = lk.classify_build_cmd(['env', 'XSPE_ACCEPT=ON', 'ctest', '--test-dir', mock_bld, '-R', '^a$'], cwd=tmp)
+c_env_disp = lk.classify_build_cmd(['env', 'DISPLAY=:0', 'ctest', '--test-dir', mock_bld, '-R', '^a$'], cwd=tmp)
+c_sete = lk.classify_build_cmd(['bash', '-c', 'set -e; cmake --build %s --target foo && ctest --test-dir %s -R ^foo$' % (mock_bld, mock_bld)], cwd=tmp)
+c_tmp_ext = lk.classify_build_cmd(['ctest', '--test-dir', mock_bld, '-R', '^a$', '-S', '/tmp/unrelated_scratch.cmake'], cwd=tmp)
+c_gemini = lk.classify_build_cmd(['ctest', '--test-dir', mock_bld, '-R', '^a$', '/home/dravee/.gemini/brain/x'], cwd=tmp)
+c_adb = lk.classify_build_cmd(['adb', 'shell', 'ls'], cwd=tmp)
+c_perf = lk.classify_build_cmd(['perf', 'stat', 'ctest', '--test-dir', mock_bld, '-R', '^a$'], cwd=tmp)
+ok('classify_build_cmd unwraps env/set -e safely and rejects XSPE_ACCEPT=ON, DISPLAY, /tmp scratch, .gemini, adb, perf',
+   c_env_ok['offloadable'] and c_env_ok['kind'] == 'ctest'
+   and any('XSPE_ISEL_SUPEROPT=OFF' in x for x in rargs_env)
+   and not any('XSPE_CTIL_WORKERS' in x for x in rargs_env)
+   and c_sete['offloadable'] and c_sete['targets'] == ['foo'] and c_sete['ctest_regex'] == '^foo$'
+   and not c_env_acc['offloadable'] and not c_env_disp['offloadable']
+   and not c_tmp_ext['offloadable'] and not c_gemini['offloadable']
+   and not c_adb['offloadable'] and not c_perf['offloadable'])
+
+# CPU gate & high-load threshold checks
+loc_gate = lk.score_local_host('cpu b1 | builds 3/10 | gpu free', 12, 2.0, {'cap': 12, 'speed': 1.0}, procs_running=18)
+loc_busy8 = lk.score_local_host('cpu b1 | builds 4/10 | gpu free', 12, 8.5, {'cap': 12, 'speed': 1.0}, procs_running=4)
+ok('score_local_host marks CPU gate saturated (procs_running >= 1.5*ncpu) as blocked score 0.0',
+   loc_gate['blocked'] and loc_gate['score'] == 0.0 and loc_gate['status'] == 'cpu-gate')
+
 # Smart host scoring & auto-routing decisions
 rem = [
     lk.score_remote_host('devola', {'cap': 8, 'speed': 0.9}, {'ok': True, 'probe': {'os': 'freebsd', 'ncpu': 8, 'load': 0.5, 'free_mb': 80000}}),
@@ -113,10 +141,9 @@ ch_b1, _, _ = lk.choose_optimal_host(loc_meas, rem, c_ctest)
 ok('auto-route (b1): local blocked by measure spills to best free LAN host (devola)',
    loc_meas['score'] == 0.0 and ch_b1 == 'devola')
 
-# (b2) Local overloaded (load 10.5 on 12c -> 1.5 free) -> spills to devola (6.75)
-loc_hot = lk.score_local_host('cpu b1 | builds 3/10 | gpu free', 12, 10.5, {'cap': 12, 'speed': 1.0})
-ch_b2, _, _ = lk.choose_optimal_host(loc_hot, rem, c_ctest)
-ok('auto-route (b2): heavily loaded local spills automatically to best LAN host (devola)', ch_b2 == 'devola')
+# (b2) Local overloaded (load 8.5 on 12c -> 3.5 free, bonus dropped) -> spills to devola (6.75)
+ch_b2, _, _ = lk.choose_optimal_host(loc_busy8, rem, c_ctest)
+ok('auto-route (b2): heavily loaded local (>=67% cap) spills automatically to best LAN host (devola)', ch_b2 == 'devola')
 
 # (b3) Pure-Lisp ctil with Poco F8 available -> routes to poco (8c * 1.1 = 8.8) when local busy
 rem_poco = rem + [lk.score_remote_host('poco', {'cap': 8, 'speed': 1.1}, {'ok': True, 'probe': {'os': 'android-arm64', 'ncpu': 8, 'load': 0.0, 'free_mb': 40000}})]
@@ -152,8 +179,10 @@ fake_st = os.path.join(tmp, 'fake-slow-st.py')
 open(fake_st, 'w').write('import time; time.sleep(20)\n')
 orig_st = lk.SHARED_TEST_PY
 orig_load = lk.loadavg_1m
+orig_pr = lk.procs_running_now
 lk.SHARED_TEST_PY = fake_st
 lk.loadavg_1m = lambda: 0.2
+lk.procs_running_now = lambda: 1
 os.environ['LOCK_REMOTE_PULLBACK_AFTER'] = '1'
 os.environ['LOCK_REMOTE_PULLBACK_POLL'] = '1'
 os.environ['CLAUDE_LOCK_DIR'] = os.path.join(tmp, 'pb-locks')
@@ -167,6 +196,7 @@ try:
 finally:
     lk.SHARED_TEST_PY = orig_st
     lk.loadavg_1m = orig_load
+    lk.procs_running_now = orig_pr
     os.environ.pop('LOCK_REMOTE_PULLBACK_AFTER', None)
     os.environ.pop('LOCK_REMOTE_PULLBACK_POLL', None)
 
@@ -393,5 +423,70 @@ bpat_rc=$?
 check "portable LOCK_PATIENCE defer lets shared build run while urgent holder blocks measure" \
     '[ $bpat_rc = 0 ] && [ -e "$T/pat-b.ran" ] && [ ! -e "$T/pat-m.ran" ]'
 touch "$T/pat-u.go"; wait "$patu" "$patm"
+
+# 15. lock.sh build transparent delegation to lock.py auto-spill + opt-out guards + infra fallback
+mkdir -p "$T/spill-src/tools/ci" "$T/spill-bld" "$T/spill-bin" "$T/spill-locks"
+echo '# mock' > "$T/spill-src/tools/ci/run-tests.py"
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\n' "$T/spill-src" > "$T/spill-bld/CMakeCache.txt"
+cat > "$T/spill-hosts.json" <<'EOS'
+{"archive": "/tmp/spill-arch",
+ "hosts": {"ws": {"local": true, "repo": "/tmp/r", "build": "/tmp/b", "cap": 4, "speed": 1.0},
+           "farbox": {"ssh": "farbox", "repo": "/tmp/fb/repo", "build": "/tmp/fb/build", "cap": 8, "speed": 1.0}}}
+EOS
+cat > "$T/spill-bin/ssh" <<'EOS'
+#!/bin/sh
+case "$*" in
+  *"sh -s"*)
+    body=$(cat)
+    case "$body" in
+      *"offload_busy"*)
+        printf 'os Linux\nncpu 8\nmem_mb 16384\nfree_mb 50000\nload 0.1\nrun 0\nhas_rsync 1\nhas_crsh 0\nhas_ccache 0\noffload_busy 0\n'
+        exit 0 ;;
+      *)
+        if [ -e "__FAIL_INFRA__" ]; then exit 255; fi
+        echo "REMOTE_RAN_ON_FARBOX"
+        exit 0 ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+EOS
+sed -i "s|__FAIL_INFRA__|$T/fail-infra|g" "$T/spill-bin/ssh"
+chmod +x "$T/spill-bin/ssh"
+printf '#!/bin/sh\nexit 0\n' > "$T/spill-bin/rsync"
+chmod +x "$T/spill-bin/rsync"
+cat > "$T/spill-bin/ctest" <<'EOS'
+#!/bin/sh
+echo "LOCAL_CTEST_RAN"
+exit 0
+EOS
+chmod +x "$T/spill-bin/ctest"
+
+# (a) Local busy (measure holding CPU) + LOCK_AUTO_ROUTE=1 -> lock.sh build spills transparently to farbox!
+CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_MEASURE_REQUEUE_AFTER=0 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/sp-m.on'; until [ -e '$T/sp-m.go' ]; do sleep 0.05; done" & spm=$!
+wait_for "[ -e '$T/sp-m.on' ]"
+out=$(PATH="$T/spill-bin:$PATH" CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_AUTO_ROUTE=1 SHARED_TEST_HOSTS="$T/spill-hosts.json" \
+    bash "$TOOLS/lock.sh" build ctest --test-dir "$T/spill-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "lock.sh build transparently delegates to lock.py auto-spill when local is busy" \
+    '[ $rc = 0 ] && has "auto-routing ctest to farbox" "$out" && has "REMOTE_RAN_ON_FARBOX" "$out"'
+
+# (b) LOCK_LOCAL=1, LOCK_NO_AUTO_SPILL=1, LOCK_REMOTE=local, XSPE_ACCEPT=ON, LOCK_SH_FROM_PY=1 stay local (no recursion)
+touch "$T/sp-m.go"; wait "$spm"
+for flag in "LOCK_LOCAL=1" "LOCK_NO_AUTO_SPILL=1" "LOCK_REMOTE=local" "XSPE_ACCEPT=ON" "LOCK_SH_FROM_PY=1"; do
+    out=$(eval "$flag" PATH="\$T/spill-bin:\$PATH" CLAUDE_LOCK_DIR="\$T/spill-locks" LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+        SHARED_TEST_HOSTS="\$T/spill-hosts.json" \
+        bash "\$TOOLS/lock.sh" build ctest --test-dir "\$T/spill-bld" -R '^ctil_value$' 2>&1); rc=$?
+    check "lock.sh build stays local with $flag (no auto-spill, no recursion)" \
+        '[ $rc = 0 ] && has "LOCAL_CTEST_RAN" "$out" && ! has "auto-routing" "$out"'
+done
+
+# (c) Remote infrastructure failure (ssh exit 255) falls back cleanly to local lock.sh build
+touch "$T/fail-infra"
+out=$(PATH="$T/spill-bin:$PATH" CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_AUTO_ROUTE=1 SHARED_TEST_HOSTS="$T/spill-hosts.json" LOCK_PROC_STAT="$T/spill-stat" \
+    bash -c "printf 'procs_running 99\n' > '$T/spill-stat'; bash '$TOOLS/lock.sh' build ctest --test-dir '$T/spill-bld' -R '^ctil_value$'" 2>&1); rc=$?
+check "remote infra failure (exit 255) gracefully falls back to local build" \
+    '[ $rc = 0 ] && has "falling back to local" "$out" && has "LOCAL_CTEST_RAN" "$out"'
 
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
