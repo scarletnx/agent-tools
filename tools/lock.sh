@@ -57,7 +57,7 @@
 # since it started (low to medium to high), never to urgent; status shows "(aged from LEVEL)".
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
 #                           builds never wait for a measurement, and without the split they give way as before
-# LOCK_PATIENCE (minutes, default 15): an exclusive request on the CPU lock that shared holders still keep out that long
+# LOCK_PATIENCE (minutes, default 5): an exclusive request on the CPU lock that shared holders still keep out that long
 # after it asked defers: the shared requests stop giving way to it, and it gets in whenever the CPU lock is free.
 # LOCK_RETRY (minutes, default 15): it asks again that long after it deferred, once the holders that kept it out are
 # gone.
@@ -397,7 +397,7 @@ minutes() { # NAME DEFAULT: in mins the minutes the variable NAME gives, DEFAULT
 
 waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETRY, LOCK_DRAIN), read by every request
     # that takes a lock, so that a wrong value shows on the first call that has it
-    minutes LOCK_PATIENCE 15 || return 2
+    minutes LOCK_PATIENCE 5 || return 2
     patience=$us patience_min=$mins
     minutes LOCK_RETRY 15 || return 2
     retry=$us retry_min=$mins
@@ -1785,6 +1785,7 @@ show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then w
         [ "$state" = HOLDS ] && p=$(owner "$p" "$file")
         level_of "$p"
         [ "$state" = waits ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue # listed below, as it defers
+        [ "$state" = waits ] && [ -n "$rq" ] && p=$rq
         tg=; if [ -n "$rq" ] && sped "$rq"; then lv=urgent tg=" (speed-up)"; fi
         [ -n "$tg" ] || [ -z "$rq" ] || why_tag "$rq"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")" "$tg"

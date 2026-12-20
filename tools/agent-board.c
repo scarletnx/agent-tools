@@ -1012,6 +1012,25 @@ static double at_today(const char *hms, double now) {
     return (double)ts;
 }
 
+static double at_upcoming(const char *hms, double now) {
+    int h = 0, m = 0, s = 0;
+    if (sscanf(hms, "%d:%d:%d", &h, &m, &s) != 3) return now;
+    time_t now_s = (time_t)floor(now);
+    struct tm tm_buf;
+    localtime_r(&now_s, &tm_buf);
+    tm_buf.tm_hour = h;
+    tm_buf.tm_min = m;
+    tm_buf.tm_sec = s;
+    tm_buf.tm_isdst = -1;
+    time_t ts = mktime(&tm_buf);
+    if ((double)ts < now - 60.0) {
+        tm_buf.tm_mday += 1;
+        tm_buf.tm_isdst = -1;
+        ts = mktime(&tm_buf);
+    }
+    return (double)ts;
+}
+
 static void agent_of(const char *owner, const char *label, char **out_who, char **out_what) {
     if (owner && strcmp(owner, "an agent") == 0) owner = "";
     if (owner && *owner) {
@@ -1124,6 +1143,8 @@ typedef struct {
     char *text;
     double since;
     bool has_since;
+    double wait_until;
+    bool has_wait_until;
     int cmd_pid;
     long limit;
     bool has_limit;
@@ -1170,6 +1191,7 @@ static LockJobs lock_jobs_clone(const LockJobs *src) {
         d->owner = xstrdup(s->owner);
         d->text = xstrdup(s->text);
         d->since = s->since; d->has_since = s->has_since;
+        d->wait_until = s->wait_until; d->has_wait_until = s->has_wait_until;
         d->cmd_pid = s->cmd_pid;
         d->limit = s->limit; d->has_limit = s->has_limit;
         d->holds = s->holds; d->older = s->older;
@@ -1281,6 +1303,51 @@ static bool match_runs_line(const char *line, char *hms, int *pid) {
     return true;
 }
 
+static bool is_hms_at(const char *p) {
+    return isdigit((unsigned char)p[0]) && isdigit((unsigned char)p[1]) && p[2] == ':' &&
+           isdigit((unsigned char)p[3]) && isdigit((unsigned char)p[4]) && p[5] == ':' &&
+           isdigit((unsigned char)p[6]) && isdigit((unsigned char)p[7]);
+}
+
+/* Parse indented lock.sh status detail lines under a waiting/holding entry, e.g.:
+ *   "waiting since 22:20:31 (2 min); defers at 22:35:31 (LOCK_PATIENCE=15 min) ..."
+ *   "waiting since 22:20:31 (2 min), 1st in line"
+ *   "holding since 16:59:00 (1 min)"
+ *   "waits for '...' (pid ...), since 16:59:00 (1 min)"
+ *   "asks again at 22:40:31 (LOCK_RETRY=5 min) ..."
+ */
+static bool match_wait_detail_line(const char *line, char *since_hms, char *until_hms) {
+    since_hms[0] = '\0';
+    until_hms[0] = '\0';
+    const char *p = line;
+    while (*p == ' ' || *p == '\t') p++;
+    if (strncmp(p, "waiting since ", 14) == 0 && is_hms_at(p + 14)) {
+        memcpy(since_hms, p + 14, 8);
+        since_hms[8] = '\0';
+    } else if (strncmp(p, "holding since ", 14) == 0 && is_hms_at(p + 14)) {
+        memcpy(since_hms, p + 14, 8);
+        since_hms[8] = '\0';
+    } else if (strncmp(p, "waits for ", 10) == 0) {
+        const char *sc = strstr(p, ", since ");
+        if (sc && is_hms_at(sc + 8)) {
+            memcpy(since_hms, sc + 8, 8);
+            since_hms[8] = '\0';
+        }
+    }
+    const char *df = strstr(p, "defers at ");
+    if (df && is_hms_at(df + 10)) {
+        memcpy(until_hms, df + 10, 8);
+        until_hms[8] = '\0';
+    } else {
+        const char *aa = strstr(p, "asks again at ");
+        if (aa && is_hms_at(aa + 14)) {
+            memcpy(until_hms, aa + 14, 8);
+            until_hms[8] = '\0';
+        }
+    }
+    return since_hms[0] != '\0' || until_hms[0] != '\0';
+}
+
 static LockJobs lock_jobs_fetch(double now) {
     LockJobs lj = {0};
     char *argv[] = {"bash", g_cfg.lock, "status", NULL};
@@ -1309,7 +1376,7 @@ static LockJobs lock_jobs_fetch(double now) {
             section[sl] = '\0';
             last_idx = SIZE_MAX;
         } else {
-            char verb[16], how[64], level[16], label[4096], hms[16];
+            char verb[16], how[64], level[16], label[4096], hms[16], until_hms[16];
             int pid = 0;
             if (match_lock_line(p, verb, how, sizeof(how), level, &pid, label, sizeof(label))) {
                 LockJob *j = lock_jobs_find_or_add(&lj, label, map_verb_state(verb), level);
@@ -1337,6 +1404,16 @@ static LockJobs lock_jobs_fetch(double now) {
                 free(j->state); j->state = xstrdup("running");
                 if (!j->cmd_pid) j->cmd_pid = pid;
                 if (!j->has_since) { j->since = at_today(hms, now); j->has_since = true; }
+            } else if (last_idx != SIZE_MAX && match_wait_detail_line(p, hms, until_hms)) {
+                LockJob *j = &lj.v[last_idx];
+                if (hms[0] && !j->has_since) {
+                    j->since = at_today(hms, now);
+                    j->has_since = true;
+                }
+                if (until_hms[0] && !j->has_wait_until) {
+                    j->wait_until = at_upcoming(until_hms, now);
+                    j->has_wait_until = true;
+                }
             }
         }
         if (!nl) break;
@@ -1352,12 +1429,14 @@ static LockJobs lock_jobs_fetch(double now) {
     for (size_t i = 0; i < lj.len; i++) {
         LockJob *j = &lj.v[i];
         if (strcmp(j->state, "running") != 0) {
-            double best = -1.0;
-            for (size_t k = 0; k < j->npids; k++) {
-                double ps = proc_start(j->pids[k]);
-                if (ps > 0.0 && (best < 0.0 || ps < best)) best = ps;
+            if (!j->has_since) {
+                double best = -1.0;
+                for (size_t k = 0; k < j->npids; k++) {
+                    double ps = proc_start(j->pids[k]);
+                    if (ps > 0.0 && (best < 0.0 || ps < best)) best = ps;
+                }
+                if (best > 0.0) { j->since = best; j->has_since = true; }
             }
-            if (best > 0.0) { j->since = best; j->has_since = true; }
             j->older = j->holds && j->has_since && j->since < lock_changed;
         }
         if (strncmp(j->label, "DraVee watches", 14) == 0)
@@ -2155,8 +2234,12 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
             row.cells[0] = cell_str("-");
             row.cells[1] = cell_str("-");
         }
-        row.cells[2] = (g == 0 && j->has_since && j->has_limit)
-            ? cell_left(j->since + (double)j->limit) : cell_str("-");
+        if (g == 0 && j->has_since && j->has_limit)
+            row.cells[2] = cell_left(j->since + (double)j->limit);
+        else if (g == 1 && j->has_wait_until)
+            row.cells[2] = cell_left(j->wait_until);
+        else
+            row.cells[2] = cell_str("-");
 
         char pids[32];
         snprintf(pids, sizeof(pids), "%d", pid);

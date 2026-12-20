@@ -801,7 +801,7 @@ case_minutes() { # LOCK_PATIENCE and LOCK_RETRY take whole or decimal minutes; a
     LOCK_PATIENCE=soon LOAD_MAX=1000 lk measure touch "$T/ran" 2> "$T/err"; rc=$?
     check "LOCK_PATIENCE=soon is refused (exit $rc) and its command does not run" "[ $rc = 2 ] && [ ! -e '$T/ran' ]"
     check "the refusal names the value given and the one unset gives: $(cat "$T/err")" \
-        "grep -qx \"lock.sh: LOCK_PATIENCE='soon' is not a number of minutes from 0 to 999999 (such as 10 or 0.5); unset, it is 15\" '$T/err'"
+        "grep -qx \"lock.sh: LOCK_PATIENCE='soon' is not a number of minutes from 0 to 999999 (such as 10 or 0.5); unset, it is 5\" '$T/err'"
     LOCK_RETRY=-1 lk build touch "$T/ran" 2> "$T/err"; rc=$?
     check "LOCK_RETRY=-1 is refused on a build too (exit $rc): $(cat "$T/err")" \
         "[ $rc = 2 ] && [ ! -e '$T/ran' ] && grep -qx \"lock.sh: LOCK_RETRY='-1' is not a number of minutes from 0 to 999999 (such as 10 or 0.5); unset, it is 15\" '$T/err'"
