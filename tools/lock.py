@@ -8,7 +8,11 @@ One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload
     lock.py build CMD...          smart auto-placement across local & LAN hosts (spills over automatically
                                   when local is busy/blocked or a LAN host has more free capacity, for
                                   offloadable xspe builds/tests/ctil; pass --local to force local)
-    lock.py measure CMD...        exclusive CPU lock (waits for builds to drain)
+    lock.py measure [OPTS] CMD... smart measurement planner & runner: auto-selects host(s) (local vs
+                                  LAN/multi-arch), calculates run count (default 3; exports LOCK_MEASURE_RUNS),
+                                  and supports --repeat stats (median/min/max/CV%), --adaptive, --budget-sec,
+                                  --multi / --hosts, --plan-only / --dry-run, and --json
+    lock.py measure-plan [OPTS] [CMD...]  print computed measurement plan (host matrix + run count) without running
     lock.py gpu CMD...            exclusive GPU lock, then shared CPU lock (with deadlock-free backoff)
     lock.py play CMD...           alias for gpu with LOCK_LABEL="a person watches: ..."
     lock.py gpu-shared CMD...     shared GPU lock + shared CPU lock (correctness tests)
@@ -36,7 +40,7 @@ One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload
 
 Exit codes: command's exit status; 2 on refused argument/config; 3 on disk floor / busy timeout / host error.
 """
-import contextlib, ctypes, errno, glob, importlib.util, json, os, re, shlex, shutil, signal, subprocess, sys, time
+import contextlib, ctypes, errno, glob, importlib.util, json, math, os, platform, re, shlex, shutil, signal, statistics, subprocess, sys, tempfile, threading, time
 
 if sys.platform != 'win32':
     import fcntl
@@ -47,6 +51,7 @@ SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
 
 LEVEL_RANK = {'urgent': 4, 'high': 3, 'medium': 2, 'low': 1}
 LEVELS_STR = 'urgent, high, medium, low'
+DEFAULT_MEASURE_RUNS = 3
 SHARED_TEST_SUBCMDS = ('test', 'remote', 'cache-server', 'cache-sync', 'poco-ctil')
 LINUX_ONLY_CMDS = ('speedup', 'pause', 'resume', 'rerun', 'requeue', '_cmd', '_lane', '_hold', '_gpu', '_gpus')
 
@@ -610,6 +615,8 @@ class PortableLockEngine:
         ):
             if not env.get(k, '').strip():
                 env[k] = val
+        if mode in ('measure', 'gpu-measure') and not env.get('LOCK_MEASURE_RUNS', '').strip():
+            env['LOCK_MEASURE_RUNS'] = str(DEFAULT_MEASURE_RUNS)
         return jobs, env
 
     def _run_child(self, cmd, env, state, mode):
@@ -1667,6 +1674,586 @@ def format_route_table(chosen, reason, rows, elapsed_ms):
     return '\n'.join(lines)
 
 
+# ---------------------------------------------------------------- smart measurement planner & runner
+
+MEASURE_LOCAL_ONLY_BINS = frozenset((
+    'amberlith', 'xspe-run', 'vkcube', 'glxgears', 'glmark2', 'x11perf',
+))
+MEASURE_FLAGS_WITH_VAL = frozenset(('--host', '--hosts', '--runs', '--max-runs', '--budget-sec'))
+MEASURE_FLAGS_BOOL = frozenset(('--local', '--multi', '--repeat', '--adaptive', '--plan-only', '--dry-run', '--json'))
+
+
+def parse_measure_args(argv, global_target_host=None):
+    """Parse optional measure flags before CMD (stopped by -- or the first non-flag token).
+    Unknown flags after `measure` are refused with exit 2 (preserving lock.sh's contract)."""
+    opts = {
+        'host': global_target_host,   # None ('auto'), 'local', or explicit host name
+        'hosts': None,                # None, 'auto', 'all', or comma-separated list
+        'multi': False,
+        'runs': 'auto',               # 'auto' or positive int
+        'repeat': False,
+        'adaptive': False,
+        'max_runs': 5,
+        'budget_sec': 0.0,
+        'plan_only': False,
+        'as_json': False,
+    }
+    rest = list(argv or ())
+    while rest:
+        a = rest[0]
+        if a == '--':
+            rest.pop(0)
+            break
+        if not a.startswith('-'):
+            break
+        if a == '--local':
+            opts['host'] = 'local'
+            rest.pop(0)
+        elif a == '--multi':
+            opts['multi'] = True
+            rest.pop(0)
+        elif a == '--repeat':
+            opts['repeat'] = True
+            rest.pop(0)
+        elif a == '--adaptive':
+            opts['adaptive'] = True
+            rest.pop(0)
+        elif a in ('--plan-only', '--dry-run'):
+            opts['plan_only'] = True
+            rest.pop(0)
+        elif a == '--json':
+            opts['as_json'] = True
+            rest.pop(0)
+        elif a in MEASURE_FLAGS_WITH_VAL or any(a.startswith(f + '=') for f in MEASURE_FLAGS_WITH_VAL):
+            if '=' in a:
+                flag, val = a.split('=', 1)
+                rest.pop(0)
+            else:
+                if len(rest) < 2:
+                    raise Refused('%s requires a value' % a)
+                flag, val = a, rest[1]
+                rest = rest[2:]
+            val = val.strip()
+            if flag == '--host':
+                opts['host'] = None if val in ('', 'auto') else val
+            elif flag == '--hosts':
+                if not val:
+                    raise Refused('--hosts requires auto, all, or a comma-separated host list')
+                opts['hosts'] = val
+                opts['multi'] = True
+            elif flag == '--runs':
+                if val.lower() == 'auto':
+                    opts['runs'] = 'auto'
+                else:
+                    opts['runs'] = parse_positive_int('--runs', val, 1, 100)
+            elif flag == '--max-runs':
+                opts['max_runs'] = parse_positive_int('--max-runs', val, 1, 100)
+            elif flag == '--budget-sec':
+                try:
+                    bv = float(val)
+                except ValueError:
+                    raise Refused("--budget-sec=%r is not a number of seconds" % val)
+                if bv < 0:
+                    raise Refused("--budget-sec=%r must be >= 0" % val)
+                opts['budget_sec'] = bv
+        else:
+            raise Refused("measure '%s': no option goes after the mode, the command comes first" % a)
+    if isinstance(opts['runs'], int) and opts['max_runs'] < opts['runs']:
+        opts['max_runs'] = opts['runs']
+    return opts, rest
+
+
+def host_platform_key(name, os_name):
+    """Return normalized (os, arch) platform tuple for distinct-architecture multi-system selection."""
+    if name == 'local':
+        arch = platform.machine().lower()
+        if arch in ('x86_64', 'amd64'):
+            arch = 'x86_64'
+        elif arch in ('aarch64', 'arm64'):
+            arch = 'arm64'
+        os_norm = 'linux' if sys.platform.startswith('linux') else sys.platform
+        return (os_norm, arch)
+    s = str(os_name or '').lower()
+    if 'android' in s or 'arm64' in s or 'aarch64' in s or name == 'poco':
+        return ('android', 'arm64')
+    if 'freebsd' in s:
+        return ('freebsd', 'x86_64')
+    if 'darwin' in s or 'macos' in s:
+        return ('macos', 'arm64')
+    return ('linux', 'x86_64')
+
+
+def classify_measure_cmd(cmd, cwd=None):
+    """Classify a measurement command for host placement & multi-system eligibility.
+    Local GPU/X11/perf/adb/scratch/local-binary commands always stay local."""
+    if not cmd:
+        return {
+            'offloadable': True, 'multi_capable': True, 'kind': 'probe',
+            'reason': 'plan inspection', 'src': None, 'machine': 'ps3',
+            'targets': [], 'ctest_regex': None, 'ctil_args': [], 'extra_env': {}, 'cmd': [],
+        }
+    exe = os.path.basename(cmd[0])
+    if exe in MEASURE_LOCAL_ONLY_BINS or any(
+        os.path.basename(t) in MEASURE_LOCAL_ONLY_BINS for t in cmd[:3]
+    ):
+        return {
+            'offloadable': False, 'multi_capable': False, 'kind': 'local',
+            'reason': 'requires local GPU/display (%s)' % exe, 'src': None, 'machine': 'ps3',
+            'targets': [], 'ctest_regex': None, 'ctil_args': [], 'extra_env': {}, 'cmd': list(cmd),
+        }
+    info = classify_build_cmd(cmd, cwd=cwd)
+    info['multi_capable'] = bool(info.get('offloadable'))
+    return info
+
+
+def compute_run_stats(durations):
+    """Compute timing summary statistics (median, min, max, mean, stdev, CV%) for a list of run durations."""
+    vals = [float(x) for x in durations]
+    if not vals:
+        return {'count': 0, 'median_s': 0.0, 'min_s': 0.0, 'max_s': 0.0, 'mean_s': 0.0, 'stdev_s': 0.0, 'cv_pct': 0.0}
+    med = statistics.median(vals)
+    mn = min(vals)
+    mx = max(vals)
+    mean = sum(vals) / len(vals)
+    stdev = statistics.stdev(vals) if len(vals) >= 2 else 0.0
+    cv = (stdev / mean * 100.0) if (len(vals) >= 2 and mean > 0.0) else 0.0
+    return {
+        'count': len(vals),
+        'median_s': round(med, 4),
+        'min_s': round(mn, 4),
+        'max_s': round(mx, 4),
+        'mean_s': round(mean, 4),
+        'stdev_s': round(stdev, 4),
+        'cv_pct': round(cv, 2),
+    }
+
+
+def decide_next_measure_run(durations, target_runs=DEFAULT_MEASURE_RUNS, adaptive=False, max_runs=5, budget_sec=0.0):
+    """Decide whether to execute another measurement run.
+    Returns (should_continue: bool, reason: str).
+    Rules:
+      - Baseline target is 3 runs (DraVee's standing rule).
+      - Budget guard: if budget_sec > 0 and elapsed + projected_next > budget_sec, stop (allows 1-2 runs on >10m cold runs).
+      - Adaptive (opt-in): after target_runs, if fast (<10s median) and noisy (CV > 5%), allow up to max_runs (default 5);
+        for slow workloads (>=30s) or stable runs (CV <= 5%), strictly cap at target_runs."""
+    n = len(durations)
+    if n == 0:
+        return True, 'initial run'
+    st = compute_run_stats(durations)
+    elapsed = sum(durations)
+    if budget_sec and budget_sec > 0.0 and (elapsed + st['median_s']) > budget_sec:
+        return False, 'budget %.0fs reached (elapsed %.1fs + next ~%.1fs)' % (budget_sec, elapsed, st['median_s'])
+    if n < target_runs:
+        return True, 'reaching target %d runs (%d/%d)' % (target_runs, n, target_runs)
+    if not adaptive:
+        return False, 'completed target %d runs' % target_runs
+    if n >= max_runs:
+        return False, 'reached max_runs=%d' % max_runs
+    if st['median_s'] >= 30.0:
+        return False, 'slow workload (median %.1fs >= 30s) capped at %d runs' % (st['median_s'], n)
+    if st['median_s'] < 10.0 and st['cv_pct'] > 5.0:
+        return True, 'adaptive: fast (%.2fs) & noisy (CV %.1f%% > 5%%), running %d/%d' % (
+            st['median_s'], st['cv_pct'], n + 1, max_runs)
+    return False, 'stable (CV %.1f%% <= 5%%) at %d runs' % (st['cv_pct'], n)
+
+
+def plan_measure(opts, local_row, remote_rows, cmd_info):
+    """Pure measurement planner: computes selected host(s), platform matrix, run count, and explanation."""
+    all_rows = [local_row] + list(remote_rows)
+    by_name = {r['name']: r for r in all_rows}
+    for r in all_rows:
+        os_n, arch_n = host_platform_key(r['name'], r.get('os'))
+        r['platform_os'] = os_n
+        r['platform_arch'] = arch_n
+
+    # Run count baseline
+    if opts['runs'] == 'auto':
+        planned_runs = DEFAULT_MEASURE_RUNS
+        runs_reason = 'auto baseline (%d runs%s%s)' % (
+            DEFAULT_MEASURE_RUNS,
+            '; adaptive up to %d if <10s & CV>5%%' % opts['max_runs'] if opts['adaptive'] else '',
+            '; budget %.0fs' % opts['budget_sec'] if opts['budget_sec'] > 0 else '',
+        )
+    else:
+        planned_runs = int(opts['runs'])
+        runs_reason = 'explicit --runs %d' % planned_runs
+
+    offloadable = bool(cmd_info.get('offloadable'))
+    kind = cmd_info.get('kind', 'local')
+
+    def _remote_usable(r):
+        if r['name'] == 'poco' and kind not in ('ctil', 'probe'):
+            return False
+        return r.get('score', 0.0) > 0.0
+
+    # Host selection
+    selected = []
+    host_reason = ''
+    want_multi = bool(opts.get('multi') or opts.get('hosts'))
+    explicit_hosts = opts.get('hosts')
+
+    if want_multi:
+        if explicit_hosts and explicit_hosts not in ('auto', 'all'):
+            raw_list = [h.strip() for h in explicit_hosts.split(',') if h.strip()]
+            seen = set()
+            for h in raw_list:
+                if h not in by_name:
+                    raise Refused("unknown measure host %r (available: %s)" % (h, ', '.join(sorted(by_name))))
+                if h not in seen:
+                    selected.append(h)
+                    seen.add(h)
+            host_reason = 'explicit multi-host list (%s)' % ', '.join(selected)
+        elif not offloadable:
+            selected = ['local']
+            host_reason = 'local-only (%s); multi-host skipped' % cmd_info.get('reason', 'not offloadable')
+        elif explicit_hosts == 'all':
+            selected = ['local']
+            eligible = [r for r in remote_rows if _remote_usable(r)]
+            eligible.sort(key=lambda r: (-r['score'], r['name']))
+            selected += [r['name'] for r in eligible]
+            host_reason = 'all healthy hosts (%d systems)' % len(selected)
+        else:
+            # Smart distinct-(os, arch) selection: always include local + best healthy host per distinct platform
+            selected = ['local']
+            covered = {(local_row['platform_os'], local_row['platform_arch'])}
+            eligible = [r for r in remote_rows if _remote_usable(r)]
+            eligible.sort(key=lambda r: (-r['score'], r['name']))
+            for r in eligible:
+                pk = (r['platform_os'], r['platform_arch'])
+                if pk not in covered:
+                    selected.append(r['name'])
+                    covered.add(pk)
+            # If no other distinct OS/arch was reachable, add best free remote for multi-host comparison
+            if len(selected) == 1 and eligible:
+                selected.append(eligible[0]['name'])
+            plats = ['%s (%s/%s)' % (n, by_name[n]['platform_os'], by_name[n]['platform_arch']) for n in selected]
+            host_reason = 'multi-system distinct architectures: %s' % ', '.join(plats)
+    else:
+        target = opts.get('host')
+        if target == 'local':
+            selected = ['local']
+            host_reason = 'pinned local'
+        elif target and target != 'auto':
+            if target not in by_name:
+                raise Refused("unknown measure host %r (available: %s)" % (target, ', '.join(sorted(by_name))))
+            selected = [target]
+            host_reason = 'pinned --host %s' % target
+        elif not offloadable:
+            selected = ['local']
+            host_reason = 'local-only: %s' % cmd_info.get('reason', 'not offloadable')
+        else:
+            eligible = [r for r in remote_rows if _remote_usable(r)]
+            eligible.sort(key=lambda r: (-r['score'], -r['free'], r['name']))
+            # Measurements prefer clean local Zen 4 PC when free; spill when local blocked or clearly overloaded
+            if eligible and (local_row.get('blocked') or eligible[0]['score'] > local_row['score'] + 2.0):
+                best = eligible[0]
+                selected = [best['name']]
+                host_reason = 'local %s (score %.1f); routing measure to %s (score %.1f)' % (
+                    local_row.get('status', 'busy'), local_row['score'], best['name'], best['score'])
+            else:
+                selected = ['local']
+                host_reason = 'local optimal for exclusive measure (score %.1f)' % local_row['score']
+
+    return {
+        'hosts': selected,
+        'multi': len(selected) > 1,
+        'runs': planned_runs,
+        'runs_reason': runs_reason,
+        'adaptive': bool(opts['adaptive']),
+        'max_runs': int(opts['max_runs']),
+        'budget_sec': float(opts['budget_sec']),
+        'repeat': bool(opts['repeat']),
+        'host_reason': host_reason,
+        'cmd_kind': kind,
+        'offloadable': offloadable,
+        'rows': all_rows,
+    }
+
+
+def evaluate_measure_plan(cmd, opts, use_portable):
+    """Live parallel probe + measurement plan calculation. Returns (plan, cmd_info, elapsed_ms)."""
+    t0 = time.perf_counter()
+    info = classify_measure_cmd(cmd)
+    line = _probe_local_line(use_portable)
+
+    st = _load_shared_test()
+    hfile = st.default_hosts_file()
+    ws_cfg, remotes = None, {}
+    if os.path.isfile(hfile):
+        try:
+            cfg = st.load_hosts(hfile)
+            for k, v in cfg['hosts'].items():
+                if v.get('ssh'):
+                    remotes[k] = v
+                elif ws_cfg is None:
+                    ws_cfg = v
+        except Exception:
+            pass
+
+    local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg, procs_running=procs_running_now())
+    need_probe = bool(
+        (opts.get('host') not in ('local',) or opts.get('multi') or opts.get('hosts'))
+        and (info.get('offloadable') or (opts.get('hosts') and opts.get('hosts') not in ('auto', 'all')) or (opts.get('host') and opts.get('host') not in (None, 'local', 'auto')))
+    )
+    remote_rows = []
+    if need_probe and remotes:
+        ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
+        probed = st.probe_remote_hosts_cached(remotes, ttl=ttl, timeout=3.5)
+        min_free = float(os.environ.get('LOCK_REMOTE_MIN_FREE_MB', '2048'))
+        remote_rows = [
+            score_remote_host(k, v, probed.get(k), min_free_mb=min_free, active_jobs=st.remote_active_count(k))
+            for k, v in remotes.items()
+        ]
+        want_poco = (info.get('kind') in ('ctil', 'probe')
+                     or opts.get('host') == 'poco'
+                     or (opts.get('hosts') and 'poco' in opts.get('hosts').split(',')))
+        if want_poco:
+            poco_ent = st.probe_poco_cached(ttl=ttl)
+            if poco_ent.get('ok'):
+                remote_rows.append(score_remote_host('poco', {'cap': 8, 'speed': 1.1}, poco_ent, min_free_mb=512))
+
+    plan = plan_measure(opts, local_row, remote_rows, info)
+    return plan, info, (time.perf_counter() - t0) * 1000.0
+
+
+def format_measure_plan(plan, elapsed_ms):
+    lines = ['%-8s %-14s %4s %5s %6s %6s  %s' % ('HOST', 'PLATFORM', 'CAP', 'LOAD', 'FREE', 'SCORE', 'STATUS')]
+    sel = set(plan['hosts'])
+    for r in plan['rows']:
+        mark = '*' if r['name'] in sel else ' '
+        plat = '%s/%s' % (r.get('platform_os', '?'), r.get('platform_arch', '?'))
+        lines.append('%s%-7s %-14s %4d %5.2f %6.2f %6.2f  %s' % (
+            mark, r['name'], plat[:14], r['cap'], r['load'], r['free'], r['score'], r['status']))
+    lines.append('hosts: %s (%s)' % (', '.join(plan['hosts']), plan['host_reason']))
+    lines.append('runs:  %d (%s)%s' % (
+        plan['runs'], plan['runs_reason'],
+        ' [wrapper --repeat]' if plan['repeat'] else ' [via LOCK_MEASURE_RUNS]'))
+    lines.append('probed in %.0f ms' % elapsed_ms)
+    return '\n'.join(lines)
+
+
+def format_measure_results(results):
+    lines = ['%-8s %-14s %4s %3s %9s %9s %9s %7s' % ('HOST', 'PLATFORM', 'RUNS', 'RC', 'MEDIAN', 'MIN', 'MAX', 'CV%')]
+    for r in results:
+        plat = '%s/%s' % (r.get('os', '?'), r.get('arch', '?'))
+        lines.append('%-8s %-14s %4d %3d %8.3fs %8.3fs %8.3fs %6.2f%%' % (
+            r['host'], plat[:14], r['runs'], r['rc'],
+            r['median_s'], r['min_s'], r['max_s'], r['cv_pct']))
+    return '\n'.join(lines)
+
+
+def _substitute_runs(cmd, runs):
+    return [tok.replace('{runs}', str(runs)) for tok in cmd]
+
+
+def _run_repeat_loop(cmd, target_runs, adaptive=False, max_runs=5, budget_sec=0.0, env=None, stdout_to_stderr=False):
+    """Execute CMD repeatedly with adaptive/budget stopping and return timing dict."""
+    run_env = dict(os.environ if env is None else env)
+    run_env['LOCK_MEASURE_RUNS'] = str(target_runs)
+    exec_cmd = _substitute_runs(cmd, target_runs)
+    durations = []
+    last_rc = 0
+    stop_reason = ''
+    out_stream = sys.stderr if stdout_to_stderr else None
+    while True:
+        should_go, why = decide_next_measure_run(durations, target_runs, adaptive, max_runs, budget_sec)
+        if not should_go:
+            stop_reason = why
+            break
+        t0 = time.perf_counter()
+        p = subprocess.run(exec_cmd, env=run_env, stdout=out_stream)
+        dt = time.perf_counter() - t0
+        durations.append(dt)
+        last_rc = p.returncode
+        if last_rc != 0:
+            stop_reason = 'command exited %d on run %d' % (last_rc, len(durations))
+            break
+    st = compute_run_stats(durations)
+    return {
+        'runs': st['count'],
+        'rc': last_rc,
+        'median_s': st['median_s'],
+        'min_s': st['min_s'],
+        'max_s': st['max_s'],
+        'mean_s': st['mean_s'],
+        'stdev_s': st['stdev_s'],
+        'cv_pct': st['cv_pct'],
+        'durations_s': [round(x, 4) for x in durations],
+        'stop_reason': stop_reason,
+    }
+
+
+def _cmd_internal_measure_repeat(argv):
+    """Internal helper invoked inside a single local exclusive `measure` lock acquisition."""
+    runs = DEFAULT_MEASURE_RUNS
+    adaptive = False
+    max_runs = 5
+    budget_sec = 0.0
+    out_file = ''
+    stdout_to_stderr = False
+    rest = list(argv)
+    while rest:
+        a = rest.pop(0)
+        if a == '--':
+            break
+        if a == '--runs':
+            runs = int(rest.pop(0))
+        elif a == '--adaptive':
+            adaptive = True
+        elif a == '--max-runs':
+            max_runs = int(rest.pop(0))
+        elif a == '--budget-sec':
+            budget_sec = float(rest.pop(0))
+        elif a == '--out':
+            out_file = rest.pop(0)
+        elif a == '--stdout-to-stderr':
+            stdout_to_stderr = True
+    res = _run_repeat_loop(rest, runs, adaptive=adaptive, max_runs=max_runs, budget_sec=budget_sec,
+                           stdout_to_stderr=stdout_to_stderr)
+    if out_file:
+        with open(out_file, 'w', encoding='utf-8') as f:
+            json.dump(res, f)
+    return res['rc']
+
+
+def _run_measure_on_host(host, cmd, plan, cmd_info, portable, as_json=False):
+    """Execute a measurement on one host ('local' or remote). Returns result dict."""
+    row = next((r for r in plan['rows'] if r['name'] == host), {})
+    os_n = row.get('platform_os') or host_platform_key(host, row.get('os'))[0]
+    arch_n = row.get('platform_arch') or host_platform_key(host, row.get('os'))[1]
+    runs = plan['runs']
+    exec_cmd = _substitute_runs(cmd, runs)
+    out_stream = sys.stderr if as_json else None
+
+    if host == 'local':
+        if plan['repeat']:
+            fd, out_path = tempfile.mkstemp(prefix='lock-mrep-', suffix='.json')
+            os.close(fd)
+            try:
+                inner = [sys.executable, os.path.realpath(__file__), '_measure-repeat',
+                         '--runs', str(runs), '--max-runs', str(plan['max_runs']),
+                         '--budget-sec', str(plan['budget_sec']), '--out', out_path]
+                if plan['adaptive']:
+                    inner.append('--adaptive')
+                if as_json:
+                    inner.append('--stdout-to-stderr')
+                inner += ['--'] + list(cmd)
+                env = dict(os.environ, LOCK_FROM_PY='1', LOCK_SH_FROM_PY='1', LOCK_MEASURE_RUNS=str(runs))
+                if not portable and sys.platform == 'linux' and os.path.isfile(LOCK_SH):
+                    p = subprocess.run(['bash', LOCK_SH, 'measure'] + inner, env=env, stdout=out_stream)
+                    rc = p.returncode
+                else:
+                    old_env = os.environ.get('LOCK_MEASURE_RUNS')
+                    os.environ['LOCK_MEASURE_RUNS'] = str(runs)
+                    try:
+                        rc = PortableLockEngine().run_mode('measure', inner)
+                    finally:
+                        if old_env is None:
+                            os.environ.pop('LOCK_MEASURE_RUNS', None)
+                        else:
+                            os.environ['LOCK_MEASURE_RUNS'] = old_env
+                res = {'runs': 0, 'rc': rc, 'median_s': 0.0, 'min_s': 0.0, 'max_s': 0.0, 'cv_pct': 0.0, 'durations_s': []}
+                if os.path.isfile(out_path) and os.path.getsize(out_path) > 0:
+                    with open(out_path, encoding='utf-8') as f:
+                        res = json.load(f)
+                res.update({'host': host, 'os': os_n, 'arch': arch_n})
+                return res
+            finally:
+                with contextlib.suppress(OSError):
+                    os.unlink(out_path)
+        t0 = time.perf_counter()
+        env = dict(os.environ, LOCK_FROM_PY='1', LOCK_SH_FROM_PY='1', LOCK_MEASURE_RUNS=str(runs))
+        if not portable and sys.platform == 'linux' and os.path.isfile(LOCK_SH):
+            rc = subprocess.run(['bash', LOCK_SH, 'measure'] + exec_cmd, env=env, stdout=out_stream).returncode
+        else:
+            old_env = os.environ.get('LOCK_MEASURE_RUNS')
+            os.environ['LOCK_MEASURE_RUNS'] = str(runs)
+            try:
+                rc = PortableLockEngine().run_mode('measure', exec_cmd)
+            finally:
+                if old_env is None:
+                    os.environ.pop('LOCK_MEASURE_RUNS', None)
+                else:
+                    os.environ['LOCK_MEASURE_RUNS'] = old_env
+        dt = time.perf_counter() - t0
+        st = compute_run_stats([dt])
+        return {'host': host, 'os': os_n, 'arch': arch_n, 'runs': runs, 'rc': rc,
+                'median_s': st['median_s'], 'min_s': st['min_s'], 'max_s': st['max_s'],
+                'cv_pct': st['cv_pct'], 'durations_s': [round(dt, 4)]}
+
+    # Remote host execution via shared-test.py (passing LOCK_MEASURE_RUNS in remote env)
+    info_copy = dict(cmd_info)
+    ee = dict(info_copy.get('extra_env') or {})
+    ee['LOCK_MEASURE_RUNS'] = str(runs)
+    info_copy['extra_env'] = ee
+    rargs = _build_cmd_to_remote_args(host, exec_cmd, cmd_info=info_copy)
+    remote_cmd = [sys.executable, SHARED_TEST_PY] + rargs
+    if plan['repeat']:
+        res = _run_repeat_loop(remote_cmd, runs, adaptive=plan['adaptive'],
+                               max_runs=plan['max_runs'], budget_sec=plan['budget_sec'],
+                               stdout_to_stderr=as_json)
+        res.update({'host': host, 'os': os_n, 'arch': arch_n})
+        return res
+    t0 = time.perf_counter()
+    rc = subprocess.run(remote_cmd, stdout=out_stream).returncode
+    dt = time.perf_counter() - t0
+    st = compute_run_stats([dt])
+    return {'host': host, 'os': os_n, 'arch': arch_n, 'runs': runs, 'rc': rc,
+            'median_s': st['median_s'], 'min_s': st['min_s'], 'max_s': st['max_s'],
+            'cv_pct': st['cv_pct'], 'durations_s': [round(dt, 4)]}
+
+
+def execute_measure(cmd, opts, portable):
+    """Plan and execute a single-host or multi-system measurement."""
+    if not cmd and not opts['plan_only']:
+        raise Refused('measure requires a command')
+    plan, cmd_info, probe_ms = evaluate_measure_plan(cmd, opts, portable)
+
+    if opts['plan_only']:
+        if opts['as_json']:
+            out = dict(plan)
+            out['probed_ms'] = round(probe_ms, 1)
+            print(json.dumps(out, indent=2))
+        else:
+            print(format_measure_plan(plan, probe_ms))
+        return 0
+
+    hosts = plan['hosts']
+    # Fast path: single local run without --repeat or --json -> direct exec (preserving lock.sh PID/signals!)
+    if hosts == ['local'] and not plan['repeat'] and not opts['as_json']:
+        exec_cmd = _substitute_runs(cmd, plan['runs'])
+        os.environ['LOCK_MEASURE_RUNS'] = str(plan['runs'])
+        if not portable and sys.platform == 'linux' and os.path.isfile(LOCK_SH):
+            env = dict(os.environ, LOCK_FROM_PY='1', LOCK_SH_FROM_PY='1', LOCK_MEASURE_RUNS=str(plan['runs']))
+            os.execvpe('bash', ['bash', LOCK_SH, 'measure'] + exec_cmd, env)
+        return PortableLockEngine().run_mode('measure', exec_cmd)
+
+    print('lock.py measure: hosts=[%s] runs=%d (%s)' % (
+        ', '.join(hosts), plan['runs'], plan['host_reason']), file=sys.stderr, flush=True)
+
+    results = [None] * len(hosts)
+    if len(hosts) == 1:
+        results[0] = _run_measure_on_host(hosts[0], cmd, plan, cmd_info, portable, as_json=opts['as_json'])
+    else:
+        def _worker(idx, h):
+            results[idx] = _run_measure_on_host(h, cmd, plan, cmd_info, portable, as_json=opts['as_json'])
+        threads = [threading.Thread(target=_worker, args=(i, h)) for i, h in enumerate(hosts)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+    if opts['as_json']:
+        print(json.dumps({'plan': {k: v for k, v in plan.items() if k != 'rows'}, 'results': results}, indent=2))
+    else:
+        print(format_measure_results(results), file=sys.stderr, flush=True)
+
+    for r in results:
+        if r and r.get('rc', 1) != 0:
+            return int(r['rc'])
+    return 0
+
+
 # ---------------------------------------------------------------- CLI dispatch
 
 def parse_global_flags(argv):
@@ -1728,6 +2315,8 @@ def main(argv=None):
         mode, tail = rest[0], rest[1:]
 
         # 1. Direct shared-test.py subcommands (test, remote, cache-server, cache-sync, poco-ctil)
+        if mode == '_measure-repeat':
+            return _cmd_internal_measure_repeat(tail)
         if mode in SHARED_TEST_SUBCMDS:
             st = _load_shared_test()
             if mode == 'test':
@@ -1736,11 +2325,18 @@ def main(argv=None):
                 return st.main(['build'] + tail)
             return st.main([mode] + tail)
 
-        # 2. Live host-scoring inspection (`lock.py route [CMD...]`)
+        # 2. Live host-scoring inspection (`lock.py route [CMD...]`) & measurement planner (`lock.py measure-plan`)
         if mode == 'route':
             chosen, reason, rows, _, ms = evaluate_auto_route(tail, portable)
             print(format_route_table(chosen, reason, rows, ms))
             return 0
+        if mode == 'measure-plan':
+            mopts, mcmd = parse_measure_args(tail, global_target_host=target_host)
+            mopts['plan_only'] = True
+            return execute_measure(mcmd, mopts, portable)
+        if mode == 'measure':
+            mopts, mcmd = parse_measure_args(tail, global_target_host=target_host)
+            return execute_measure(mcmd, mopts, portable)
 
         # 3. `play` convenience alias -> `gpu` with watched-game label prefix
         if mode == 'play':

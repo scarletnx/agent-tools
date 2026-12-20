@@ -489,4 +489,111 @@ out=$(PATH="$T/spill-bin:$PATH" CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=pyt
 check "remote infra failure (exit 255) gracefully falls back to local build" \
     '[ $rc = 0 ] && has "falling back to local" "$out" && has "LOCAL_CTEST_RAN" "$out"'
 
+# 16. Smart measurement planner & runner (lock.py measure / measure-plan / lock.sh measure)
+out=$(python3 - "$TOOLS/lock.py" "$T" <<'PY' 2>&1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('lk', sys.argv[1])
+lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+tmp = sys.argv[2]
+bad = []
+def ok(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond: bad.append(name)
+
+# (a) parse_measure_args defaults, flags, and unknown-flag refusal
+o1, c1 = lk.parse_measure_args(['--multi', '--runs', '4', '--repeat', '--adaptive', '--max-runs', '5', '--budget-sec', '120', '--json', '--', 'echo', 'hi'])
+ok('parse_measure_args parses all measure options cleanly',
+   o1['multi'] and o1['runs'] == 4 and o1['repeat'] and o1['adaptive'] and o1['max_runs'] == 5 and o1['budget_sec'] == 120.0 and o1['as_json'] and c1 == ['echo', 'hi'])
+try:
+    lk.parse_measure_args(['--unknown-flag', 'true'])
+    ok('parse_measure_args refuses unknown flag', False)
+except lk.Refused as e:
+    ok('parse_measure_args refuses unknown flag with exit-2 contract', 'no option goes after the mode' in str(e))
+
+# (b) classify_measure_cmd: GPU/perf/adb/scratch/local-bin stay local; ctil/ctest offloadable
+mock_src = os.path.join(tmp, 'spill-src')
+mock_bld = os.path.join(tmp, 'spill-bld')
+os.makedirs(os.path.join(mock_src, 'src'), exist_ok=True)
+open(os.path.join(mock_src, 'src', 'b.lisp'), 'w').write('()\n')
+m_gpu = lk.classify_measure_cmd(['amberlith', '--fps-limit=0'], cwd=tmp)
+m_perf = lk.classify_measure_cmd(['perf', 'stat', 'ctest', '--test-dir', mock_bld, '-R', '^a$'], cwd=tmp)
+m_adb = lk.classify_measure_cmd(['adb', 'shell', 'true'], cwd=tmp)
+m_disp = lk.classify_measure_cmd(['env', 'DISPLAY=:0', 'ctest', '--test-dir', mock_bld, '-R', '^a$'], cwd=tmp)
+m_ctil = lk.classify_measure_cmd(['ctil', '--eval', 'src/b.lisp'], cwd=mock_src)
+m_ctest = lk.classify_measure_cmd(['ctest', '--test-dir', mock_bld, '-R', '^bench_a$'], cwd=tmp)
+ok('classify_measure_cmd keeps GPU/perf/adb/DISPLAY local and marks portable ctil/ctest multi-capable',
+   not m_gpu['offloadable'] and not m_perf['offloadable'] and not m_adb['offloadable'] and not m_disp['offloadable']
+   and m_ctil['offloadable'] and m_ctil['multi_capable'] and m_ctil['kind'] == 'ctil'
+   and m_ctest['offloadable'] and m_ctest['multi_capable'] and m_ctest['kind'] == 'ctest')
+
+# (c) plan_measure: single-host auto, local-only, multi-system distinct architectures, --hosts all, explicit list
+loc_free = lk.score_local_host('cpu free | gpu free', 12, 0.5, {'cap': 12, 'speed': 1.0})
+loc_busy = lk.score_local_host('cpu bench x | gpu free', 12, 1.0, {'cap': 12, 'speed': 1.0})
+rems = [
+    lk.score_remote_host('devola', {'cap': 8, 'speed': 0.9}, {'ok': True, 'probe': {'os': 'freebsd', 'ncpu': 8, 'load': 0.2, 'free_mb': 80000}}),
+    lk.score_remote_host('popola', {'cap': 4, 'speed': 0.5}, {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.1, 'free_mb': 7800}}),
+    lk.score_remote_host('zero', {'cap': 2, 'speed': 0.45}, {'ok': True, 'probe': {'os': 'linux', 'ncpu': 4, 'load': 0.0, 'free_mb': 50000}}),
+    lk.score_remote_host('poco', {'cap': 8, 'speed': 1.1}, {'ok': True, 'probe': {'os': 'android-arm64', 'ncpu': 8, 'load': 0.0, 'free_mb': 40000}}),
+]
+base_opts, _ = lk.parse_measure_args([])
+p_idle = lk.plan_measure(base_opts, loc_free, rems, m_ctest)
+p_busy = lk.plan_measure(base_opts, loc_busy, rems, m_ctest)
+p_gpu_m = lk.plan_measure(dict(base_opts, multi=True), loc_busy, rems, m_gpu)
+p_multi_ctil = lk.plan_measure(dict(base_opts, multi=True), loc_free, rems, m_ctil)
+p_all_ctest = lk.plan_measure(dict(base_opts, multi=True, hosts='all'), loc_free, rems, m_ctest)
+p_exp = lk.plan_measure(dict(base_opts, multi=True, hosts='local,devola'), loc_free, rems, m_ctest)
+ok('plan_measure: single-host prefers free local, spills blocked local to devola, keeps GPU local',
+   p_idle['hosts'] == ['local'] and p_idle['runs'] == 3
+   and p_busy['hosts'] == ['devola']
+   and p_gpu_m['hosts'] == ['local'] and not p_gpu_m['multi'])
+ok('plan_measure: --multi picks distinct architectures (linux/x86_64, android/arm64, freebsd/x86_64) & --hosts all skips poco for ctest',
+   p_multi_ctil['hosts'] == ['local', 'poco', 'devola'] and p_multi_ctil['multi']
+   and 'poco' not in p_all_ctest['hosts'] and set(p_all_ctest['hosts']) == {'local', 'devola', 'popola', 'zero'}
+   and p_exp['hosts'] == ['local', 'devola'])
+
+# (d) Automatic run-count calculation (default 3, adaptive fast/noisy vs slow/stable, budget cap)
+ok('decide_next_measure_run: default strictly caps at 3 runs',
+   lk.decide_next_measure_run([1.0, 1.0], 3, False)[0] is True
+   and lk.decide_next_measure_run([1.0, 1.0, 1.0], 3, False)[0] is False)
+ok('decide_next_measure_run: adaptive extends fast noisy (<10s, CV>5%) up to max_runs=5, caps slow (>=30s) & stable (CV<=5%) at 3',
+   lk.decide_next_measure_run([1.0, 1.6, 0.8], 3, True, max_runs=5)[0] is True
+   and lk.decide_next_measure_run([1.0, 1.6, 0.8, 1.2, 0.9], 3, True, max_runs=5)[0] is False
+   and lk.decide_next_measure_run([35.0, 48.0, 31.0], 3, True, max_runs=5)[0] is False
+   and lk.decide_next_measure_run([1.00, 1.01, 0.99], 3, True, max_runs=5)[0] is False)
+ok('decide_next_measure_run: budget_sec stops >10min cold run after 1 run',
+   lk.decide_next_measure_run([650.0], 3, False, budget_sec=900.0)[0] is False)
+
+sys.exit(1 if bad else 0)
+PY
+)
+echo "$out"
+grep -q "^FAIL " <<<"$out" && fail=1
+
+# (e) CLI measure-plan --json + --repeat stats + LOCK_MEASURE_RUNS + {runs} + lock.sh measure delegation + multi-host
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    python3 "$TOOLS/lock.py" measure-plan --json echo hi 2>&1); rc=$?
+check "lock.py measure-plan --json outputs valid plan with default 3 runs" \
+    '[ $rc = 0 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"hosts\"]==[\"local\"] and d[\"runs\"]==3" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    python3 "$TOOLS/lock.py" measure --repeat --json -- sh -c 'test "$LOCK_MEASURE_RUNS" = "3" && echo "{runs}" >/dev/null && sleep 0.01' 2>/dev/null); rc=$?
+check "lock.py measure --repeat --json runs 3 times under exclusive lock with LOCK_MEASURE_RUNS=3 and stats" \
+    '[ $rc = 0 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); r=d[\"results\"][0]; assert r[\"runs\"]==3 and r[\"rc\"]==0 and r[\"median_s\"]>0 and len(r[\"durations_s\"])==3" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOAD_MAX=1000 \
+    bash "$TOOLS/lock.sh" measure sh -c 'echo "RUNS=$LOCK_MEASURE_RUNS"' 2>&1); rc=$?
+check "lock.sh measure exports LOCK_MEASURE_RUNS=3 natively" '[ $rc = 0 ] && has "RUNS=3" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    bash "$TOOLS/lock.sh" measure --runs 2 --repeat --json -- sh -c 'test "$LOCK_MEASURE_RUNS" = "2" && test "{runs}" = "2"' 2>/dev/null); rc=$?
+check "lock.sh measure delegates --runs/--repeat/--json transparently to lock.py" \
+    '[ $rc = 0 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); assert d[\"results\"][0][\"runs\"]==2 and d[\"results\"][0][\"rc\"]==0" "$out"'
+
+rm -f "$T/fail-infra"
+out=$(PATH="$T/spill-bin:$PATH" CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/spill-hosts.json" \
+    python3 "$TOOLS/lock.py" measure --hosts local,farbox --runs 2 --repeat --json -- ctest --test-dir "$T/spill-bld" -R '^ctil_value$' 2>/dev/null); rc=$?
+check "lock.py measure --hosts local,farbox fans out across multiple systems and aggregates JSON" \
+    '[ $rc = 0 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); rs={r[\"host\"]:r for r in d[\"results\"]}; assert set(rs)=={\"local\",\"farbox\"} and rs[\"local\"][\"runs\"]==2 and rs[\"farbox\"][\"runs\"]==2 and rs[\"local\"][\"rc\"]==0 and rs[\"farbox\"][\"rc\"]==0" "$out"'
+
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
