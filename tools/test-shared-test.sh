@@ -9,6 +9,9 @@ set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
+export XDG_STATE_HOME="$T/state"
+export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
+export CLAUDE_LOCK_DIR="$T/locks"
 # a batch the test holds (FAKE_HOLD) is let go at the end, whatever happened
 trap 'touch "$T/fake/release-all" 2>/dev/null; kill $(jobs -p) 2>/dev/null; sleep 0.3; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
@@ -608,5 +611,73 @@ out=$(python3 -I $TOOLS/shared-test.py cache-sync nope --hosts-file "$T/hosts2.j
 check "cache-sync with unknown host is refused, named" '[ $rc = 2 ] && has "host '\''nope'\'' is not a remote host" "$out"'
 out=$(python3 -I $TOOLS/shared-test.py poco-ctil 2>&1) rc=$?
 check "poco-ctil with no args is refused" '[ $rc = 2 ] && has "pass ctil arguments after --" "$out"'
+
+# Verify board() passes --client-pid cleanly into isolated AGENT_BOARD_FILE (never live board)
+out=$(python3 -I - "$TOOLS/shared-test.py" "$AGENT_BOARD_FILE" <<'PY' 2>&1
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location('st', sys.argv[1])
+st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
+bf = sys.argv[2]
+bid = 'shared-build-%d-testbox' % os.getpid()
+st.board('open', bid, host='testbox', client_pid=os.getpid(), needs='2 CPUs', what='unit test')
+st.board('done', bid, host='testbox', rc=143)
+rows = [json.loads(l) for l in open(bf) if l.strip()]
+opens = [r for r in rows if r.get('id') == bid and r.get('event') == 'open']
+dones = [r for r in rows if r.get('id') == bid and r.get('event') == 'done']
+assert opens and opens[-1].get('client_pid') == os.getpid(), opens
+assert dones and dones[-1].get('rc') == 143, dones
+print('ok')
+PY
+) rc=$?
+check "board() records client_pid and done rc into isolated AGENT_BOARD_FILE" '[ $rc = 0 ] && has "ok" "$out"'
+
+# Verify SIGTERM to `shared-test.py build` writes board('done', ..., rc=143) and clears remote-active lease
+mkdir -p "$T/fakebin" "$T/src-sig" "$T/locks-sig"
+cat > "$T/fakebin/ssh" <<'EOS'
+#!/bin/sh
+case "$*" in
+  *"sh -s"*)
+    body=$(cat)
+    case "$body" in
+      *"offload_busy"*)
+        printf 'os Linux\nncpu 4\nmem_mb 4096\nfree_mb 10000\nload 0.1\nrun 0\nhas_rsync 0\nhas_crsh 0\nhas_ccache 0\noffload_busy 0\n'
+        exit 0 ;;
+      *)
+        sleep 30
+        exit 0 ;;
+    esac ;;
+  *) exit 0 ;;
+esac
+EOS
+chmod +x "$T/fakebin/ssh"
+echo "hi" > "$T/src-sig/a.txt"
+cat > "$T/hosts-sig.json" <<'EOS'
+{"archive": "/tmp/st-sig-archive",
+ "hosts": {"ws": {"local": true, "repo": "/tmp/r", "build": "/tmp/b"},
+           "fakebox": {"ssh": "fakebox", "repo": "/tmp/fb/repo", "build": "/tmp/fb/build", "lanes": 2}}}
+EOS
+PATH="$T/fakebin:$PATH" CLAUDE_LOCK_DIR="$T/locks-sig" \
+    python3 -I "$TOOLS/shared-test.py" build --host fakebox --hosts-file "$T/hosts-sig.json" --sha deadbeef --no-cache --cmd "sleep 30" > "$T/sigb.out" 2>&1 &
+sig_pid=$!
+for _i in $(seq 1 60); do
+    grep -q "shared-build-$sig_pid-fakebox" "$AGENT_BOARD_FILE" 2>/dev/null && break
+    sleep 0.1
+done
+kill -TERM "$sig_pid" 2>/dev/null || true
+wait "$sig_pid" 2>/dev/null || true
+out=$(python3 -c '
+import json, os, sys
+bf, bid, ldir = sys.argv[1:4]
+rows = [json.loads(l) for l in open(bf) if l.strip()] if os.path.isfile(bf) else []
+opens = [r for r in rows if r.get("id") == bid and r.get("event") == "open"]
+dones = [r for r in rows if r.get("id") == bid and r.get("event") == "done"]
+rem = os.path.join(ldir, "remote-active", "fakebox")
+left = os.listdir(rem) if os.path.isdir(rem) else []
+assert opens and opens[-1].get("client_pid") == int(sys.argv[4]), ("opens", opens)
+assert dones and dones[-1].get("rc") == 143, ("dones", dones)
+assert not left, ("leftover leases", left)
+print("ok")
+' "$AGENT_BOARD_FILE" "shared-build-$sig_pid-fakebox" "$T/locks-sig" "$sig_pid" 2>&1) rc=$?
+check "SIGTERM to shared-test.py build writes board done (rc=143) and cleans remote-active lease" '[ $rc = 0 ] && has "ok" "$out"'
 
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }
