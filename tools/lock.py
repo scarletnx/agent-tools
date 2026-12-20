@@ -452,7 +452,7 @@ class PortableLockEngine:
                 note = "measure '%s' waiting %ds (%d queued, %.1f/%d CPUs busy)" % (
                     state.get('label', 'measure'), waited_s, yielding, busy, total_cpus)
                 with open(rpath, 'w', encoding='utf-8') as rf:
-                    rf.write(note + '\n')
+                    json.dump({'measure_pid': self.pid, 'note': note}, rf)
                 print("lock.py: measure waiting %ds with %d queued and %.1f/%d CPUs busy; "
                       "requeuing shared holder pid %d '%s' so measure can finish" % (
                           waited_s, yielding, busy, total_cpus, d['pid'], d.get('label', '')),
@@ -464,6 +464,25 @@ class PortableLockEngine:
         finally:
             os_flock_unlock(pf.fileno())
             pf.close()
+
+    def _wait_for_measure_claim(self, measure_pid):
+        """After a measure-triggered requeue, wait (with no locks or waiting_for mark) until the
+        preempting measure has claimed CPU and started running, or exited. Prevents a high-priority
+        requeued holder from jumping ahead of or outranking a medium measure that just preempted it."""
+        if not measure_pid:
+            return
+        mpath = self._state_path(measure_pid)
+        while pid_alive(measure_pid):
+            if not os.path.isfile(mpath):
+                break
+            try:
+                with open(mpath, encoding='utf-8') as mf:
+                    md = json.load(mf)
+            except (OSError, ValueError):
+                break
+            if md.get('status') == 'running':
+                break
+            time.sleep(0.05)
 
     def _take_lock(self, state, lock_name, path, exclusive, timeout=None):
         """Acquire OS lock on PATH with priority/fairness yielding. Returns open file object or None on timeout."""
@@ -648,19 +667,31 @@ class PortableLockEngine:
                     rpath = self._requeue_path()
                     if os.path.isfile(rpath):
                         note = ''
+                        measure_pid = 0
                         with contextlib.suppress(OSError):
-                            note = open(rpath, encoding='utf-8', errors='replace').read().strip()
+                            raw = open(rpath, encoding='utf-8', errors='replace').read().strip()
                             os.unlink(rpath)
+                            try:
+                                rdata = json.loads(raw)
+                                note = str(rdata.get('note', ''))
+                                measure_pid = int(rdata.get('measure_pid') or 0)
+                            except (ValueError, AttributeError, TypeError):
+                                note = raw
                         state['requeues'] = int(state.get('requeues', 0)) + 1
                         state['holds'] = {}
                         state['slot'] = 0
                         state['child_pid'] = 0
+                        state['waiting_for'] = ''
+                        state['want_kind'] = ''
                         state['status'] = 'requeued'
                         self._release_locks()
                         self._write_state(state)
                         print('lock.py: requeued (%s); waiting to restart cleanly' % (note or 'measure'),
                               file=sys.stderr, flush=True)
-                        time.sleep(0.15)
+                        if measure_pid:
+                            self._wait_for_measure_claim(measure_pid)
+                        else:
+                            time.sleep(0.15)
                         continue
                     return rc
             elif mode == 'measure':

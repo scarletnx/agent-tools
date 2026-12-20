@@ -1175,7 +1175,7 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
         read -r k l s state at n rest 2> /dev/null < "$f" || continue
         [ "$state" = holds ] || continue
         started "$p"; [ "$since" = "$s" ] || continue
-        prank "$p" "$l"; [ "$r" -lt 4 ] || continue
+        prank "$p" "$l"; [ "$r" -lt 4 ] && [ "$r" -le "$mine" ] || continue
         read -r label 2> /dev/null < "$WHO/$p" || continue
         [[ $label != "$WATCHED"* ]] || continue
         if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
@@ -1184,7 +1184,7 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
         restartable "$p" "$m" - "$cw" || continue
         local forwhat="measure '$(cat "$WHO/$$" 2>/dev/null)' (waiting ${waited_s}s, ${nq} queued, ${busy_s}/${ncpu} CPUs busy)"
         echo "lock.sh: measure waiting ${waited_s}s with ${nq} queued and ${busy_s}/${ncpu} CPUs busy; requeuing shared holder pid $p '$label' so measure can finish" >&2
-        if requeue_one "$p" "$label" "$forwhat" > /dev/null 2>&1; then
+        if requeue_one "$p" "$label" "$forwhat" "" requeue-measure > /dev/null 2>&1; then
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$p" "$l" "$(span_us "$jat")" "$label" "$forwhat" >> "$PREEMPTS"
             tail -n 20 "$PREEMPTS" > "$PREEMPTS.$$" && mv -f "$PREEMPTS.$$" "$PREEMPTS"
             did=$((did + 1))
@@ -1495,12 +1495,23 @@ restart_after() { # once the command ended: 0 when a rerun stopped it and said g
                 # taken: its stopper is done, another may stop the next run, and it holds while it starts again
                 printf '%s runs %s %s\n%s\n' "$since0" "$sp" "$ss" "$note" > "$P/$$.rerun.tmp" && mv -f "$P/$$.rerun.tmp" "$P/$$.rerun"
                 return 0 ;;
-            requeue)
+            requeue|requeue-measure)
                 # the stall watch's stop is said at once, in the run it stopped; any other at the very end
                 if [[ $note == "lock.sh: the machine stalled"* ]]; then echo "$note" >&2; else notes+=("$note"); fi
                 rm -f "$P/$$.rerun" # it waits in the queue as any request does
                 requeues=$((requeues + 1))
                 printf '%s %s\n' "$since0" "$requeues" > "$P/$$.requeues"
+                if [ "$state" = requeue-measure ]; then
+                    # Measure-triggered requeue: do NOT let LOCK_AGE_STEP promote this build above the measure that
+                    # just preempted it, and wait for that measure to claim CPU before re-entering the queue.
+                    mwait_pid=$sp mwait_since=$ss
+                    asked0=${EPOCHREALTIME/[.,]/}
+                    level=$level0; rank "$level"; mine=$r; lwhy=
+                    rm -f "$P/$$.why"
+                    printf '%s\n' "$level" > "$P/$$.lvl.tmp" && mv -f "$P/$$.lvl.tmp" "$P/$$"
+                else
+                    mwait_pid= mwait_since=
+                fi
                 return 2 ;;
             stop) ;;
             fail) rm -f "$P/$$.rerun"; echo "$note" >&2; return 1 ;;
@@ -1519,6 +1530,26 @@ restart_after() { # once the command ended: 0 when a rerun stopped it and said g
 say_notes() { # the notes of the reruns and requeues, at the end of the output its agent reads
     local n
     for n in "${notes[@]}"; do printf '%s\n' "$n" >&2; done
+}
+
+wait_for_measure_claim() { # after a measure-triggered requeue, hold back (with no slot or CPU mark) until the
+    # preempting measure has started its command (P/<mpid>.run exists), deferred, paused, or exited. This guarantees
+    # a requeued holder never jumps ahead of or outranks the waiting measure that just preempted it (even if high
+    # priority or older than LOCK_AGE_STEP).
+    [ -n "$mwait_pid" ] || return 0
+    local k l s st rest
+    while :; do
+        paused && break
+        started "$mwait_pid"; [ "$since" = "$mwait_since" ] || break
+        [ -e "$P/$mwait_pid.run" ] && break
+        pmarked "$mwait_pid" && break
+        if read -r k l s st rest 2>/dev/null < "$P/$mwait_pid.cpu" && [ "$s" = "$mwait_since" ] && [ "$st" = defers ]; then
+            break
+        fi
+        sleep 0.2 8>&- 9>&-
+    done
+    asked0=${EPOCHREALTIME/[.,]/}
+    mwait_pid= mwait_since=
 }
 
 build_go() { # CMD...: the build's lock and its command, the lock asked for a second at a time, so that a pause finds the
@@ -1990,7 +2021,7 @@ req_scan() { # each registered request alive, one line each: PID STATE MODE LEVE
         if read -r c rest 2>/dev/null < "$P/$p.run" && kill -0 "$c" 2>/dev/null; then st=holds; fi
         # stopped by a rerun or requeue and not yet asking again: still a holder, which nothing pauses
         if read -r c cw rest 2>/dev/null < "$P/$p.rerun" && [ "$c" = "$s" ]; then
-            case $cw in stop|go|requeue|runs) st=holds ;; esac
+            case $cw in stop|go|requeue|requeue-measure|runs) st=holds ;; esac
         fi
         read -r lv 2>/dev/null < "$P/$p" || lv=medium
         gpu_mode "$p"
@@ -2134,7 +2165,7 @@ stopping() { # PID: is request PID being stopped (a stop, go or requeue it has n
     local s state sp ss
     read -r s state sp ss 2>/dev/null < "$P/$1.rerun" || return 1
     started "$1"; [ "$since" = "$s" ] || return 1
-    case $state in stop|go|requeue) rsp=$sp; return 0 ;; esac
+    case $state in stop|go|requeue|requeue-measure) rsp=$sp; return 0 ;; esac
     return 1
 }
 restartable() { # PID MODE OUTER CAN: in why the reason request PID cannot be stopped and run again (empty when it can)
@@ -2440,15 +2471,18 @@ urgent_waiter() { # in uw the label of an urgent request that waits for a build 
     done
     return 1
 }
-requeue_one() { # PID LABEL FOR [NOTE]: stops request PID's command and puts it back in the queue, in its place, for FOR
-    # (what it makes way for); 0 when it did, said. NOTE, when given, is what the request says (else one made here)
-    local note=${4:-}
+requeue_one() { # PID LABEL FOR [NOTE] [STATE]: stops request PID's command and puts it back in the queue, in its place,
+    # for FOR (what it makes way for); 0 when it did, said. NOTE, when given, is what the request says (else one made
+    # here). STATE defaults to requeue; measure_requeue_check passes requeue-measure so the holder does not age above or
+    # outrank the waiting measure that preempted it.
+    local note=${4:-} rstate=${5:-requeue}
     cmd_of "$1" || return 1
     put_restart "$1" stop
     if ! cmd_of "$1"; then put_restart "$1" cancel; echo "lock.sh: requeue: pid $1 '$2' ended before it was stopped: not requeued"; return 1; fi
     [ -n "$note" ] || note="lock.sh requeue: stopped after $(span_us "$jat") for $3, rerun"
     stop_tree "$jc" || echo "lock.sh: requeue: pids $left of pid $1 '$2' outlived a KILL" >&2
-    put_restart "$1" requeue "$note"
+    [ "$rstate" != requeue-measure ] || rm -f "$P/$1.cpu"
+    put_restart "$1" "$rstate" "$note"
     echo "lock.sh: requeued: pid $1 '$2', stopped after $(span_us "$jat") for $3: it waits in its place and runs again"
 }
 requeue_cmd() { # TEXT...|PID: the running builds and tests whose label contains TEXT (or whose lock.sh/command PID is PID)
@@ -2515,7 +2549,7 @@ CPUK=$(key "$CPU") || exit 2
 GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
-slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0
+slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
 stage_final= age=0 age_min= asked0= lwhy= nopre=
 notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=() swin=0 sfor=15 swpid=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
@@ -2631,7 +2665,7 @@ case $mode in
             stall_off
             restart_after; rc=$?
             [ "$rc" = 1 ] && break
-            [ "$rc" = 2 ] && { slot_drop; slot_take; } # requeued: the slot to the urgent one, then its turn again
+            [ "$rc" = 2 ] && { slot_drop; rm -f "$P/$$.cpu"; wait_for_measure_claim; slot_take; } # requeued: the slot to the urgent one or measure, then its turn again
         done
         say_notes
         exit "$brc" ;;
@@ -2688,6 +2722,7 @@ case $mode in
             [ "$rc" = 1 ] && break
             if [ "$rc" = 2 ]; then # requeued: every lock back, then asked again in its place
                 flock -u 9; flock -u 8 2> /dev/null; rm -f "$P/$$.cpu"; slot_drop
+                wait_for_measure_claim
                 gpu_then_cpu shared
             fi
         done

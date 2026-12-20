@@ -2295,6 +2295,41 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
     wait "$prpid"; pr_rc=$?
     check "requeue accepts running command numeric PID directly ($pr_cmd_pid)" \
         "[ $rc = 0 ] && [ $pr_rc = 0 ] && [ -e '$T/pr.run2' ] && grep -q 'requeued:' <<<\"\$out\""
+
+    # (e) Regression: medium measure preempting an aged medium shared holder (past LOCK_AGE_STEP) MUST NOT suffer
+    #     priority inversion (requeued holder must not age to high and jump ahead of the measure that preempted it)
+    LOCK_AGE_STEP=0.02 LOCK_LABEL="aged-holder" lk build sh -c "
+        n=\$(cat '$T/agruns' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/agruns'
+        date +%s.%N > '$T/ag.run'\$n
+        if [ \$n = 1 ]; then sleep 20; fi
+        $(stamp ag.done)
+    " > "$T/ag.out" 2>&1 & agpid=$!
+    wait_for "[ -e '$T/ag.run1' ]"
+    sleep 2.5 # > 2x LOCK_AGE_STEP (1.2s): would previously jump medium->high upon requeue
+    LOAD_MAX=1000 LOCK_AGE_STEP=0.02 LOCK_PRIORITY=medium LOCK_LABEL="med-meas-vs-aged" \
+        LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.5 \
+        lk measure sh -c "$(stamp m_age.start); sleep 0.5; $(stamp m_age.done)" > "$T/m_age.out" 2>&1 & magpid=$!
+    wait "$magpid"; mag_rc=$?
+    wait "$agpid"; ag_rc=$?
+    check "measure_requeue: aged medium holder does not jump ahead of medium measure (mrc=$mag_rc, brc=$ag_rc)" \
+        "[ $mag_rc = 0 ] && [ $ag_rc = 0 ] && [ -e '$T/ag.run2' ] && before m_age.done ag.run2"
+
+    # (f) Regression: high-priority shared holder preempted by high measure (and aged low holder by medium measure)
+    #     always waits until the measure finishes before restarting (no priority inversion or mutual yield)
+    LOCK_PRIORITY=high LOCK_LABEL="high-holder" lk build sh -c "
+        n=\$(cat '$T/hiruns' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/hiruns'
+        date +%s.%N > '$T/hi.run'\$n
+        if [ \$n = 1 ]; then sleep 20; fi
+        $(stamp hi.done)
+    " > "$T/hi.out" 2>&1 & hipid=$!
+    wait_for "[ -e '$T/hi.run1' ]"
+    LOAD_MAX=1000 LOCK_PRIORITY=high LOCK_LABEL="high-meas-vs-high" \
+        LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.5 \
+        lk measure sh -c "$(stamp m_hi.start); sleep 0.5; $(stamp m_hi.done)" > "$T/m_hi.out" 2>&1 & mhipid=$!
+    wait "$mhipid"; mhi_rc=$?
+    wait "$hipid"; hi_rc=$?
+    check "measure_requeue: high holder preempted by high measure waits for measure to finish (mrc=$mhi_rc, brc=$hi_rc)" \
+        "[ $mhi_rc = 0 ] && [ $hi_rc = 0 ] && [ -e '$T/hi.run2' ] && before m_hi.done hi.run2"
 }
 
 cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
