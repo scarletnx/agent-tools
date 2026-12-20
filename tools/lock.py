@@ -378,15 +378,27 @@ class PortableLockEngine:
             their_kind = d.get('want_kind', 'shared')
             their_rank = self._effective_rank(d)
             their_since = d.get('asked', 0.0)
-            # Shared gives way to waiting exclusive of >= rank; exclusive gives way to higher rank or earlier FIFO
-            if my_kind == 'shared' and their_kind == 'exclusive' and their_rank >= my_rank:
+            # Shared gives way to waiting exclusive of >= rank (unless deferring); exclusive gives way to higher rank or earlier FIFO
+            if my_kind == 'shared' and their_kind == 'exclusive' and d.get('status') != 'defers' and their_rank >= my_rank:
                 return True
             if my_kind == 'exclusive':
                 if their_rank > my_rank:
                     return True
-                if their_rank == my_rank and their_kind == 'exclusive' and (their_since, d['pid']) < (my_since, self.pid):
+                if their_rank == my_rank and their_kind == 'exclusive' and d.get('status') != 'defers' and (their_since, d['pid']) < (my_since, self.pid):
                     return True
         return False
+
+    def _patience_seconds(self):
+        raw = os.environ.get('LOCK_PATIENCE', '5').strip()
+        if not raw:
+            raw = '5'
+        try:
+            v = float(raw)
+        except ValueError:
+            raise Refused("LOCK_PATIENCE=%r is not a number of minutes from 0 to 999999; unset, it is 5" % raw)
+        if v < 0 or v > 999999:
+            raise Refused("LOCK_PATIENCE=%r is not a number of minutes from 0 to 999999; unset, it is 5" % raw)
+        return v * 60.0
 
     def _measure_requeue_params(self):
         after = parse_positive_int('LOCK_MEASURE_REQUEUE_AFTER',
@@ -492,11 +504,19 @@ class PortableLockEngine:
         deadline = (time.time() + timeout) if timeout is not None else None
         asked_at = time.time()
         mreq_last = None
+        patience_s = self._patience_seconds() if (lock_name == 'cpu' and exclusive) else 0.0
+        deferred = False
         f = self._open_lockfile(path)
         try:
             while True:
                 states = self._live_states()
-                if self._outranked(states, lock_name, kind, my_rank, my_since):
+                if lock_name == 'cpu' and exclusive and not deferred and patience_s > 0.0:
+                    if (time.time() - asked_at) >= patience_s:
+                        has_shared = any((d.get('holds') or {}).get('cpu') == 'shared' for d in states if d.get('pid') != self.pid)
+                        has_excl = any((d.get('holds') or {}).get('cpu') == 'exclusive' for d in states if d.get('pid') != self.pid)
+                        if has_shared and not has_excl:
+                            deferred = True
+                if not deferred and self._outranked(states, lock_name, kind, my_rank, my_since):
                     state['waiting_for'] = lock_name
                     state['want_kind'] = kind
                     state['status'] = 'yields'
@@ -504,7 +524,7 @@ class PortableLockEngine:
                 else:
                     state['waiting_for'] = lock_name
                     state['want_kind'] = kind
-                    state['status'] = 'waits'
+                    state['status'] = 'defers' if deferred else 'waits'
                     self._write_state(state)
                     if os_flock_try(f.fileno(), exclusive=exclusive):
                         # Re-check fairness once acquired (race guard)
@@ -516,7 +536,7 @@ class PortableLockEngine:
                             self._open_fds.append(f)
                             return f
                         os_flock_unlock(f.fileno())
-                    elif lock_name == 'cpu' and exclusive and state.get('mode') in ('measure', 'gpu-measure'):
+                    elif not deferred and lock_name == 'cpu' and exclusive and state.get('mode') in ('measure', 'gpu-measure'):
                         mreq_last = self._measure_requeue_check(state, asked_at, mreq_last)
                 if deadline is not None and time.time() >= deadline:
                     f.close()

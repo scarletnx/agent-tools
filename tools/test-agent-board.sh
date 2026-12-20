@@ -167,6 +167,16 @@ AGENT_BOARD_HOSTS="popola" AGENT_BOARD_SSH=$tmp/ssh run lines
 check "remote entry with live --client-pid stays RUNNING" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "shared-build on popola: live"'
 check "remote entry with dead --client-pid is reaped to RAN (gone)" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qF "[gone, no done line] shared-build on popola: dead client_pid" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "dead client_pid"'
 check "legacy shared-build-<deadpid>-<host> without client_pid is reaped to RAN (gone)" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qF "[gone, no done line] shared-build on popola: legacy dead id" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "legacy dead id"'
+m_since=$(date -d '-125 sec' +%T)
+m_defer=$(date -d '+175 sec' +%T)
+cat > "$tmp/status" <<EOS
+17:00:00
+CPU:
+  waits  exclusive medium pid 9000909  bench-measure-waiting
+         waiting since $m_since (2 min); defers at $m_defer (LOCK_PATIENCE=5 min) if shared holders still keep it out
+EOS
+run lines
+check "waiting measure with dead/ephemeral pid gets Since, For, and Left (patience countdown) from lock.sh detail line" 'awk "/^WAITING/{f=1} /^RAN/{f=0} f" <<<"$out" | grep -qE "^  $m_since +2m0[4-9]s +2m(5[0-9]|4[5-9])s +medium +9000909 +this PC +an agent \(no name\) +measure CPUs +hands off +bench-measure-waiting$"'
 rm "$tmp/lock.sh"; run lines
 check "a lock.sh that gives no status: said, the board still shown" '[ $rc -eq 0 ] && grep -q "status gave no answer" <<<"$out"'
 run note started --id x; check "an event that is not queued, open or done is refused with it" '[ $rc -eq 2 ] && grep -qF "started" <<<"$out"'

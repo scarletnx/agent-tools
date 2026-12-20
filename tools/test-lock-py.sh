@@ -366,4 +366,32 @@ print('ok' if a < b else 'bad')
 check "portable measure_requeue: high holder preempted by medium measure waits until measure finishes" \
     '[ $pmh_rc = 0 ] && [ $ph_rc = 0 ] && [ "$py_ordered" = ok ]'
 
+# 14. Portable LOCK_PATIENCE defaults to 5 min (300s) and defers so shared builds proceed
+out=$(python3 - "$TOOLS/lock.py" "$T/pat-locks" <<'PY' 2>&1
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location('lk', sys.argv[1])
+lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+os.environ.pop('LOCK_PATIENCE', None)
+eng = lk.PortableLockEngine(sys.argv[2])
+assert eng._patience_seconds() == 300.0, eng._patience_seconds()
+print('ok')
+PY
+); rc=$?
+check "portable LOCK_PATIENCE defaults to 5 min (300s)" '[ $rc = 0 ] && has "ok" "$out"'
+
+CLAUDE_LOCK_DIR="$T/pat-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build" \
+    python3 "$TOOLS/lock.py" build sh -c "touch '$T/pat-u.started'; until [ -e '$T/pat-u.go' ]; do sleep 0.05; done" & patu=$!
+wait_for "[ -e '$T/pat-u.started' ]"
+CLAUDE_LOCK_DIR="$T/pat-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_MEASURE_REQUEUE_AFTER=0 LOCK_PATIENCE=0.01 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/pat-m.ran'" & patm=$!
+sleep 0.9
+CLAUDE_LOCK_DIR="$T/pat-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    python3 "$TOOLS/lock.py" build sh -c "touch '$T/pat-b.ran'"
+bpat_rc=$?
+check "portable LOCK_PATIENCE defer lets shared build run while urgent holder blocks measure" \
+    '[ $bpat_rc = 0 ] && [ -e "$T/pat-b.ran" ] && [ ! -e "$T/pat-m.ran" ]'
+touch "$T/pat-u.go"; wait "$patu" "$patm"
+
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
