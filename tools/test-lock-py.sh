@@ -341,4 +341,27 @@ sleep 1.6
 check "portable measure_requeue: urgent holder is never requeued" '[ ! -e "$T/py-m2.ran" ]'
 touch "$T/py-u.go"; wait "$pyu" "$pym2"
 
+# Regression: high-priority shared holder preempted by medium measure must NOT jump ahead of measure
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_LOCAL=1 \
+    LOCK_PRIORITY=high LOCK_LABEL="py-high-holder" \
+    python3 "$TOOLS/lock.py" build sh -c "
+        n=\$(cat '$T/py-hruns' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/py-hruns'
+        date +%s.%N > '$T/py-h.run'\$n
+        if [ \$n = 1 ]; then sleep 15; fi
+    " > "$T/py-h.out" 2>&1 & pyh=$!
+wait_for "[ -e '$T/py-h.run1' ]"
+CLAUDE_LOCK_DIR="$T/mreq-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    LOCK_PRIORITY=medium LOCK_LABEL="py-med-meas" \
+    LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.5 \
+    python3 "$TOOLS/lock.py" measure sh -c "sleep 0.4; date +%s.%N > '$T/py-mh.done'" > "$T/py-mh.out" 2>&1 & pymh=$!
+wait "$pymh"; pmh_rc=$?
+wait "$pyh"; ph_rc=$?
+py_ordered=$(python3 -c "
+a = float(open('$T/py-mh.done').read().strip())
+b = float(open('$T/py-h.run2').read().strip())
+print('ok' if a < b else 'bad')
+" 2>/dev/null || echo bad)
+check "portable measure_requeue: high holder preempted by medium measure waits until measure finishes" \
+    '[ $pmh_rc = 0 ] && [ $ph_rc = 0 ] && [ "$py_ordered" = ok ]'
+
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
