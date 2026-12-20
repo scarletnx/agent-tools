@@ -127,8 +127,13 @@ set -u
 if [ -z "${LOCK_FROM_PY:-}" ] && [ -z "${LOCK_SH_FROM_PY:-}" ]; then
     _lp_go=0
     case "${1:-}" in
-        --local|--host|--host=*|--remote|--remote=*|--spillover|--portable|route|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
+        --local|--host|--host=*|--remote|--remote=*|--spillover|--portable|route|measure-plan|remote|test|cache-server|cache-sync|poco-ctil|play) _lp_go=1 ;;
     esac
+    if [ "${1:-}" = measure ]; then
+        case "${2:-}" in
+            --host|--host=*|--local|--multi|--hosts|--hosts=*|--runs|--runs=*|--repeat|--adaptive|--max-runs|--max-runs=*|--budget-sec|--budget-sec=*|--plan-only|--dry-run|--json) _lp_go=1 ;;
+        esac
+    fi
     [ "${LOCK_ENGINE:-}" = python ] && _lp_go=1
     [ -n "${LOCK_REMOTE:-}" ] && [ "${LOCK_REMOTE:-}" != local ] && [ "${1:-}" = build ] && _lp_go=1
     case "${LOCK_SPILLOVER:-}" in 1|true|yes|on) [ "${1:-}" = build ] && _lp_go=1 ;; esac
@@ -2804,6 +2809,7 @@ case $mode in
         done
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
         [ -n "$inner" ] || jobs_grant $$ "$mode" || exit 2
+        export LOCK_MEASURE_RUNS="${LOCK_MEASURE_RUNS:-3}"
         run_fwd "${pin[@]}" "$@"; rc=$?
         if [ -n "$whole" ]; then rm -f "$LOCKDIR/whole"; exec 6>&-; fi
         if [ -n "$BC" ]; then
