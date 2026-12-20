@@ -983,7 +983,7 @@ def local_build_saturated(line_text):
 def _probe_local_line(use_portable):
     if use_portable or sys.platform != 'linux' or not os.path.isfile(LOCK_SH):
         return PortableLockEngine().format_line()
-    env = dict(os.environ, LOCK_FROM_PY='1')
+    env = dict(os.environ, LOCK_FROM_PY='1', LOCK_SH_FROM_PY='1')
     r = subprocess.run(['bash', LOCK_SH, 'line'], env=env, capture_output=True, text=True, timeout=10)
     return r.stdout.strip() if r.returncode == 0 else ''
 
@@ -1029,31 +1029,128 @@ def read_cmake_cache(build_dir):
     return src, machine
 
 
-def classify_build_cmd(cmd, cwd=None):
+LOCAL_ONLY_TOOLS = frozenset((
+    'adb', 'perf', 'gdb', 'lldb', 'valgrind', 'strace', 'ltrace', 'xrandr', 'xdotool',
+))
+REMOTE_ENV_SKIP = frozenset((
+    'XSPE_CTIL_WORKERS', 'XSPE_CTIL_CACHE', 'XSPE_SEARCH_CACHE', 'CCACHE_DIR',
+    'CCACHE_REMOTE_STORAGE', 'CPM_SOURCE_CACHE', 'MAKEFLAGS',
+    'CMAKE_BUILD_PARALLEL_LEVEL', 'CTEST_PARALLEL_LEVEL', 'LOCK_JOBS',
+))
+
+
+def _is_truthy(val):
+    return str(val or '').strip().lower() in ('1', 'on', 'true', 'yes')
+
+
+def _check_local_only_env(env_map):
+    """Return refusal reason string if ENV_MAP contains local-only variables, else None."""
+    for k, v in env_map.items():
+        if k == 'XSPE_ACCEPT' and _is_truthy(v):
+            return 'XSPE_ACCEPT=ON writes local goldens'
+        if k in ('DISPLAY', 'WAYLAND_DISPLAY', 'ASAN_OPTIONS', 'LSAN_OPTIONS', 'LD_PRELOAD'):
+            return '%s requires local execution' % k
+        if '/.gemini/' in v:
+            return '%s references local .gemini scratch path' % k
+        if v.startswith('/tmp/') or v == '/tmp':
+            return '%s references local /tmp path' % k
+    return None
+
+
+def _has_external_local_path(tokens, allowed_roots):
+    """Return offending path if TOKENS reference /.gemini/ or a /tmp/ path outside ALLOWED_ROOTS."""
+    roots = [os.path.abspath(r) for r in allowed_roots if r]
+    for tok in tokens:
+        if '/.gemini/' in tok:
+            return tok
+        # Inspect path-like substrings (handles -I/tmp/foo, --file=/tmp/foo, @/tmp/foo, /tmp/foo)
+        cand = tok
+        if cand.startswith('@'):
+            cand = cand[1:]
+        elif '=' in cand and cand.startswith('-'):
+            cand = cand.split('=', 1)[1]
+        if cand == '/tmp' or cand.startswith('/tmp/'):
+            cabs = os.path.abspath(cand)
+            if not any(cabs == r or cabs.startswith(r + os.sep) for r in roots):
+                return cand
+    return None
+
+
+def _unwrap_env_prefix(cmd):
+    """Peel leading `env KEY=VAL ...` prefix from CMD.
+    Returns (extra_env, rest_cmd, err_reason)."""
+    if not cmd or os.path.basename(cmd[0]) != 'env':
+        return {}, list(cmd or ()), None
+    extra = {}
+    i = 1
+    while i < len(cmd):
+        tok = cmd[i]
+        if tok == '--':
+            i += 1
+            break
+        if tok.startswith('-'):
+            return {}, list(cmd), 'env flags (%s) stay local' % tok
+        if '=' in tok and not tok.startswith('='):
+            k, v = tok.split('=', 1)
+            extra[k] = v
+            i += 1
+            continue
+        break
+    if i >= len(cmd):
+        return extra, [], 'env without command'
+    err = _check_local_only_env(extra)
+    if err:
+        return extra, cmd[i:], err
+    return extra, cmd[i:], None
+
+
+def classify_build_cmd(cmd, cwd=None, _extra_env=None):
     """Classify whether `lock.py build CMD...` is safely remote-offloadable without breaking local callers.
 
-    Returns dict: {offloadable, kind, reason, src, machine, targets, ctest_regex, ctil_args, cmd}.
-    Safe-by-default: local-only shell snippets, temp file mutations, and local binary artifact builds
-    without an explicit remote request stay on `local`.
+    Returns dict: {offloadable, kind, reason, src, machine, targets, ctest_regex, ctil_args, extra_env, cmd}.
+    Safe-by-default: local-only shell snippets, /tmp/ or .gemini scratch paths, XSPE_ACCEPT=ON,
+    adb/perf/DISPLAY, and standalone local binary artifact builds stay on `local`.
     """
     cwd = os.path.abspath(cwd or os.getcwd())
+    extra_env = dict(_extra_env or {})
     base = {
         'offloadable': False, 'kind': 'local', 'reason': 'not a recognized offloadable xspe build/test command',
         'src': None, 'machine': os.environ.get('LOCK_REMOTE_MACHINE', 'ps3'),
-        'targets': [], 'ctest_regex': None, 'ctil_args': [], 'cmd': list(cmd or ()),
+        'targets': [], 'ctest_regex': None, 'ctil_args': [], 'extra_env': extra_env, 'cmd': list(cmd or ()),
     }
     if not cmd:
         base['reason'] = 'empty command'
         return base
 
-    # 1. Explicit env source override (caller opted into remote execution context)
+    # 0. Global local-only environment & token guards
+    if _is_truthy(os.environ.get('XSPE_ACCEPT', '')):
+        base['reason'] = 'XSPE_ACCEPT=ON writes local goldens'
+        return base
+    if any('/.gemini/' in tok for tok in cmd):
+        base['reason'] = 'references local .gemini scratch path'
+        return base
+
+    # 1. Unwrap leading `env KEY=VAL ...` prefix
+    if os.path.basename(cmd[0]) == 'env':
+        env_p, rest, env_err = _unwrap_env_prefix(cmd)
+        if env_err:
+            base['reason'] = env_err
+            return base
+        merged_env = dict(extra_env)
+        merged_env.update(env_p)
+        return classify_build_cmd(rest, cwd=cwd, _extra_env=merged_env)
+
+    exe = os.path.basename(cmd[0])
+    if exe in LOCAL_ONLY_TOOLS:
+        base['reason'] = '%s requires local execution' % exe
+        return base
+
+    # 1b. Explicit env source override (caller opted into remote execution context)
     env_src = os.environ.get('LOCK_REMOTE_SRC', '').strip()
     if env_src:
         base.update({'offloadable': True, 'kind': 'explicit', 'reason': 'LOCK_REMOTE_SRC set',
                      'src': os.path.abspath(env_src)})
         return base
-
-    exe = os.path.basename(cmd[0])
 
     # 2. Pure-Lisp `ctil --eval ...` (eligible for Poco F8 ARM64 8c OR Linux/FreeBSD LAN hosts!)
     if exe in ('ctil', 'ctil1', 'ctil2', 'ctil3') and '--eval' in cmd[1:]:
@@ -1069,6 +1166,10 @@ def classify_build_cmd(cmd, cwd=None):
                         break
         if not src:
             base['reason'] = 'ctil inputs not inside an xspe tree'
+            return base
+        ext = _has_external_local_path(cmd[1:], [src])
+        if ext:
+            base['reason'] = 'ctil references local path (%s)' % ext
             return base
         rel_args = []
         i = 1
@@ -1119,6 +1220,10 @@ def classify_build_cmd(cmd, cwd=None):
             babs = os.path.abspath(os.path.join(cwd, bdir))
             src, mach = read_cmake_cache(babs)
             if src and is_xspe_tree(src):
+                ext = _has_external_local_path(cmd[1:], [src, babs])
+                if ext:
+                    base['reason'] = 'ctest references local path (%s)' % ext
+                    return base
                 if regex:
                     base.update({'offloadable': True, 'kind': 'ctest', 'reason': 'xspe ctest -R',
                                  'src': src, 'machine': mach, 'ctest_regex': regex})
@@ -1145,6 +1250,10 @@ def classify_build_cmd(cmd, cwd=None):
             babs = os.path.abspath(os.path.join(cwd, bdir))
             src, mach = read_cmake_cache(babs)
             if src and is_xspe_tree(src):
+                ext = _has_external_local_path(cmd[1:], [src, babs])
+                if ext:
+                    base['reason'] = 'run-tests.py references local path (%s)' % ext
+                    return base
                 base.update({'offloadable': True, 'kind': 'run-tests', 'reason': 'xspe run-tests.py',
                              'src': src, 'machine': mach})
                 return base
@@ -1182,6 +1291,10 @@ def classify_build_cmd(cmd, cwd=None):
             babs = os.path.abspath(os.path.join(cwd, bdir))
             src, mach = read_cmake_cache(babs)
             if src and is_xspe_tree(src):
+                ext = _has_external_local_path(cmd[1:], [src, babs])
+                if ext:
+                    base['reason'] = '%s references local path (%s)' % (exe, ext)
+                    return base
                 allow_compile = os.environ.get('LOCK_AUTO_OFFLOAD_COMPILE', '').strip() in ('1', 'true', 'yes')
                 is_check_only = bool(targets) and all(
                     t.startswith(('check', 'test', 'ci_')) or t.endswith(('_check', '_verify')) for t in targets)
@@ -1192,13 +1305,14 @@ def classify_build_cmd(cmd, cwd=None):
                 base['reason'] = 'compiles local artifacts in %s (use --remote or lock.py remote to offload)' % bdir
                 return base
 
-    # 6. Clean `bash -c` / `sh -c` wrapper running xspe build && ctest -R (no redirects/mutations)
+    # 6. Clean `bash -c` / `sh -c` wrapper running [set -e;] [export ...] [build &&] ctest -R / run-tests.py
     if exe in ('bash', 'sh') and len(cmd) >= 3 and cmd[-2] in ('-c', '-lc'):
         script_str = cmd[-1].strip()
-        if script_str and not re.search(r'[><|;`]|\$\(|\$\{|\$[A-Za-z_]', script_str):
-            segs = [s.strip() for s in script_str.split('&&') if s.strip()]
+        if script_str and not re.search(r'[><|`]|(?:\$\()|(?:\$\{)|(?:\$[A-Za-z_])', script_str):
+            segs = [s.strip() for s in re.split(r'(?:&&|;|\n)+', script_str) if s.strip()]
             if segs:
                 parsed = []
+                shell_env = dict(extra_env)
                 ok_all = True
                 for s in segs:
                     try:
@@ -1208,43 +1322,94 @@ def classify_build_cmd(cmd, cwd=None):
                         break
                     if not toks:
                         continue
+                    if toks[0] == 'set' and all(t in ('-e', '-u', '-eu', '-eou', '-euo', '-o', 'pipefail') for t in toks[1:]):
+                        continue
+                    if toks[0] == 'export' and len(toks) >= 2 and all('=' in t and not t.startswith('=') for t in toks[1:]):
+                        for t in toks[1:]:
+                            k, v = t.split('=', 1)
+                            shell_env[k] = v
+                        env_err = _check_local_only_env(shell_env)
+                        if env_err:
+                            base['reason'] = env_err
+                            return base
+                        continue
+                    if os.path.basename(toks[0]) == 'env':
+                        ep, toks, env_err = _unwrap_env_prefix(toks)
+                        if env_err or not toks:
+                            ok_all = False
+                            break
+                        shell_env.update(ep)
                     sub_exe = os.path.basename(toks[0])
-                    if sub_exe in ('ctest', 'ninja', 'cmake', 'ctil', 'ctil1', 'ctil2', 'ctil3'):
+                    if sub_exe in ('ctest', 'ninja', 'cmake', 'ctil', 'ctil1', 'ctil2', 'ctil3', 'run-tests.py') or (
+                        sub_exe.startswith('python') and len(toks) >= 2 and toks[1].endswith('run-tests.py')
+                    ):
                         parsed.append((sub_exe, toks))
                     else:
                         ok_all = False
                         break
-                if ok_all and parsed and parsed[-1][0] == 'ctest':
-                    cinfo = classify_build_cmd(parsed[-1][1], cwd=cwd)
-                    if cinfo.get('offloadable') and cinfo.get('kind') == 'ctest':
+                if ok_all and parsed and (parsed[-1][0] == 'ctest' or parsed[-1][0] == 'run-tests.py' or parsed[-1][0].startswith('python')):
+                    cinfo = classify_build_cmd(parsed[-1][1], cwd=cwd, _extra_env=shell_env)
+                    if cinfo.get('offloadable') and cinfo.get('kind') in ('ctest', 'run-tests'):
                         same_src = True
+                        pre_targets = []
                         for sub_exe, toks in parsed[:-1]:
                             if sub_exe in ('ninja', 'cmake'):
                                 bdir = None
-                                for idx, t in enumerate(toks):
-                                    if t in ('-C', '--build') and idx + 1 < len(toks):
-                                        bdir = toks[idx + 1]; break
+                                i = 1
+                                while i < len(toks):
+                                    t = toks[i]
+                                    if t in ('-C', '--build', '-B') and i + 1 < len(toks):
+                                        bdir = toks[i + 1]; i += 2; continue
+                                    if t == '--target' and i + 1 < len(toks):
+                                        pre_targets.append(toks[i + 1]); i += 2; continue
+                                    if t.startswith('--target='):
+                                        pre_targets.append(t.split('=', 1)[1]); i += 1; continue
+                                    i += 1
                                 if not bdir:
                                     same_src = False; break
-                                s2, _ = read_cmake_cache(os.path.abspath(os.path.join(cwd, bdir)))
-                                if s2 != cinfo['src']:
+                                babs = os.path.abspath(os.path.join(cwd, bdir))
+                                s2, _ = read_cmake_cache(babs)
+                                if s2 != cinfo['src'] or _has_external_local_path(toks[1:], [cinfo['src'], babs]):
                                     same_src = False; break
+                            else:
+                                same_src = False; break
                         if same_src:
-                            cinfo['reason'] = 'shell-wrapped xspe build && ctest -R'
+                            if pre_targets:
+                                cinfo['targets'] = pre_targets
+                            cinfo['reason'] = 'shell-wrapped xspe build && %s' % cinfo['kind']
                             return cinfo
 
     return base
 
 
-def score_local_host(local_line, local_ncpu, local_load, ws_cfg=None):
-    """Score the local machine for auto-placement. Drops to 0.0 when blocked by measure, watched game, or full slots."""
+def procs_running_now():
+    """Current runnable processes from /proc/stat (minus self), or 0 if unavailable."""
+    pstat = os.environ.get('LOCK_PROC_STAT', '/proc/stat')
+    try:
+        for line in open(pstat, encoding='utf-8', errors='replace'):
+            if line.startswith('procs_running '):
+                return max(0, int(line.split()[1]) - 1)
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
+def score_local_host(local_line, local_ncpu, local_load, ws_cfg=None, procs_running=None):
+    """Score the local machine for auto-placement. Drops to 0.0 when blocked by measure, watched game,
+    full/queued build slots, or a saturated CPU gate."""
     cap = min(int(local_ncpu), int((ws_cfg or {}).get('cap') or local_ncpu))
     speed = float((ws_cfg or {}).get('speed', 1.0))
     blocked = local_build_saturated(local_line)
+    gate_blocked = False
+    if not blocked and procs_running is not None:
+        rmax = max(1, int(1.5 * int(local_ncpu)))
+        if int(procs_running) >= rmax:
+            blocked = True
+            gate_blocked = True
     if blocked:
         free_cpus = 0.0
         score = 0.0
-        status = 'blocked'
+        status = 'cpu-gate' if gate_blocked else 'blocked'
     else:
         free_cpus = max(0.0, float(cap) - float(local_load))
         score = free_cpus * speed
@@ -1350,7 +1515,7 @@ def run_remote_with_pullback(chosen, remote_args, remote_score, use_portable, ws
             now = time.time()
             if now >= next_check:
                 line = _probe_local_line(use_portable)
-                local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg)
+                local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg, procs_running=procs_running_now())
                 if should_pullback(now - started, pullback_after, local_row, remote_score):
                     print("lock.py: remote %s slow (>=%ds) and main PC is free (%s, score %.1f); "
                           "pulling back to local" % (chosen, int(now - started), line or 'free', local_row['score']),
@@ -1377,8 +1542,10 @@ def choose_optimal_host(local_row, remote_rows, cmd_info, locality_bonus=1.5):
     best = eligible[0]
     if local_row.get('blocked'):
         return best['name'], 'local blocked (%s); spilling to %s (score %.1f)' % (
-            local_row.get('line') or 'busy', best['name'], best['score']), rows
-    if best['score'] > local_row['score'] + locality_bonus:
+            local_row.get('line') or local_row.get('status') or 'busy', best['name'], best['score']), rows
+    # When local CPU load is already high (>= 67% of cap, e.g. >= 8 on 12 CPUs), drop locality bonus so idle LAN wins
+    eff_bonus = 0.0 if local_row.get('load', 0.0) >= max(2.0, 0.67 * max(1, local_row.get('cap', 1))) else locality_bonus
+    if best['score'] > local_row['score'] + eff_bonus:
         return best['name'], '%s has higher free capacity (score %.1f vs local %.1f)' % (
             best['name'], best['score'], local_row['score']), rows
     return 'local', 'local optimal (score %.1f vs best LAN %s %.1f)' % (
@@ -1407,22 +1574,29 @@ def _build_cmd_to_remote_args(host, cmd, cmd_info=None):
     if os.environ.get('LOCK_REMOTE_NO_CONFIGURE'):
         args += ['--no-configure']
 
+    safe_env = {k: v for k, v in (info.get('extra_env') or {}).items() if k not in REMOTE_ENV_SKIP}
+    env_pref = ('env ' + ' '.join('%s=%s' % (k, shlex.quote(v)) for k, v in sorted(safe_env.items())) + ' ') if safe_env else ''
+
     kind = info.get('kind')
     if kind == 'ctest' and info.get('ctest_regex'):
+        for t in (info.get('targets') or []):
+            args += ['--target', t]
         if src and os.path.isfile(os.path.join(src, 'tools', 'ci', 'run-tests.py')):
-            args += ['--cmd', 'python3 tools/ci/run-tests.py --build "$BUILD" -R %s' % shlex.quote(info['ctest_regex'])]
+            args += ['--cmd', env_pref + 'python3 tools/ci/run-tests.py --build "$BUILD" -R %s' % shlex.quote(info['ctest_regex'])]
         else:
             args += ['--ctest-regex', info['ctest_regex']]
     elif kind == 'ctil' and info.get('ctil_args'):
         args += ['--target', 'ctil', '--cmd',
-                 '"$BUILD/tools/ctil/ctil" ' + ' '.join(shlex.quote(x) for x in info['ctil_args'])]
+                 env_pref + '"$BUILD/tools/ctil/ctil" ' + ' '.join(shlex.quote(x) for x in info['ctil_args'])]
     elif kind == 'ninja' and info.get('targets'):
         for t in info['targets']:
             args += ['--target', t]
     elif kind == 'run-tests':
+        for t in (info.get('targets') or []):
+            args += ['--target', t]
         rewritten = []
         skip = False
-        for tok in cmd:
+        for tok in info.get('cmd') or cmd:
             if skip:
                 rewritten.append('"$BUILD"')
                 skip = False
@@ -1432,9 +1606,9 @@ def _build_cmd_to_remote_args(host, cmd, cmd_info=None):
             if tok.startswith('--build='):
                 rewritten.append('--build="$BUILD"'); continue
             rewritten.append(shlex.quote(tok))
-        args += ['--cmd', ' '.join(rewritten)]
+        args += ['--cmd', env_pref + ' '.join(rewritten)]
     else:
-        args += ['--cmd', ' '.join(shlex.quote(x) for x in cmd)]
+        args += ['--cmd', env_pref + ' '.join(shlex.quote(x) for x in cmd)]
     return args
 
 
@@ -1459,7 +1633,7 @@ def evaluate_auto_route(cmd, use_portable, include_poco=None):
         except Exception:
             pass
 
-    local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg)
+    local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg, procs_running=procs_running_now())
     if not info['offloadable'] or not remotes:
         chosen, reason, rows = choose_optimal_host(local_row, [], info)
         return chosen, reason, rows, info, (time.perf_counter() - t0) * 1000.0
@@ -1501,7 +1675,9 @@ def parse_global_flags(argv):
       None (default: smart auto-route for build), 'local' (--local / LOCK_LOCAL=1),
       'auto' (--remote), or '<name>' (--remote=HOST / --host HOST / LOCK_REMOTE=HOST)."""
     target_host = os.environ.get('LOCK_REMOTE', '').strip() or None
-    if os.environ.get('LOCK_LOCAL', '').strip() in ('1', 'true', 'yes', 'on'):
+    if os.environ.get('LOCK_LOCAL', '').strip() in ('1', 'true', 'yes', 'on') or \
+       os.environ.get('LOCK_NO_AUTO_SPILL', '').strip() in ('1', 'true', 'yes', 'on') or \
+       os.environ.get('LOCK_AUTO_ROUTE', '').strip() in ('0', 'false', 'no', 'off'):
         target_host = 'local'
     spillover = os.environ.get('LOCK_SPILLOVER', '').strip() in ('1', 'true', 'yes', 'on')
     portable = (os.environ.get('LOCK_ENGINE', '').strip().lower() == 'python') or (sys.platform != 'linux')
@@ -1594,15 +1770,19 @@ def main(argv=None):
                     rargs = _build_cmd_to_remote_args(chosen, tail, cmd_info=info)
                     rc = run_remote_with_pullback(chosen, rargs, rscore, portable)
                     if rc is not None:
-                        return rc
-                    # Pulled back to local: fall through to local lock execution!
+                        if rc in (3, 127, 255):
+                            print('lock.py: remote %s failed with infrastructure exit %d; falling back to local' % (
+                                chosen, rc), file=sys.stderr, flush=True)
+                        else:
+                            return rc
+                    # Pulled back or infrastructure fallback: fall through to local lock execution!
                 elif rows and rows[0].get('blocked') and not info.get('offloadable'):
                     print('lock.py: local busy, staying local (%s)' % reason, file=sys.stderr, flush=True)
 
         # 5. On Linux (unless --portable / LOCK_ENGINE=python), delegate local lock modes to lock.sh
         #    so 100% of Linux /proc/locks, PSI stall watch, taskset CPU split, rerun/requeue work identically.
         if not portable and sys.platform == 'linux' and os.path.isfile(LOCK_SH):
-            env = dict(os.environ, LOCK_FROM_PY='1')
+            env = dict(os.environ, LOCK_FROM_PY='1', LOCK_SH_FROM_PY='1')
             os.execvpe('bash', ['bash', LOCK_SH, mode] + tail, env)
 
         # 6. Cross-platform pure-Python engine (FreeBSD, macOS, Windows, or Linux --portable)
