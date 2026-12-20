@@ -1257,6 +1257,7 @@ gpu_mode() { # PID: in gm the mode its lock.sh was asked for (gpu, build...), fr
     local a=()
     gm=
     mapfile -d '' a 2>/dev/null < "/proc/$1/cmdline" || return 0
+    (( ${#a[@]} )) || return 0
     case ${a[0]##*/} in bash|sh) gm=${a[2]:-} ;; *) gm=${a[1]:-} ;; esac
 }
 watched() { # in wp and wl the pid and the label of a request labelled WATCHED... that asked for the GPU (gpu, gpu-shared
