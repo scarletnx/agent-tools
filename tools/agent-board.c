@@ -61,7 +61,7 @@ static const char *USAGE =
     "agent-board: every agent's job in one small window (X11)\n\n"
     "    agent-board note queued|open|done --id ID [--owner WHO] [--what TEXT]\n"
     "                     [--kind his|hands-off|check] [--display D] [--needs TEXT]\n"
-    "                     [--rc N] [--pid PID] [--host HOST]\n"
+    "                     [--rc N] [--pid PID] [--client-pid PID] [--host HOST]\n"
     "    agent-board run --id ID [the same options] -- CMD...\n"
     "    agent-board lines\n"
     "    agent-board show\n";
@@ -377,10 +377,12 @@ typedef struct {
     int rc;
     int pid;
     int cmd_pid;
+    int client_pid;
     bool has_t;
     bool has_rc;
     bool has_pid;
     bool has_cmd_pid;
+    bool has_client_pid;
     bool has_owner;
     bool has_what;
     bool has_kind;
@@ -523,8 +525,9 @@ static bool parse_json_line(const char *line, Entry *out) {
             if (end == p) { free(k); entry_free(out); return false; }
             if (!strcmp(k, "t"))            { out->t = dv; out->has_t = true; }
             else if (!strcmp(k, "rc"))      { out->rc = (int)llround(dv); out->has_rc = true; }
-            else if (!strcmp(k, "pid"))     { out->pid = (int)llround(dv); out->has_pid = true; }
-            else if (!strcmp(k, "cmd_pid")) { out->cmd_pid = (int)llround(dv); out->has_cmd_pid = true; }
+            else if (!strcmp(k, "pid"))        { out->pid = (int)llround(dv); out->has_pid = true; }
+            else if (!strcmp(k, "cmd_pid"))    { out->cmd_pid = (int)llround(dv); out->has_cmd_pid = true; }
+            else if (!strcmp(k, "client_pid")) { out->client_pid = (int)llround(dv); out->has_client_pid = true; }
             p = end;
         } else {
             if (!skip_json_val(&p)) { free(k); entry_free(out); return false; }
@@ -549,6 +552,7 @@ static void write_entry(const Entry *e) {
     sb_putc(&b, '{');
     bool first = true;
 #define SEP() do { if (!first) sb_puts(&b, ", "); first = false; } while (0)
+    if (e->has_client_pid) { SEP(); sb_printf(&b, "\"client_pid\": %d", e->client_pid); }
     if (e->has_cmd_pid) { SEP(); sb_printf(&b, "\"cmd_pid\": %d", e->cmd_pid); }
     if (e->has_display) { SEP(); sb_puts(&b, "\"display\": "); sb_json_str(&b, e->display); }
     SEP(); sb_puts(&b, "\"event\": "); sb_json_str(&b, e->event);
@@ -631,21 +635,22 @@ static void parse_opts(int argc, char **argv, bool need_cmd, Entry *e, int *cmd_
         }
         if (strcmp(a, "--id") && strcmp(a, "--owner") && strcmp(a, "--what") &&
             strcmp(a, "--kind") && strcmp(a, "--display") && strcmp(a, "--rc") &&
-            strcmp(a, "--pid") && strcmp(a, "--needs") && strcmp(a, "--host")) {
-            die(2, "'%s' is not an option (--id, --owner, --what, --kind, --display, --rc, --pid, --needs, --host%s)",
+            strcmp(a, "--pid") && strcmp(a, "--client-pid") && strcmp(a, "--needs") && strcmp(a, "--host")) {
+            die(2, "'%s' is not an option (--id, --owner, --what, --kind, --display, --rc, --pid, --client-pid, --needs, --host%s)",
                 a, need_cmd ? ", -- CMD" : "");
         }
         if (i + 1 >= argc) die(2, "%s needs a value", a);
         const char *v = argv[i + 1];
-        if (!strcmp(a, "--id"))           { free(e->id); e->id = xstrdup(v); }
-        else if (!strcmp(a, "--owner"))   { free(e->owner); e->owner = xstrdup(v); e->has_owner = true; }
-        else if (!strcmp(a, "--what"))    { free(e->what); e->what = xstrdup(v); e->has_what = true; }
-        else if (!strcmp(a, "--kind"))    { free(e->kind); e->kind = xstrdup(v); e->has_kind = true; }
-        else if (!strcmp(a, "--display")) { free(e->display); e->display = xstrdup(v); e->has_display = true; }
-        else if (!strcmp(a, "--needs"))   { free(e->needs); e->needs = xstrdup(v); e->has_needs = true; }
-        else if (!strcmp(a, "--host"))    { free(e->host); e->host = xstrdup(v); e->has_host = true; }
-        else if (!strcmp(a, "--rc"))      { e->rc = parse_int_opt(a, v); e->has_rc = true; }
-        else if (!strcmp(a, "--pid"))     { e->pid = parse_int_opt(a, v); e->has_pid = true; }
+        if (!strcmp(a, "--id"))              { free(e->id); e->id = xstrdup(v); }
+        else if (!strcmp(a, "--owner"))      { free(e->owner); e->owner = xstrdup(v); e->has_owner = true; }
+        else if (!strcmp(a, "--what"))       { free(e->what); e->what = xstrdup(v); e->has_what = true; }
+        else if (!strcmp(a, "--kind"))       { free(e->kind); e->kind = xstrdup(v); e->has_kind = true; }
+        else if (!strcmp(a, "--display"))    { free(e->display); e->display = xstrdup(v); e->has_display = true; }
+        else if (!strcmp(a, "--needs"))      { free(e->needs); e->needs = xstrdup(v); e->has_needs = true; }
+        else if (!strcmp(a, "--host"))       { free(e->host); e->host = xstrdup(v); e->has_host = true; }
+        else if (!strcmp(a, "--rc"))         { e->rc = parse_int_opt(a, v); e->has_rc = true; }
+        else if (!strcmp(a, "--pid"))        { e->pid = parse_int_opt(a, v); e->has_pid = true; }
+        else if (!strcmp(a, "--client-pid")) { e->client_pid = parse_int_opt(a, v); e->has_client_pid = true; }
         i += 2;
     }
     if (!e->id || !*e->id) die(2, "--id is needed (one per run)");
@@ -1617,6 +1622,8 @@ typedef struct {
     bool has_pid;
     int cmd_pid;
     bool has_cmd_pid;
+    int client_pid;
+    bool has_client_pid;
 } BoardRun;
 
 typedef struct {
@@ -1729,14 +1736,31 @@ static void fold_board_from(BoardRuns *all, FILE *f, off_t *io_offset) {
         if (e.has_needs && *e.needs)     { free(r->needs); r->needs = xstrdup(e.needs); }
         if (e.has_host && *e.host)       { free(r->host); r->host = xstrdup(e.host); }
         if (e.has_rc)      { r->rc = e.rc; r->has_rc = true; }
-        if (e.has_pid)     { r->pid = e.pid; r->has_pid = true; }
-        if (e.has_cmd_pid) { r->cmd_pid = e.cmd_pid; r->has_cmd_pid = true; }
+        if (e.has_pid)        { r->pid = e.pid; r->has_pid = true; }
+        if (e.has_cmd_pid)    { r->cmd_pid = e.cmd_pid; r->has_cmd_pid = true; }
+        if (e.has_client_pid) { r->client_pid = e.client_pid; r->has_client_pid = true; }
         free(r->state); r->state = xstrdup(e.event);
         r->since = e.t;
         if (!strcmp(e.event, "open")) { r->opened = e.t; r->has_opened = true; }
         entry_free(&e);
     }
     free(line);
+}
+
+/* Extract the local launcher PID embedded in legacy remote IDs like
+ * "shared-build-<pid>-<host>" or "shared-test-<pid>-<host>-b<n>" that lack
+ * an explicit client_pid field, so dead launchers are still reaped locally. */
+static int extract_local_pid_from_id(const char *id) {
+    if (!id) return 0;
+    const char *p = NULL;
+    if (strncmp(id, "shared-build-", 13) == 0) p = id + 13;
+    else if (strncmp(id, "shared-test-", 12) == 0) p = id + 12;
+    else return 0;
+    if (!isdigit((unsigned char)*p)) return 0;
+    char *end = NULL;
+    long v = strtol(p, &end, 10);
+    if (v <= 0 || v > INT_MAX || (*end != '-' && *end != '\0')) return 0;
+    return (int)v;
 }
 
 static BoardRuns load_board_runs(double now, BoardCache *bcache) {
@@ -1780,9 +1804,19 @@ static BoardRuns load_board_runs(double now, BoardCache *bcache) {
 
     for (size_t i = 0; i < all.len; i++) {
         BoardRun *r = &all.v[i];
-        if (strcmp(r->state, "done") != 0 && r->has_pid && r->pid != 0 &&
-            (!r->host || !*r->host) && !proc_alive(r->pid)) {
-            free(r->state); r->state = xstrdup("gone");
+        if (strcmp(r->state, "done") != 0 && strcmp(r->state, "gone") != 0) {
+            bool dead = false;
+            if (r->has_pid && r->pid > 0 && (!r->host || !*r->host) && !proc_alive(r->pid)) {
+                dead = true;
+            } else if (r->has_client_pid && r->client_pid > 0 && !proc_alive(r->client_pid)) {
+                dead = true;
+            } else if (r->host && *r->host && (!r->has_pid || r->pid == 0)) {
+                int lpid = extract_local_pid_from_id(r->id);
+                if (lpid > 0 && !proc_alive(lpid)) dead = true;
+            }
+            if (dead) {
+                free(r->state); r->state = xstrdup("gone");
+            }
         }
         if ((!strcmp(r->state, "done") || !strcmp(r->state, "gone")) && now - r->since > RAN_KEPT_S) {
             free(r->id); free(r->state); free(r->owner); free(r->what);
@@ -2591,7 +2625,10 @@ static int setup_inotify(void) {
 static bool has_active_local_board_pids(const BoardCache *bc) {
     for (size_t i = 0; i < bc->runs.len; i++) {
         const BoardRun *r = &bc->runs.v[i];
-        if (strcmp(r->state, "done") != 0 && r->has_pid && r->pid > 0 && (!r->host || !*r->host))
+        if (strcmp(r->state, "done") == 0 || strcmp(r->state, "gone") == 0) continue;
+        if (r->has_pid && r->pid > 0 && (!r->host || !*r->host)) return true;
+        if (r->has_client_pid && r->client_pid > 0) return true;
+        if (r->host && *r->host && (!r->has_pid || r->pid == 0) && extract_local_pid_from_id(r->id) > 0)
             return true;
     }
     return false;

@@ -6,6 +6,8 @@ set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
+export XDG_STATE_HOME="$T/state"
+export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
 trap 'kill $(jobs -p) 2>/dev/null; sleep 0.2; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -20; fail=1; fi; }
@@ -217,9 +219,9 @@ check "build runs after play ends" '[ -e "$T/after_play" ]'
 LOCK_BUILD_SLOTS=1 LP build sh -c "touch '$T/s1.started'; until [ -e '$T/s1.go' ]; do sleep 0.05; done" & ps1=$!
 wait_for "[ -e '$T/s1.started' ]"
 LOCK_BUILD_SLOTS=1 LOCK_PRIORITY=low LP build sh -c "echo low >> '$T/order.log'" & pslo=$!
-sleep 0.15
+wait_for "LP status 2>/dev/null | grep -q 'low.*echo low'"
 LOCK_BUILD_SLOTS=1 LOCK_PRIORITY=high LP build sh -c "echo high >> '$T/order.log'" & pshi=$!
-sleep 0.15
+wait_for "LP status 2>/dev/null | grep -q 'high.*echo high'"
 touch "$T/s1.go"; wait $ps1 $pslo $pshi
 out=$(tr '\n' ' ' < "$T/order.log")
 check "priority ordering: high build runs before low build" '[ "$out" = "high low " ]'

@@ -1014,7 +1014,7 @@ class Run:
             try:
                 bid = 'shared-test-%d-%s-b%d' % (os.getpid(), h.name, n)
                 if h.ssh:  # this machine's batches show through lock.sh status; the others' only so
-                    board('open', bid, host=h.name, needs='%d CPUs' % lanes,
+                    board('open', bid, host=h.name, client_pid=os.getpid(), needs='%d CPUs' % lanes,
                           what='%s on %s: %s' % (label, h.name, ' '.join(names[:4]) + (' ...' if len(names) > 4 else '')))
                 rc = None
                 try:
@@ -1562,7 +1562,7 @@ def board(event, bid, **kw):
         cmd += ['--owner', label[0]]
     for k, v in kw.items():
         if v is not None and v != '':
-            cmd += ['--' + k, str(v)]
+            cmd += ['--' + k.replace('_', '-'), str(v)]
     with contextlib.suppress(OSError, subprocess.SubprocessError):
         subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                        timeout=5)
@@ -3061,17 +3061,33 @@ def cmd_build(argv):
         a.targets = ['ctil']
     what_desc = ' '.join(a.targets) or (('-R ' + a.ctest_regex) if a.ctest_regex else user_cmd[:60])
 
-    with remote_active_lease(host_name, what_desc):
-        return _cmd_build_exec(
-            a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
-            remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
-            search_budget_mb, user_cmd, what_desc, t_all,
-        )
+    prev_sigs = {}
+    sig_caught = [0]
+    def _build_interrupt(signum, frame):
+        sig_caught[0] = signum
+        raise KeyboardInterrupt
+
+    for _sname in ('SIGTERM', 'SIGHUP'):
+        _sig = getattr(signal, _sname, None)
+        if _sig is not None:
+            with contextlib.suppress(OSError, ValueError):
+                prev_sigs[_sig] = signal.signal(_sig, _build_interrupt)
+    try:
+        with remote_active_lease(host_name, what_desc):
+            return _cmd_build_exec(
+                a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
+                remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
+                search_budget_mb, user_cmd, what_desc, t_all, sig_caught,
+            )
+    finally:
+        for _sig, _h in prev_sigs.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(_sig, _h)
 
 
 def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
                     remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
-                    search_budget_mb, user_cmd, what_desc, t_all):
+                    search_budget_mb, user_cmd, what_desc, t_all, sig_caught=None):
     # Step 1: Sync source (or checkout SHA) uncompressed
     t_sync = time.time()
     if src_dir:
@@ -3107,7 +3123,8 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
 
     cdirs = default_cache_dirs(cfg)
     bid = 'shared-build-%d-%s' % (os.getpid(), host_name)
-    board('open', bid, host=host_name, needs='%d CPUs' % build_jobs, what='shared-build on %s: %s' % (host_name, what_desc))
+    board('open', bid, host=host_name, client_pid=os.getpid(), needs='%d CPUs' % build_jobs,
+          what='shared-build on %s: %s' % (host_name, what_desc))
 
     srv_cm = contextlib.nullcontext(None) if a.no_cache else CacheServer(
         bind='127.0.0.1', port=0, ccache_dir=cdirs['ccache'], ctil_dirs=cdirs['ctil'], search_dir=cdirs['search'])
@@ -3247,6 +3264,7 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                 p.communicate()
                 raise HostError('%s: build timed out after %ds' % (host_name, a.timeout))
             except KeyboardInterrupt:
+                rc = (128 + sig_caught[0]) if (sig_caught and sig_caught[0]) else 130
                 _kill_remote_pg()
                 p.kill()
                 p.communicate()

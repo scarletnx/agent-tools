@@ -160,6 +160,13 @@ check "a job of ours on popola no board run names: one row, its topmost process,
 check "a run registered on zero: its board row, Host zero, its child left out" '[ "$(grep -c "zero" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +(59m59s|1h00m|59m5[0-9]s) +- +300 +zero +AF52 +<=1 h +- +zero: #270 suite$"'
 check "a registered run whose process is gone there: ran, gone" 'grep -qE "^  $T +- +- +- +999 +popola +AF52 .*\[gone, no done line\] popola: an old one$" <<<"$out"'
 check "a machine that answers nothing: said, with its name" 'grep -qx "down: ssh gave no answer, its jobs are not shown" <<<"$out"'
+"$B" note open --id rb_live --host popola --client-pid $$ --what "shared-build on popola: live" > /dev/null
+"$B" note open --id rb_dead --host popola --client-pid 9999999 --what "shared-build on popola: dead client_pid" > /dev/null
+"$B" note open --id shared-build-9999998-popola --host popola --what "shared-build on popola: legacy dead id" > /dev/null
+AGENT_BOARD_HOSTS="popola" AGENT_BOARD_SSH=$tmp/ssh run lines
+check "remote entry with live --client-pid stays RUNNING" 'awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "shared-build on popola: live"'
+check "remote entry with dead --client-pid is reaped to RAN (gone)" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qF "[gone, no done line] shared-build on popola: dead client_pid" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "dead client_pid"'
+check "legacy shared-build-<deadpid>-<host> without client_pid is reaped to RAN (gone)" 'awk "/^RAN/{f=1} f" <<<"$out" | grep -qF "[gone, no done line] shared-build on popola: legacy dead id" && ! awk "/^RUNNING/{f=1} /^WAITING/{f=0} f" <<<"$out" | grep -qF "legacy dead id"'
 rm "$tmp/lock.sh"; run lines
 check "a lock.sh that gives no status: said, the board still shown" '[ $rc -eq 0 ] && grep -q "status gave no answer" <<<"$out"'
 run note started --id x; check "an event that is not queued, open or done is refused with it" '[ $rc -eq 2 ] && grep -qF "started" <<<"$out"'
