@@ -63,6 +63,17 @@
 # any other value stops the call.
 # LOCK_AGE_STEP (minutes, default 45, 0 off): a request that waits rises one level for every LOCK_AGE_STEP it has waited
 # since it started (low to medium to high), never to urgent; status shows "(aged from LEVEL)".
+# Who goes first (DraVee, 2026-12-22: "precisa passar na frente (mesmo que precise requeue outros build) os que melhore o
+# tempo de build/teste e os que tao esperando a muito tempo"), for builds and tests (build, gpu-shared):
+# LOCK_URGENT_AGE (minutes, default 45, 0 off): one that has waited that long ranks urgent while it waits, whatever its
+# level; among the urgent the one that asked first goes first. Never a game or a measurement: an old one would stand
+# before the game a person plays.
+# LOCK_KIND=infra: work that makes builds or tests faster for everybody ranks urgent and before the other urgents in the
+# slots' line; status shows "(infra)". Only for the callers whose AGENT_ID the file infra in the lock folder lists, one a
+# line; anybody else, any other kind and any other mode are refused.
+# LOCK_REQUEUE_AGE (minutes, default 90, 0 off): an infra request, or one that has waited that long, first in line with
+# no slot, sends the youngest low or medium holder back to the queue, one a minute at most: never one whose command has
+# run for LOCK_REQUEUE_RUN (minutes, default 5), one requeued twice, or one that had itself waited until it aged.
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
 #                           builds never wait for a measurement, and without the split they give way as before
 # LOCK_PATIENCE (minutes, default 5): an exclusive request on the CPU lock that shared holders still keep out that long
@@ -350,13 +361,18 @@ prank() { # PID LEVEL: in r the rank of request PID, urgent while it carries the
     if sped "$1"; then r=4; else rank "$2"; fi
 }
 look() { # at each turn of a wait: this request's level again, urgent while it carries the speed-up mark or LOCK_STAGE
-    # is final, its own raised a level for each LOCK_AGE_STEP waited (to high at most) otherwise, written where the
+    # is final, for infra work or past LOCK_URGENT_AGE, its own raised a level for each LOCK_AGE_STEP waited (to high at
+    # most) otherwise, written where the
     # others read it (P/PID now, its marks as they are next written), and why in P/PID.why for status; lvchg=1 on a
-    # change. nopre=1 while only the stage makes it urgent: that one sends no holder back
+    # change. nopre=1 while only the stage, the kind or its age makes it urgent: such a one sends no holder back but as
+    # preempt_one young does
     local lv=$level0 why= r0 n
     lvchg= nopre=
     if [ -e "$P/$$.speedup" ] && sped $$; then lv=urgent
+    elif [ -n "$infra" ]; then lv=urgent why=infra nopre=1
     elif [ -n "$stage_final" ]; then lv=urgent why=final nopre=1
+    elif [ "${uage:-0}" -gt 0 ] && [ -n "$asked0" ] && [ "$level0" != urgent ] && [ -n "$shareable" ] &&
+        [ $((${EPOCHREALTIME/[.,]/} - asked0)) -ge "$uage" ]; then lv=urgent why="aged from $level0" nopre=1
     elif [ "${age:-0}" -gt 0 ] && [ -n "$asked0" ]; then
         rank "$level0"; r0=$r
         if [ "$r0" -lt 3 ]; then
@@ -460,6 +476,28 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     esac
     minutes LOCK_AGE_STEP 45 || return 2
     age=$us age_min=$mins
+    minutes LOCK_URGENT_AGE 45 || return 2
+    uage=$us
+    minutes LOCK_REQUEUE_AGE 90 || return 2
+    rage=$us
+    minutes LOCK_REQUEUE_RUN 5 || return 2
+    rrun=$us
+    case $mode in build|gpu-shared) shareable=1 ;; *) shareable= ;; esac
+    case ${LOCK_KIND-} in
+        '') infra= ;;
+        infra)
+            if [ -z "$shareable" ]; then
+                echo "lock.sh: LOCK_KIND=infra is for builds and tests (build, gpu-shared), not for '$mode'" >&2; return 2
+            fi
+            if [ -z "${AGENT_ID:-}" ] || ! awk -v id="${AGENT_ID:-}" '$1 == id { ok = 1 } END { exit !ok }' "$LOCKDIR/infra" 2> /dev/null; then
+                echo "lock.sh: LOCK_KIND=infra is not for AGENT_ID='${AGENT_ID-}': $LOCKDIR/infra lists who may set it, one AGENT_ID a line" >&2
+                return 2
+            fi
+            infra=1 ;;
+        *) echo "lock.sh: LOCK_KIND='$LOCK_KIND' is not a kind; the one kind is infra (work that makes builds or tests faster" \
+               "for everybody)" >&2
+           return 2 ;;
+    esac
     case ${LOCK_WHOLE-0} in
         0|1) ;;
         *) echo "lock.sh: LOCK_WHOLE='$LOCK_WHOLE' is not 1 or 0; unset, it is 0: a measurement runs beside the builds" >&2
@@ -578,6 +616,11 @@ ppid_of() { # PID: its parent in pp, empty once it is gone
     s=${s##*) }; s=${s#* }; pp=${s%% *}
 }
 
+is_infra() { # PID: is request PID infra work (LOCK_KIND), by its why mark
+    local s w
+    read -r s w 2>/dev/null < "$P/$1.why" && [ "$w" = infra ] || return 1
+    started "$1"; [ "$since" = "$s" ]
+}
 started() { # PID: in since, when it started (clock ticks after boot), empty once it is gone. A mark whose pid
     # started at another time was left by a process that was killed, its pid taken since by another
     local s; since=
@@ -605,7 +648,7 @@ oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed li
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.device" "$P/$$.device.tmp" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.device" "$P/$$.device.tmp" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.aged" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
@@ -1117,7 +1160,12 @@ slot_outranked() { # does a request this one gives way to wait for a slot: a hig
         read -r k l s state rest 2>/dev/null < "$f" || continue
         case $state in waits|yields) ;; *) continue ;; esac
         started "$p"; [ "$since" = "$s" ] || continue
-        prank "$p" "$l"; gives_way exclusive exclusive "$r" "$s" "$p" "$state" && return 0
+        prank "$p" "$l"
+        if [ "$r" = 4 ] && [ "$mine" = 4 ]; then
+            if is_infra "$p"; then [ -n "$infra" ] || return 0
+            elif [ -n "$infra" ]; then continue; fi
+        fi
+        gives_way exclusive exclusive "$r" "$s" "$p" "$state" && return 0
     done
     return 1
 }
@@ -1158,11 +1206,15 @@ elastic_try() { # a slot past the computed count, on descriptor slotfd, when the
 # outros na frente, e ... a prioridade dele tipo for media ou baixa, ou ate mesmo alta ... E tenha um urgente na fila,
 # entao tipo, cancelar ele e mandar ele de volta para a fila"; on by default, the coordinator's defaults, "os padroes pode
 # deixar o que voce achar melhor"): an urgent build with no slot for LOCK_PREEMPT_AFTER minutes (5; 0 off) sends one holder
-# back to the queue (requeue), the one that loses least: the lowest level, then the one whose command started last.
+# back to the queue (requeue), the one that loses least: the lowest level, then the one whose command started last; one
+# that had waited until it aged only when there is no other.
 # Never an urgent one, the watched game, a measurement (it holds no slot), or one requeued twice. One at a time on the
 # machine (P/../preempt.lock), and the next one by this request a full LOCK_PREEMPT_AFTER later; each is logged for status.
-preempt_one() {
-    local pfd f p k l s state at n rest best= bk= ba= bl= blv= q c label m cw now
+# preempt_one young (DraVee, 2026-12-22): for an infra request or one that waited past LOCK_REQUEUE_AGE, only the youngest
+# low or medium holder whose command has run less than LOCK_REQUEUE_RUN and that had not waited until it aged.
+preempt_one() { # [young]
+    local pfd f p k l s state at n rest best= bk= ba= bl= blv= q c label m cw now=${EPOCHREALTIME/[.,]/} top=4
+    [ -z "${1:-}" ] || top=3
     exec {pfd}> "$LOCKDIR/preempt.lock"
     flock -n "$pfd" 8>&- 9>&- || { exec {pfd}>&-; return 1; }
     for f in "$P"/*.slot; do
@@ -1171,13 +1223,18 @@ preempt_one() {
         read -r k l s state at n rest 2> /dev/null < "$f" || continue
         [ "$state" = holds ] || continue
         started "$p"; [ "$since" = "$s" ] || continue
-        prank "$p" "$l"; [ "$r" -lt 4 ] || continue
+        prank "$p" "$l"; [ "$r" -lt "$top" ] || continue
+        if read -r q rest 2> /dev/null < "$P/$p.aged" && [ "$q" = "$s" ]; then
+            [ -z "${1:-}" ] || continue
+            r=4 # it waited long for its slot: the last to lose it
+        fi
         read -r label 2> /dev/null < "$WHO/$p" || continue
         [[ $label != "$WATCHED"* ]] || continue
         if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
         gpu_mode "$p"; m=$gm
         cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
         restartable "$p" "$m" - "$cw" || continue
+        if [ -n "${1:-}" ]; then [ $((now - jat)) -lt "$rrun" ] || continue; r=1; fi # the youngest, of either level
         if [ -z "$best" ] || [ "$r" -lt "$bk" ] || { [ "$r" = "$bk" ] && [ "$jat" -gt "$ba" ]; }; then
             best=$p bk=$r ba=$jat bl=$label blv=$l
         fi
@@ -1185,6 +1242,10 @@ preempt_one() {
     if [ -n "$best" ]; then
         mys=$since0 now=${EPOCHREALTIME/[.,]/}
         local forwhat="'$(cat "$WHO/$$")' (urgent, no slot for $(span_us "$pwait"))"
+        if [ -n "${1:-}" ]; then
+            forwhat="'$(cat "$WHO/$$")' (${infra:+infra, }waiting for $(span_us "$asked0"))"
+            echo "lock.sh: pid $best '$bl' ($blv, its command ran for $(span_us "$ba")) goes back to the queue for this request" >&2
+        fi
         if requeue_one "$best" "$bl" "$forwhat" > /dev/null 2>&1; then
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$now" "$best" "$blv" "$(span_us "$ba")" "$bl" "$forwhat" >> "$PREEMPTS"
             tail -n 20 "$PREEMPTS" > "$PREEMPTS.$$" && mv -f "$PREEMPTS.$$" "$PREEMPTS"
@@ -1400,6 +1461,11 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
             smark waits "$slot_at"
             # an urgent build first in line with no slot for LOCK_PREEMPT_AFTER sends a holder back to the queue
             # not while the disk is choked: a holder sent back would not let it start
+            if [ "$mine" = 4 ] && [ "$rage" -gt 0 ] && [ -n "$shareable" ] && [ -z "$end" ] &&
+                { [ -n "$infra" ] || [ $((${EPOCHREALTIME/[.,]/} - asked0)) -ge "$rage" ]; } &&
+                [ $((${EPOCHREALTIME/[.,]/} - ylast)) -ge 60000000 ] && ! slot_free && io_room; then
+                ylast=${EPOCHREALTIME/[.,]/}; preempt_one young
+            fi
             if [ "$mine" = 4 ] && [ -z "$nopre" ] && [ "$preempt" -gt 0 ] && [ -z "$end" ] && io_room; then
                 [ -n "$pwait" ] || pwait=$slot_at
                 if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then preempt_one; pwait=${EPOCHREALTIME/[.,]/}; fi
@@ -1535,12 +1601,16 @@ run_mark() { # PID REQ: P/REQ.run, that request REQ's command runs as PID since 
     # not running the command. REQ is the lock.sh that registered; a build's _lane or _cmd and a hold's _hold, under
     # the flock it started, get it as LOCK_RUN_FOR. An age (LOCK_AGE_STEP) is for waiting: once the command runs, REQ
     # is at the level it asked with again (P/REQ), its why mark gone
-    local s w
+    local s w k l rest
     printf '%s %s\n' "$1" "${EPOCHREALTIME/[.,]/}" > "$P/$2.run.tmp" && mv -f "$P/$2.run.tmp" "$P/$2.run" || return 1
     read -r s w 2>/dev/null < "$P/$2.why" && [[ $w == "aged from "* ]] || return 0
     started "$2"; [ "$since" = "$s" ] || return 0
     printf '%s\n' "${w#aged from }" > "$P/$2.lvl.tmp.$$" && mv -f "$P/$2.lvl.tmp.$$" "$P/$2"
-    rm -f "$P/$2.why"
+    mv -f "$P/$2.why" "$P/$2.aged" # it waited long: preempt_one takes it last, or not at all
+    # its slot mark, which the others rank it by, has the level it got the slot with
+    if read -r k l rest 2>/dev/null < "$P/$2.slot"; then
+        printf '%s %s %s\n' "$k" "${w#aged from }" "$rest" > "$P/$2.slot.tmp" && mv -f "$P/$2.slot.tmp" "$P/$2.slot"
+    fi
     return 0
 }
 run_for() { # in _lane, _cmd and _hold, as their command starts: the mark for the request that started their flock;
@@ -1918,7 +1988,7 @@ show_slots() { # the build slots: how many are held and by whom (from the kernel
         started "$p"; [ "$since" = "$s" ] || continue
         case $state in
             holds) by[$n]="$p $l $at" ;;
-            waits|yields) sped "$p" && l=urgent; rank "$l"; waiting+=("$r $s $p $l $at") ;;
+            waits|yields) sped "$p" && l=urgent; rank "$l"; is_infra "$p" && r=5; waiting+=("$r $s $p $l $at") ;;
         esac
     done
     while read -r sl hp; do
@@ -2720,7 +2790,7 @@ GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
 slotfd= slot= slot_at= first_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
-stage_final= age=0 age_min= asked0= lwhy= nopre=
+stage_final= infra= shareable= age=0 age_min= uage=0 rage=0 rrun=0 asked0= lwhy= nopre= ylast=0
 notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=() swin=0 sfor=15 swpid=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
 if [ -n "$BC" ]; then

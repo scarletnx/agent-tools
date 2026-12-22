@@ -1983,6 +1983,104 @@ case_option() { # an option after the mode (an agent wrote "lock.sh build --why 
     check "option: a command that takes options after its own name still runs (exit $rc): $out" "[ $rc = 0 ] && [ \"\$out\" = ran ]"
 }
 
+case_urgent_age() { # LOCK_URGENT_AGE (minutes, 45 unset, 0 off; DraVee, 2026-12-22): a build or test that has waited that long
+    # ranks urgent, whatever its level, sends no holder back, and is at its own level again once its command runs; a game
+    # or a measurement never does
+    local out rc p g
+    out=$(LOCK_URGENT_AGE=soon lk build true 2>&1); rc=$?
+    check "urgent age: LOCK_URGENT_AGE=soon is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -q \"LOCK_URGENT_AGE='soon' is not a number of minutes\" <<< \"\$out\""
+    export LOCK_BUILD_SLOTS=1 LOCK_PREEMPT_AFTER=0.02 LOCK_URGENT_AGE=0.04 # 2.4 s
+    LOCK_LABEL="the holder" lk build sh -c "echo run >> '$T/h.runs'; $(hold_until h)" &
+    LOCK_LABEL="the gpu holder" lk gpu sh -c "$(hold_until gh)" &
+    wait_for "[ -e '$T/h' ] && [ -e '$T/gh' ]"
+    LOCK_PRIORITY=low LOCK_LABEL="the old low build" lk build sh -c "$(hold_until lo)" &
+    LOCK_LABEL="the old gpu run" lk gpu sh -c "$(stamp g)" &
+    wait_for "in_line 'the old low build' && pid_of 'the old gpu run' > /dev/null"
+    seen status '^  waits +slot +urgent +pid [0-9]+ +the old low build \(aged from low\)$'; rc=$?
+    check "urgent age: past it the low build ranks urgent, tagged (aged from low)" "[ $rc = 0 ]"
+    p=$(pid_of 'the old low build') g=$(pid_of 'the old gpu run')
+    LOCK_URGENT_AGE=0 LOCK_PRIORITY=high LOCK_LABEL="the new high build" lk build sh -c "$(stamp hi)" &
+    wait_for "in_line 'the new high build'"
+    sleep 3
+    check "urgent age: a gpu run that waited as long keeps its level" "[ \"\$(cat '$T/prio/$g')\" = medium ]"
+    check "urgent age: with LOCK_URGENT_AGE=0 the high build stays high" "[ \"\$(cat '$T/prio/$(pid_of 'the new high build')')\" = high ]"
+    check "urgent age: it sent no holder back, past LOCK_PREEMPT_AFTER" "runs_are h 1 && [ ! -e '$T/h.end' ] && [ ! -e '$T/lo' ]"
+    go h; go gh
+    wait_for "[ -e '$T/lo' ]"
+    check "urgent age: it ran before the high build" "[ ! -e '$T/hi' ]"
+    wait_for "[ \"\$(cat '$T/prio/$p' 2> /dev/null)\" = low ] && [ ! -e '$T/prio/$p.why' ]"; rc=$?
+    check "urgent age: once its command runs it is low again" "[ $rc = 0 ]"
+    go lo; wait
+}
+
+case_infra() { # LOCK_KIND=infra (DraVee, 2026-12-22): what makes builds or tests faster for everybody goes before the other
+    # urgent requests in the slots' line, for the AGENT_IDs of the file infra alone
+    local out rc
+    out=$(AGENT_ID=a1 LOCK_KIND=infra lk build true 2>&1); rc=$?
+    check "infra: with no list nobody may ask it (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_KIND=infra is not for AGENT_ID='a1': $T/infra lists who may set it\" <<< \"\$out\""
+    printf '# who\na1 the tools\n' > "$T/infra"
+    out=$(AGENT_ID=a2 LOCK_KIND=infra lk build true 2>&1); rc=$?
+    check "infra: an id the list has not is refused with it (exit $rc)" "[ $rc = 2 ] && grep -qF \"AGENT_ID='a2'\" <<< \"\$out\""
+    out=$(AGENT_ID= LOCK_KIND=infra lk build true 2>&1); rc=$?
+    check "infra: no id is refused (exit $rc)" "[ $rc = 2 ] && grep -qF \"AGENT_ID=''\" <<< \"\$out\""
+    out=$(AGENT_ID=a1 LOCK_KIND=fast lk build true 2>&1); rc=$?
+    check "infra: another kind is refused with it (exit $rc)" "[ $rc = 2 ] && grep -qF \"LOCK_KIND='fast' is not a kind\" <<< \"\$out\""
+    out=$(AGENT_ID=a1 LOCK_KIND=infra lk gpu true 2>&1); rc=$?
+    check "infra: a gpu run is refused it (exit $rc)" "[ $rc = 2 ] && grep -qF \"not for 'gpu'\" <<< \"\$out\""
+    export LOCK_BUILD_SLOTS=1 LOCK_REQUEUE_AGE=0
+    LOCK_LABEL="the holder" lk build sh -c "$(hold_until h)" &
+    wait_for "[ -e '$T/h' ]"
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build first" lk build sh -c "$(stamp co)" &
+    wait_for "in_line 'coordinator-build first'"
+    AGENT_ID=a1 LOCK_KIND=infra LOCK_LABEL="a faster ctil" lk build sh -c "$(stamp in)" &
+    wait_for "in_line 'a faster ctil'"
+    seen_all status '^  waits +slot +urgent +pid [0-9]+ +a faster ctil \(infra\)$' '^  yields +slot +urgent +pid [0-9]+ +coordinator-build first$'
+    rc=$?
+    check "infra: status has it first in line, tagged (infra), before the urgent one that asked first" "[ $rc = 0 ]"
+    go h; wait
+    check "infra: and it ran first" "before in co"
+}
+
+case_young() { # an infra request, or one that waited past LOCK_REQUEUE_AGE, sends the youngest low or medium holder back
+    # (DraVee, 2026-12-22): never a high one, one past LOCK_REQUEUE_RUN, or one that had waited until it aged; said to both
+    local rc
+    printf 'a1\n' > "$T/infra"
+    export LOCK_BUILD_SLOTS=3
+    yjob() { # NAME LABEL LEVEL: a build that appends to T/NAME.runs and holds until T/NAME.go
+        LOCK_PRIORITY=$3 LOCK_LABEL="$2" lkl build sh -c "echo run >> '$T/$1.runs'; until [ -e '$T/$1.go' ]; do sleep 0.05; done" 2> "$T/$1.err" &
+        wait_for "runs_are $1 1"
+    }
+    yjob lo "the low one" low; yjob x "medium x" medium; yjob y "medium y" medium
+    LOCK_REQUEUE_RUN=0 AGENT_ID=a1 LOCK_KIND=infra LOCK_LABEL="infra zero" lkl build sh -c "$(stamp z)" &
+    wait_for "slot_is 'infra zero' waits"; sleep 3
+    check "young: none that ran past LOCK_REQUEUE_RUN is sent back" "runs_are lo 1 && runs_are x 1 && runs_are y 1 && [ ! -e '$T/z' ]"
+    touch "$T/x.go"; wait_for "[ -e '$T/z' ]"
+    yjob me "the medium one" medium; touch "$T/y.go"; yjob hi "the high one" high
+    AGENT_ID=a1 LOCK_KIND=infra LOCK_LABEL="infra one" lkl build sh -c "$(hold_until i)" 2> "$T/i.err" &
+    wait_for "[ -e '$T/i' ]"; rc=$?
+    check "young: the youngest of low and medium went back, not the older low one nor the high one that started last" \
+        "[ $rc = 0 ] && in_line 'the medium one' && runs_are lo 1 && runs_are hi 1"
+    check "young: the request says whom it sent back: $(cat "$T/i.err")" \
+        "grep -qE \"^lock.sh: pid [0-9]+ 'the medium one' \\(medium, its command ran for [0-9]+ s\\) goes back to the queue for this request\$\" '$T/i.err'"
+    go i; wait_for "runs_are me 2"
+    touch "$T/me.go" "$T/lo.go" "$T/hi.go"; wait
+    check "young: and the one sent back says for whom: $(tail -1 "$T/me.err")" \
+        "grep -qxE \"lock.sh requeue: stopped after [0-9]+ s for 'infra one' \\(infra, waiting for [0-9]+ s\\), rerun\" '$T/me.err'"
+    # an old one does it too, and one that waited until it aged is left alone once it runs
+    export LOCK_BUILD_SLOTS=1 LOCK_URGENT_AGE=0
+    rm -f "$T"/*.go "$T"/*.runs
+    yjob f "the first one" medium
+    LOCK_URGENT_AGE=0.02 LOCK_REQUEUE_AGE=0.02 yjob old "the old one" low; rc=$?
+    check "young: one that waited past LOCK_REQUEUE_AGE sends the holder back" "[ $rc = 0 ] && in_line 'the first one'"
+    AGENT_ID=a1 LOCK_KIND=infra LOCK_LABEL="infra two" lkl build sh -c "$(stamp i2)" 2> "$T/i2.err" &
+    wait_for "slot_is 'infra two' waits"; sleep 3
+    check "young: the holder had waited long itself: it is left alone, low as it is again" \
+        "runs_are old 1 && [ ! -e '$T/i2' ] && [ ! -s '$T/i2.err' ] && [ \"\$(cut -d' ' -f2 '$T/prio/$(pid_of 'the old one').slot')\" = low ]"
+    touch "$T/old.go" "$T/f.go"; wait
+}
+
 case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a build takes a free slot only while
     # the running processes (the mean of its looks) and its LOCK_CPUS stay within LOCK_RUNNABLE_MAX; near it, past half,
     # LOCK_ADMIT_GAP after the last start; off at 0; a bad value refused, named
@@ -2446,7 +2544,7 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age option gate io_gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young option gate io_gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

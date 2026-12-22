@@ -105,7 +105,13 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   its window, a measurement or a timed GPU run. A build takes a free slot while the processes running and its `LOCK_CPUS`
   stay within `LOCK_RUNNABLE_MAX` (1.5 x the CPUs; 0 off); an urgent one that has been first in line for
   `LOCK_URGENT_AFTER` minutes (2; 0 off) within `LOCK_URGENT_RUNNABLE_MAX` (twice that), so work beside the line cannot
-  hold it for hours with a slot free; `status` says both limits. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  hold it for hours with a slot free; `status` says both limits. Who goes first in the slots' line, of builds and tests:
+  `LOCK_KIND=infra` (what makes builds or tests faster for everybody; only for the `AGENT_ID`s that the file `infra` in the
+  lock folder lists, one a line), then the urgent ones, the oldest first, and one that has waited `LOCK_URGENT_AGE`
+  minutes (45; 0 off) is urgent whatever it asked. With every slot held, an infra request or one that has waited
+  `LOCK_REQUEUE_AGE` minutes (90; 0 off) sends the youngest low or medium holder back to the line, one a minute at most:
+  never one that has run `LOCK_REQUEUE_RUN` minutes (5), one sent back twice, or one that had waited until it aged. Both
+  say it in their output. A game and a measurement take no part in this. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from
