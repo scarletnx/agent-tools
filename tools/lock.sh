@@ -83,6 +83,9 @@
 # the kernel has running (procs_running, the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
 # and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
 # CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
+# LOCK_URGENT_RUNNABLE_MAX (a whole number, default 2 x LOCK_RUNNABLE_MAX) takes that limit's place for an urgent request
+# that has been first in the slots' line for LOCK_URGENT_AFTER (minutes, default 5, 0 off): work that never asks for a
+# slot can keep the CPUs busy for hours, and a slot stood free beside it (2026-12-22, an urgent build waited 73 min).
 # LOCK_IO_MAX (a whole percent from 0 to 100, default 60; 0 off): no build starts, urgent ones included, while the io
 # pressure's some avg10 is over it (processes in disk wait leave the CPUs looking free, and a build more makes a choked
 # disk worse), and measure and gpu-measure wait for it as for the load. LOCK_PROC_IO reads a file in place of
@@ -854,6 +857,14 @@ gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK
         slots_auto || return 2
         rmax=$(((ncpu * 3 + 1) / 2)) rmax_how="1.5 x $ncpu CPUs"
     fi
+    minutes LOCK_URGENT_AFTER 5 || return 2
+    uafter=$us uafter_min=$mins
+    umax=${LOCK_URGENT_RUNNABLE_MAX-$((2 * rmax))}
+    if ! [[ $umax =~ ^(0|[1-9][0-9]{0,5})$ ]] || [ "$umax" -lt "$rmax" ]; then
+        echo "lock.sh: LOCK_URGENT_RUNNABLE_MAX='$umax' is not a whole number of running processes from LOCK_RUNNABLE_MAX" \
+            "($rmax) to 999999; unset, it is twice that" >&2
+        return 2
+    fi
 }
 io_look() { # the io pressure's some avg10 in iov; 1 when PSI_IO gives none (said once)
     local k v rest
@@ -879,11 +890,17 @@ gate_look() { # the processes the kernel has running now, less this look's own, 
     gsamp+=("$run")
     [ "${#gsamp[@]}" -le 5 ] || gsamp=("${gsamp[@]:1}")
 }
+first_in_line() { # since when this request has had nobody before it in the slots' line, in first_at
+    [ -n "$first_at" ] || first_at=${EPOCHREALTIME/[.,]/}
+}
 cpu_room() { # may a build start now for the CPUs (LOCK_RUNNABLE_MAX): the mean of the last looks plus LOCK_CPUS within
-    # it; near it (past half), 3 looks at least and LOCK_ADMIT_GAP seconds since the last build started
-    local n sum=0 mean last rest now
+    # it; near it (past half), 3 looks at least and LOCK_ADMIT_GAP seconds since the last build started. An urgent request
+    # first in line since first_at, LOCK_URGENT_AFTER ago or more, has LOCK_URGENT_RUNNABLE_MAX for a limit
+    local n sum=0 mean last rest now rmax=$rmax
     [ "$rmax" = 0 ] && return 0
     gate_look || return 0
+    if [ "$mine" = 4 ] && [ "$uafter" -gt 0 ] && [ -n "$first_at" ] &&
+        [ $((${EPOCHREALTIME/[.,]/} - first_at)) -ge "$uafter" ]; then rmax=$umax; fi
     for n in "${gsamp[@]}"; do sum=$((sum + n)); done
     mean=$(((sum + ${#gsamp[@]} / 2) / ${#gsamp[@]}))
     [ $((mean + width)) -le "$rmax" ] || return 1
@@ -1364,8 +1381,9 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
             [ "$cm" = asks ] || { mark cpu shared asks; cm=asks; }
         fi
         if slot_outranked; then
+            first_at=
             smark yields "$slot_at"
-        elif io_room && cpu_room && { slot_try || elastic_try; }; then
+        elif first_in_line && io_room && cpu_room && { slot_try || elastic_try; }; then
             admitted
             smark holds "${EPOCHREALTIME/[.,]/}" "$slot"
             return 0
@@ -1957,6 +1975,7 @@ show_gate() { # one line under the slots: the CPU gate, the processes running no
         now=${EPOCHREALTIME/[.,]/}; ago="; the last build started $(((now - last) / 1000000)) s ago"
     fi
     echo "  CPU gate: ${run:-?} processes running, a build starts while they and its LOCK_CPUS stay within $rmax ($rmax_how)$ago"
+    [ "$uafter" = 0 ] || echo "            an urgent one that has been first in line for $uafter_min min (LOCK_URGENT_AFTER) starts within $umax (LOCK_URGENT_RUNNABLE_MAX)"
 }
 show_preempt() { # the preemptions of the last hour, from their log, and the rule in effect for this shell
     local at vp vl ran vlab ulab now line=
@@ -2623,7 +2642,7 @@ CPUK=$(key "$CPU") || exit 2
 GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
-slotfd= slot= slot_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
+slotfd= slot= slot_at= first_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
 stage_final= age=0 age_min= asked0= lwhy= nopre=
 notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=() swin=0 sfor=15 swpid=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac

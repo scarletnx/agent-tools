@@ -102,7 +102,10 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `procs_running` past 2 x the CPUs, cpu pressure some avg10 >= 90%, or memory pressure full avg10 >= 10%), the newest
   build or test still in its first `LOCK_STALL_WINDOW` minutes (3; 0 off) whose jobs lock.sh gave stops, says so in its
   output, and goes back to the queue to run again with half its jobs; one stop per `LOCK_STALL_FOR`, never a run past
-  its window, a measurement or a timed GPU run. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  its window, a measurement or a timed GPU run. A build takes a free slot while the processes running and its `LOCK_CPUS`
+  stay within `LOCK_RUNNABLE_MAX` (1.5 x the CPUs; 0 off); an urgent one that has been first in line for
+  `LOCK_URGENT_AFTER` minutes (5; 0 off) within `LOCK_URGENT_RUNNABLE_MAX` (twice that), so work beside the line cannot
+  hold it for hours with a slot free; `status` says both limits. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from
