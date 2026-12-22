@@ -123,6 +123,7 @@ class Unit:
         self.excluded = set()       # hosts that refused it
         self.tries = 0
         self.max_test = 0.0         # its heaviest test, seconds at speed 1
+        self.mem = 0.0              # GB that one process takes when its tests need a big build (the machine's kit)
 
     def label(self):
         if self.fixtures:
@@ -200,6 +201,34 @@ def group_units(props, selected, gate=(), weights=None, default_weight=10.0):
     return units
 
 
+def too_big(need, mem):
+    """is a compile of NEED GB too much for a machine of MEM GB (0: not known)? It is under twice that: on 3.8 GB the PS3
+    kit's one C file, 3.5 GB in the compiler, took 36 minutes in swap with everything else there waiting for the disk"""
+    return bool(need and mem and 2 * need > mem)
+
+
+def kit_tests(tests, query):
+    """the names of TESTS (ctest's json) whose own command names the kit, QUERY being `ninja -t query kit`'s words"""
+    inputs = query.split('outputs:')[0].splitlines()
+    files = [l.strip() for l in inputs if l.startswith('    ') and not l.strip().startswith('|')]
+    return {t['name'] for t in tests if any(f in w for f in files for w in t.get('command') or [])}
+
+
+def used(a, b):
+    """what a machine did between the looks A and B (USE's lines) in words, '' when they do not say"""
+    try:
+        a, b = ({l.split()[0]: [float(x) for x in l.split()[1:]] for l in t.splitlines() if l.strip()} for t in (a, b))
+        cpu = [y - x for x, y in zip(a['cpu'], b['cpu'])]
+        total, (busy, wait) = sum(cpu), cpu[:2]
+        swap = [(y - x) * a['page'][0] / 1e6 for x, y in zip(a['swap'], b['swap'])]
+    except (KeyError, ValueError, IndexError):
+        return ''
+    if total <= 0:
+        return ''
+    return 'CPUs %.0f %% busy%s; swap %.0f MB in, %.0f MB out' % (
+        100 * busy / total, ', %.0f %% waiting for the disk' % (100 * wait / total) if wait >= 0 else '', *swap)
+
+
 def capable(unit, host, timeout):
     """'' when HOST (a dict: name, gpu, speed, registered: a set of names or None for not known yet) can run UNIT,
     else why not"""
@@ -212,6 +241,8 @@ def capable(unit, host, timeout):
         lack = [n for n in unit.names if n not in reg]
         if lack:
             return 'not registered there: %s' % ' '.join(lack[:5])
+    if too_big(unit.mem, host.get('mem', 0)):
+        return 'its kit takes %g GB to compile, and the machine has %g GB, not twice that' % (unit.mem, host['mem'])
     if timeout and unit.max_test / host.get('speed', 1.0) > 0.8 * timeout:
         return 'its heaviest test, %.0f s here at speed %.2f, nears --timeout %d' % (
             unit.max_test / host.get('speed', 1.0), host.get('speed', 1.0), timeout)
@@ -493,6 +524,8 @@ class Host:
         self.nice = int(cfg.get('nice', 0))
         self.pin = cfg.get('pin', '')
         self.gpu = bool(cfg.get('gpu', False))
+        self.mem = float(cfg.get('mem_gb', 0))
+        self.use = ''      # USE's lines as the run began here
         self.lock = '' if self.adb else cfg.get('lock') or (os.path.join(HERE, 'lock.sh') if not self.ssh else '')
         self.configure = list(cfg.get('configure', []))
         self.state = 'preparing'
@@ -518,7 +551,7 @@ class Host:
         self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
 
     def view(self):
-        return {'name': self.name, 'gpu': self.gpu, 'speed': self.speed, 'registered': self.registered,
+        return {'name': self.name, 'gpu': self.gpu, 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full}
 
     def sh(self, script, log=None, timeout=None):
@@ -777,6 +810,27 @@ else echo "load $(sysctl -n vm.loadavg | awk '{print $2}')"
   echo "run $(ps -AH -o stat= -o comm= | awk '$1 ~ /^R/ && $2 !~ /^idle/ && $2 != "ps" && $2 != "awk"' | wc -l)"; fi
 echo "ncpu $(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu)"
 ''')
+
+
+# the CPUs' ticks since the machine's start (busy, waiting for the disk, idle), its page size, the pages swapped in and out.
+# FreeBSD counts no wait for the disk: idle
+USE = script('''if [ -r /proc/vmstat ]; then
+  awk '/^cpu / {print "cpu", $2 + $3 + $4 + $7 + $8 + $9, $6, $5}' /proc/stat
+  awk '/^pswpin/ {i = $2} /^pswpout/ {o = $2} END {print "swap", i + 0, o + 0}' /proc/vmstat
+else
+  sysctl -n kern.cp_time | awk '{print "cpu", $1 + $2 + $3 + $4, 0, $5}'
+  echo "swap $(sysctl -n vm.stats.vm.v_swappgsin) $(sysctl -n vm.stats.vm.v_swappgsout)"
+fi
+echo "page $(getconf PAGESIZE)"
+''')
+
+
+def look_use(h):
+    """USE's lines of the host H, '' when it does not answer: a number in the report, never an error"""
+    with contextlib.suppress(HostError, OSError):
+        rc, out = h.sh(USE, timeout=30)
+        return out.decode(errors='replace') if rc == 0 else ''
+    return ''
 
 
 def names_after(marker, text):
@@ -1189,6 +1243,7 @@ class Run:
                     with self.cond:
                         h.has_ctil = True
                         self.cond.notify_all()
+                h.use = h.use or ('' if h.adb else look_use(h))
                 h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
                 with self.cond:
                     h.state = 'ready'
@@ -1494,6 +1549,9 @@ def report(run, path_txt, path_tsv, sha, started):
         mine = [r for r in res.values() if r[1] == h.name]
         lines.append('  %-8s %-9s %3d batches, %4d tests, %6.0f s busy, %d not passed' % (
             h.name, h.state, h.batches, len(mine), h.busy, sum(r[0] in FAILED for r in mine)))
+        did = used(h.use, look_use(h)) if h.use and h.batches else ''
+        if did:
+            lines.append('           the machine meanwhile, everybody\'s work: ' + did)
     bad = sorted((n for n in res if res[n][0] in FAILED), key=lambda n: (res[n][0], n))
     if bad:
         lines.append('did not pass:')
@@ -1714,6 +1772,7 @@ def main(argv):
                     t.start()
                     threads.append(t)
         try:
+            ws.use = look_use(ws)
             ws.registered = prepare(ws, sha, a.machine, logdir)
             ws.state = 'ready'
         except HostError as e:
@@ -1722,7 +1781,8 @@ def main(argv):
         out = subprocess.run(['ctest', '--test-dir', ws.build, '--show-only=json-v1'], capture_output=True)
         if out.returncode != 0:
             raise Refused('ctest --show-only in %s exited %d' % (ws.build, out.returncode))
-        props = props_of(json.loads(out.stdout))
+        listed_tests = json.loads(out.stdout)
+        props = props_of(listed_tests)
         rt = load_xspe_tools(ws.src)
         if a.names:
             names = sorted(set(a.names))
@@ -1757,6 +1817,13 @@ def main(argv):
             raise Refused('the selection names no test of %s' % ws.build)
         weights = past_weights(cfg, {x: float(allh[x].get('speed', 1.0)) for x in allh})
         units = group_units(props, names, rt.at.GATE_FIXTURES, weights, a.default_weight)
+        kit_gb = float((cfg.get('kit_mem_gb') or {}).get(a.machine, 0))
+        if kit_gb:
+            q = subprocess.run(['ninja', '-C', ws.build, '-f', os.path.join(ws.build, 'build.ninja'), '-t', 'query', 'kit'],
+                               capture_output=True, text=True)
+            kits = kit_tests(listed_tests.get('tests', []), q.stdout)
+            for u in units:
+                u.mem = kit_gb if kits.intersection(u.names) else 0.0
         known = sum(u.known for u in units)
         total = sum(len(u.names) for u in units)
         say('%d selected tests, %d with setups, in %d units (%d fixture groups); %.0f s of work at speed 1, '
@@ -3442,6 +3509,8 @@ def cmd_build(argv):
                 raise Refused('not inside a git tree: pass --src DIR or --sha SHA')
             src_dir = r.stdout.strip()
 
+    kit_gb = float((cfg.get('kit_mem_gb') or {}).get(a.machine, 0)) if any(
+        re.match(r'(kit|all)\b', t) for t in a.targets or []) else 0.0
     # Probe target host(s)
     t_all = time.time()
     need_linux = bool(a.prebuilt_ctil)
@@ -3451,7 +3520,10 @@ def cmd_build(argv):
         candidates = []
         for k, v in remotes.items():
             ent = probed.get(k) or {}
-            if ent.get('ok'):
+            if ent.get('ok') and too_big(kit_gb, ent['probe']['mem_mb'] / 1024):
+                say('auto probe: skipping %s (the kit takes %g GB to compile, it has %.1f)' % (
+                    k, kit_gb, ent['probe']['mem_mb'] / 1024))
+            elif ent.get('ok'):
                 candidates.append((k, v, ent['probe']))
             else:
                 say('auto probe: skipping %s (%s)' % (k, ent.get('err', 'unreachable')))
@@ -3463,6 +3535,9 @@ def cmd_build(argv):
         host_name = a.host
         hcfg = remotes[host_name]
         probe = probe_remote_host(host_name, hcfg)
+        if too_big(kit_gb, probe['mem_mb'] / 1024):
+            raise Refused('--host %s has %.1f GB, and the %s kit takes %g GB to compile: a machine needs twice that' % (
+                host_name, probe['mem_mb'] / 1024, a.machine, kit_gb))
 
     lim = offload_limits(host_name, hcfg, probe)
     build_jobs = a.jobs or lim['build_jobs']

@@ -558,6 +558,18 @@ else:
     ok('a kept tree takes a changed default, not a changed host setting',
        (first, second) == ('A=OFF B=OFF M=ps2', 'A=ON B=OFF M=ps2'))
 
+# memory: a unit that needs the kit goes to no machine under twice what its compile takes
+q = 'kit:\n  input: phony\n    kit.ps3.cell.hle\n    | gen/x.lisp\n  outputs:\n    all\n'
+ok('kit_tests: the tests whose own command names the kit', st.kit_tests([
+    {'name': 'a', 'command': ['/b/kit.ps3.cell.hle', '--x']}, {'name': 'b', 'command': ['cmake', '-DX=/b/gen/x.lisp']},
+    {'name': 'c', 'command': ['cmake', '-DKIT=/b/kit.ps3.cell.hle']}, {'name': 'd'}], q) == {'a', 'c'})
+u = st.Unit(['a'], ['a'], [], 5, False, 0); u.mem = 4.0
+ok('a kit of 4 GB goes to 16 GB, not to 3.8, and where the memory is not known', st.capable(u, {'name': 'h', 'mem': 16}, 0) == ''
+   and 'takes 4 GB' in st.capable(u, {'name': 'h', 'mem': 3.8}, 0) and st.capable(u, {'name': 'h'}, 0) == '')
+ok('used: the CPUs, the wait for the disk and the swap between two looks', st.used(
+    'cpu 100 50 850\nswap 10 20\npage 4096\n', 'cpu 400 150 1450\nswap 1010 20\npage 4096\n') ==
+    'CPUs 30 % busy, 10 % waiting for the disk; swap 4 MB in, 0 MB out' and st.used('', 'cpu 1 1 1') == '')
+
 # the copy to another machine: by content, with the other machine played by a local folder behind a stub ssh
 sbin = os.path.join(tmp, 'sync-bin')
 os.makedirs(sbin)
