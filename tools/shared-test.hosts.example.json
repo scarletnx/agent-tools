@@ -36,7 +36,7 @@
       "dir": "/data/local/tmp/xspe-farm", "ctil_dir": "/srv/build-area/cache/phone-ctil",
       "build": "/srv/build-area/build/phone-results",
       "lanes": 6, "screen_lanes": 3, "speed": 0.8, "mem_floor": 1500, "mem_start": 700, "cpu": "-march=armv8-a",
-      "fast": "/srv/tools/fast.sh"
+      "fast": "/srv/tools/fast.sh", "device": "phone"
     }
   }
 }

@@ -596,8 +596,9 @@ def cmake_args_for(machine):
     return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON']
 
 
-def phone_script(h, verb, *more):
-    """phone-tests.py VERB for the phone H, whose tests are read from this machine's tree (h.tree, its Host)"""
+def phone_script(h, verb, *more, label=''):
+    """phone-tests.py VERB for the phone H, whose tests are read from this machine's tree (h.tree, its Host). What works on
+    the phone has it shared by lock.sh, when the hosts file names its device: it waits while somebody has it alone"""
     words = [sys.executable, os.path.join(HERE, 'phone-tests.py'), verb]
     if verb != 'ctil':
         words += ['--serial', h.adb]
@@ -614,6 +615,12 @@ def phone_script(h, verb, *more):
         words += ['--cpu=' + h.cfg['cpu']] if h.cfg.get('cpu') else []
     if verb in ('probe', 'prepare', 'run', 'clean'):
         words += ['--dir', h.dir]
+    if h.cfg.get('device'):
+        if verb == 'probe':
+            words += ['--device', h.cfg['device'], '--lock', h.tree.lock]
+        elif verb in ('prepare', 'run', 'clean'):
+            words = ['env', 'LOCK_LABEL=' + (label or '%s: %s of %s' % (os.environ.get('LOCK_LABEL', 'shared-test'), verb, h.name)),
+                     h.tree.lock, 'device-shared', h.cfg['device']] + words
     return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
 
 
@@ -763,7 +770,7 @@ def run_script(h, names, lanes, serial, label, timeout, accept=False):
     q = shlex.quote
     if h.adb:
         return phone_script(h, 'run', '--lanes', str(lanes), '--speed', str(h.speed), '--timeout', str(timeout), '--out',
-                            os.path.join(h.build, 'Testing', 'run-tests'), *names) + 'echo "@@EXIT $?"\n'
+                            os.path.join(h.build, 'Testing', 'run-tests'), *names, label=label) + 'echo "@@EXIT $?"\n'
     tests = ' '.join(q(n) for n in names)
     rt = f'env -u DISPLAY -u WAYLAND_DISPLAY python3 tools/ci/run-tests.py --build {q(h.build)} --timeout {timeout}'
     if accept:
@@ -1617,6 +1624,10 @@ def main(argv):
         run = Run(a, hosts, [], sha, outdir, slots, accept)
         run.logdir = logdir
         run.yield_after = float(cfg.get('yield_after', YIELD_AFTER))
+        for h in hosts:
+            why = h.adb and phone_missing(h.adb)  # one named in --hosts: the others were left out above
+            if why:
+                run.drop(h, '%s: %s' % (h.name, why))
         if a.lan_cache and not a.dry_run and any(h.ssh for h in hosts):
             cdirs = default_cache_dirs(cfg)
             lan_srv = CacheServer(
@@ -1829,7 +1840,7 @@ def clean_phone(h):
     """what this run put on the phone H goes, and what may still run there ends"""
     if h.adb and h.procs:
         with contextlib.suppress(HostError):
-            rc, _ = h.sh(phone_script(h, 'clean'), timeout=150)
+            rc, _ = h.sh(phone_script(h, 'clean'), timeout=900 if h.cfg.get('device') else 150)
             if rc != 0:
                 say('%s: its folder %s could not be removed (%d)' % (h.name, h.dir, rc))
         h.procs = []

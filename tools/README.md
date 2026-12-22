@@ -173,7 +173,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `ro.serialno`, which stays when its address changes, or a name `adb devices` shows) in the place of `ssh` runs through `phone-tests.py` (below): its tests are read from this machine's tree and only their
   `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
   the run ends), `ctil_dir` (the phones' `ctil`s and kept searches, here), `build` (the folder of its results, here),
-  `lanes`, `screen_lanes` (while its screen is on), `mem_floor`, `mem_start`, `cpu` (a `-mcpu=` flag), `speed` and `fast`
+  `lanes`, `screen_lanes` (while its screen is on), `mem_floor`, `mem_start`, `cpu` (a `-mcpu=` flag), `speed`, `device`
+  (its name for `lock.sh device`: its batches, copies and clean-up have the phone shared, and none starts while somebody
+  has it alone or waits for that) and `fast`
   (a command for short work, `FAST -t SECONDS -n NAME CMD...`, exit 75 when the time runs out: the `ctil` for the phone
   goes through it, and through the build line only then). A phone that can run none of a run's tests is left out of it. A
   phone that is not connected is said and left out, unless `--hosts` names it. A run on phones alone asks this machine
