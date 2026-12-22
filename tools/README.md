@@ -154,7 +154,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   commit, selection) and since when; `--no-wait` refuses instead. A host's `cap` is shared by the slots: each run
   keeps the lanes its batches hold on each host in `ARCHIVE/.slot-K.json`, and a host's room is its CPUs less the
   busy ones or the lanes the other runs hold there, whichever is more; a host's slots fetch into its clone one at a
-  time. `--accept` (or `--accept-into DIR`) runs on this machine only, passes `--accept` to `run-tests.py`, copies the
+  time. A checkout that a stopped run left halfway between two commits is finished (every file must be one of
+  the two's), one with anybody's edits is refused; a run whose hosts could all not prepare a slot takes another, once. `--accept` (or `--accept-into DIR`) runs on this machine only, passes `--accept` to `run-tests.py`, copies the
   goldens each batch changed in the slot's checkout into the caller's tree (DIR, else the git tree of the current
   folder; it must be at SHA) and puts the checkout back. SIGTERM (`timeout`, `kill`) stops a run as Ctrl-C does. The
   hosts file (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,

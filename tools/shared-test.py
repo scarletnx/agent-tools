@@ -50,7 +50,9 @@ the past times of its tests (--default-weight for one never timed; -R counts the
 taken as 600 s), plus 600 s of build where no slot's checkout here is at the commit. A run that waited 20 minutes is
 passed by none that waited less. A run whose hosts all have no room for it, so that it holds no lanes for 2 minutes
 (the hosts file's "yield_after", seconds), gives its slot to the line and takes the next one that frees, before
-everybody else. A host's cap is shared by the slots: the lanes each run's
+everybody else; so does, once, a run whose hosts could all not prepare their trees of the slot. A checkout that a stopped
+run left halfway between two commits is finished, one with anybody's edits refused. A host's cap is shared by the slots:
+the lanes each run's
 batches hold on it are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes
 the other runs hold there, whichever is more. On a host, the slots fetch into its clone one at a time.
 
@@ -614,6 +616,31 @@ def phone_script(h, verb, *more):
     return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
 
 
+# A checkout ended halfway (its run was stopped, the host went down) leaves files of two commits, and each later run was
+# refused there for "changes" (2026-12-22: a slot out of use on two hosts for hours). prepare writes the commit it goes
+# to in the worktree's git folder first; this looks at each file that is not that commit's: it must be HEAD's, or gone.
+# Exit 0: so it is, and a forced checkout loses nothing that no commit has. Else 1, with the files that are neither's.
+HALFWAY_PY = r'''
+import os, subprocess, sys, tempfile
+src, to = sys.argv[1:]
+def differs(commit):
+    "{path: M or D} of COMMIT's files that the folder has otherwise, and COMMIT's paths"
+    with tempfile.TemporaryDirectory() as d:
+        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(d, "index"))
+        git = lambda *a: subprocess.run(["git", "-C", src, *a], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        if git("read-tree", commit).returncode:
+            sys.exit("no commit " + commit)
+        git("update-index", "-q", "--refresh")
+        w = git("diff-files", "--name-status", "-z").stdout.decode(errors="surrogateescape").split("\0")[:-1]
+        return dict(zip(w[1::2], w[::2])), set(git("ls-files", "-z").stdout.decode(errors="surrogateescape").split("\0"))
+new, _ = differs(to)
+old, had = differs("HEAD")
+own = [p for p in new if new[p] != "D" and (p not in had or p in old)]
+print(" ".join(own[:5]))
+sys.exit(1 if own else 0)
+'''
+
+
 def prepare_script(h, sha, machine):
     q = shlex.quote
     if h.adb:
@@ -631,9 +658,15 @@ if ! git -C "$R" cat-file -e "$SHA^{{commit}}" 2>/dev/null; then
   $Q git -C "$R" fetch -q origin "$SHA" 9>&- || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
 fi
 if [ -e "$S/.git" ]; then
+  W=$(git -C "$S" rev-parse --absolute-git-dir)/shared-test.to F=
   d=$(git -C "$S" status --porcelain --untracked-files=no | head -5)
-  [ -z "$d" ] || {{ echo "@@ERR $S has changes: $d"; exit 1; }}
-  $Q git -C "$S" checkout -q --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
+  if [ -n "$d" ]; then
+    [ -s "$W" ] && o=$(python3 -c {q(HALFWAY_PY)} "$S" "$(cat "$W")") && F=-f || {{ echo "@@ERR $S has changes: $d"; exit 1; }}
+    echo "== $S stood halfway to $(cut -c1-10 "$W"), where a run was stopped: finished"
+  fi
+  echo "$SHA" > "$W"
+  $Q git -C "$S" checkout -q $F --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
+  rm -f "$W"
 else
   [ ! -e "$S" ] || {{ echo "@@ERR $S is there and is no git worktree"; exit 1; }}
   git -C "$R" worktree prune 9>&-
@@ -1566,7 +1599,7 @@ def main(argv):
                 if h.ssh:
                     h.crsh_sock = lan_srv.crsh_sock
             say('lan-cache active: crsh=%s http=%s' % (lan_srv.crsh_sock, lan_srv.http_url))
-        threads = []
+        threads, other = [], False
         if not a.dry_run:  # the others prepare while this machine resolves the selection
             for h in hosts:
                 if h is not ws:
@@ -1692,10 +1725,17 @@ def main(argv):
                         if not h.late:
                             h.late = True
                             stop_all([h])
-                if not run.give:
+                if run.give:
+                    say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
+                        'that frees' % (run.gave_after, slots.k))
+                elif other or run.results or a.no_wait or len(order) < 2 or any(h.state != 'dead' for h in hosts):
                     break
-                say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
-                    'that frees' % (run.gave_after, slots.k))
+                else:  # a slot that no host could prepare (22/12: 13 minutes in line, then 0 tests): another one, once
+                    say('no host could prepare slot %d: it goes to the line, this run takes another' % slots.k)
+                    other, order = True, [x for x in order if x != slots.k]
+                    run.queue, run.notrun = list(run.units), []
+                    for h in hosts:
+                        h.state = 'ready'
                 k = slots.give(order)
                 run.give, run.stalled, threads = False, None, []
                 for h in hosts:
