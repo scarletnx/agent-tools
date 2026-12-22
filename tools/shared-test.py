@@ -40,6 +40,11 @@ tree and run here, and only their ctil runs on the phone (phone-tests.py, which 
 is not connected is said and left out, unless --hosts names it. A run whose hosts are phones alone takes one of the
 hosts file's "phone_slots" (numbers above "slots"; default none), which have a line of their own.
 
+A host with "github" (OWNER/NAME of a public repository of workflows) is GitHub's machines: github-tests.py starts one
+workflow for a batch and reads its one result. It takes the tests that a phone can, at a commit that is public, and with
+"min_work" no batch of less work than that many seconds while another host can do it. A test that does not pass there runs
+again on a host of ours; when it passes there, the report has a section with what it said on GitHub, and the exit is 1.
+
 Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
 for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A run takes
@@ -68,9 +73,9 @@ The hosts file: --hosts-file, else SHARED_TEST_HOSTS, else $XDG_CONFIG_HOME/shar
 report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/. SIGTERM (timeout,
 kill) stops a run as Ctrl-C does, its children too.
 
-Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run; 2 on a refused
+Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run, or failed on GitHub alone; 2 on a refused
 argument (named, with the value given); 3 when every test passed but a host failed (said in the report)."""
-import argparse, concurrent.futures, contextlib, fcntl, glob, hashlib, http.client, http.server, io, json, os, re
+import argparse, concurrent.futures, contextlib, fcntl, glob, hashlib, http.client, http.server, io, json, math, os, re
 import shlex, shutil, signal, socket, statistics, struct, subprocess, sys, tarfile, tempfile, threading, time
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -123,6 +128,7 @@ class Unit:
         self.excluded = set()       # hosts that refused it
         self.tries = 0
         self.max_test = 0.0         # its heaviest test, seconds at speed 1
+        self.wide = False           # a test in it asks for more than one processor
         self.mem = 0.0              # GB that one process takes when its tests need a big build (the machine's kit)
 
     def label(self):
@@ -196,6 +202,7 @@ def group_units(props, selected, gate=(), weights=None, default_weight=10.0):
         u = Unit(names, sorted(set(names) & chosen), sorted(holds.get(root, ())), sum(w),
                  any(props[n].get('RUN_SERIAL') for n in names), len(known))
         u.max_test = max(w)
+        u.wide = any((props[n].get('PROCESSORS') or 1) > 1 for n in names)
         units.append(u)
     units.sort(key=lambda u: (-u.weight, u.names[0]))
     return units
@@ -286,6 +293,10 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
     me = next(h for h in hosts if h['name'] == host)
     mine = [u for u in queue if u.serial in kinds and not capable(u, me, timeout)]
     if not mine or room < 1:
+        return []
+    # a host that takes minutes to begin gets no batch of less work than "min_work", while another with room can do it
+    if sum(u.weight for u in mine) < me.get('min_work', 0) and all(
+            any(h['name'] != host and not h.get('full') and not capable(u, h, timeout) for h in hosts) for u in mine):
         return []
     total = sum(u.weight for u in queue)
     pool = sum(h.get('speed', 1.0) * h.get('lanes', 1) for h in hosts)
@@ -512,8 +523,10 @@ class Host:
         self.cfg = cfg
         self.ssh = cfg.get('ssh', '')
         self.adb = cfg.get('adb', '')  # an Android phone's serial: its tests run here, their ctil there (phone-tests.py)
+        self.github = cfg.get('github', '')  # OWNER/NAME of the public workflows that run them (github-tests.py)
+        self.guest = bool(self.adb or self.github)  # a host whose tests are read from this machine's tree
         sub = machine.replace('/', '-')
-        for k in ('dir', 'ctil_dir', 'build') if self.adb else ('repo', 'src', 'build'):
+        for k in ('dir', 'ctil_dir', 'build') if self.adb else ('build',) if self.github else ('repo', 'src', 'build'):
             if not cfg.get(k):
                 raise Refused('host %s has no "%s" in the hosts file' % (name, k))
         self.repo = cfg.get('repo', '')
@@ -526,7 +539,7 @@ class Host:
         self.gpu = bool(cfg.get('gpu', False))
         self.mem = float(cfg.get('mem_gb', 0))
         self.use = ''      # USE's lines as the run began here
-        self.lock = '' if self.adb else cfg.get('lock') or (os.path.join(HERE, 'lock.sh') if not self.ssh else '')
+        self.lock = '' if self.guest else cfg.get('lock') or (os.path.join(HERE, 'lock.sh') if not self.ssh else '')
         self.configure = list(cfg.get('configure', []))
         self.state = 'preparing'
         self.registered = None
@@ -541,17 +554,18 @@ class Host:
         self.crsh_sock = None
         self.tree = None   # for a phone, this machine's Host: its tree has the tests
         self.has_ctil = not self.adb  # a phone: its ctil, and the tree's here that it comes from, are built
+        self.weights = ''  # a file of the tests' past seconds, for a host that deals them out itself
         self.late = False  # a phone whose preparing was ended because no test waited any more
 
     def use_slot(self, k):
         """this host's checkout and build tree for slot K"""
         self.slot = k
-        self.src = slot_path(self.cfg['src'], k) if not self.adb else ''
+        self.src = slot_path(self.cfg['src'], k) if not self.guest else ''
         self.dir = slot_path(self.cfg['dir'], k) if self.adb else ''
         self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
 
     def view(self):
-        return {'name': self.name, 'gpu': self.gpu, 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
+        return {'name': self.name, 'gpu': self.gpu, 'min_work': float(self.cfg.get('min_work', 0)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full}
 
     def sh(self, script, log=None, timeout=None):
@@ -696,6 +710,16 @@ def cmake_args_for(machine):
     return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON']
 
 
+def github_script(h, verb, *more):
+    """github-tests.py VERB for the host H (a "github" one), whose tests are read from this machine's tree"""
+    words = [sys.executable, os.path.join(HERE, 'github-tests.py'), verb]
+    if verb in ('probe', 'run'):
+        words += ['--jobs', str(h.cfg.get('jobs', 10))]
+    if verb in ('prepare', 'run'):
+        words += ['--build', h.tree.build, '--repo', h.github]
+    return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
+
+
 def phone_script(h, verb, *more, label=''):
     """phone-tests.py VERB for the phone H, whose tests are read from this machine's tree (h.tree, its Host). What works on
     the phone has it shared by lock.sh, when the hosts file names its device: it waits while somebody has it alone"""
@@ -753,6 +777,8 @@ def prepare_script(h, sha, machine):
     q = shlex.quote
     if h.adb:
         return phone_script(h, 'prepare')
+    if h.github:
+        return github_script(h, 'prepare')
     args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
     # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
@@ -793,9 +819,9 @@ $Q ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; prin
 def peek_script(h, sha):
     """the host's test list when its tree is already at SHA (for --dry-run: nothing is changed)"""
     q = shlex.quote
-    if h.adb:
+    if h.guest:
         return 'echo @@NAMES\n' + script(' '.join(q(w) for w in (
-            sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(h.cfg.get('lanes', 1)))))
+            sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(4 if h.github else h.cfg.get('lanes', 1)))))
     return script(f'''S={q(h.src)} B={q(h.build)}
 [ "$(git -C "$S" rev-parse HEAD 2>/dev/null)" = {sha} ] && [ -f "$B/CTestTestfile.cmake" ] || {{ echo @@NOTREADY; exit 0; }}
 echo @@NAMES
@@ -857,7 +883,7 @@ def prepare(h, sha, machine, logdir):
 
 def host_probe(h):
     """the host's load probe, and on this machine lock.sh line's words (None elsewhere)"""
-    rc, out = h.sh(phone_script(h, 'probe') if h.adb else PROBE, timeout=60)
+    rc, out = h.sh(phone_script(h, 'probe') if h.adb else github_script(h, 'probe') if h.github else PROBE, timeout=60)
     probe = parse_probe(out.decode(errors='replace'))
     h.ncpu = int(probe['ncpu'])
     line = None
@@ -892,6 +918,9 @@ def run_script(h, names, lanes, serial, label, timeout, accept=False):
     if h.adb:
         return phone_script(h, 'run', '--lanes', str(lanes), '--speed', str(h.speed), '--timeout', str(timeout), '--out',
                             os.path.join(h.build, 'Testing', 'run-tests'), *names, label=label) + 'echo "@@EXIT $?"\n'
+    if h.github:
+        return github_script(h, 'run', '--timeout', str(timeout), '--weights', h.weights, '--out',
+                             os.path.join(h.build, 'Testing', 'run-tests'), *names) + 'echo "@@EXIT $?"\n'
     tests = ' '.join(q(n) for n in names)
     rt = f'env -u DISPLAY -u WAYLAND_DISPLAY python3 tools/ci/run-tests.py --build {q(h.build)} --timeout {timeout}'
     if accept:
@@ -1183,6 +1212,7 @@ class Run:
         self.units = list(units)
         self.inflight = {}
         self.results = {}       # test -> (status, host, seconds, batch, output)
+        self.there = {}         # test that failed on GitHub and runs again here -> (host, status, seconds, output)
         self.errors = []        # what went wrong with a host, said
         self.notrun = []        # units no host could run, with why
         self.cond = threading.Condition()
@@ -1223,7 +1253,7 @@ class Run:
     def host_loop(self, h):
         if h.state == 'preparing':
             try:
-                if h.adb:  # its tests, and its ctil's C, come from this machine's tree
+                if h.guest:  # its tests, and a phone's ctil's C, come from this machine's tree
                     self.ready.wait()
                     rc, out = h.sh(peek_script(h, self.sha), timeout=120)
                     can = names_after('@@NAMES', out.decode(errors='replace')) or set()
@@ -1235,6 +1265,7 @@ class Run:
                     if h.state == 'unused':
                         say('%s: it can run none of these tests: left out' % h.name)
                         return
+                if h.adb:
                     log = os.path.join(self.logdir, '%s-ctil.log' % h.name)
                     with self.tree_here:
                         rc, _ = h.sh(phone_script(h, 'ctil', '--make', h.tree.lock, '--fast', h.cfg.get('fast', '')), log=log)
@@ -1243,7 +1274,7 @@ class Run:
                     with self.cond:
                         h.has_ctil = True
                         self.cond.notify_all()
-                h.use = h.use or ('' if h.adb else look_use(h))
+                h.use = h.use or ('' if h.guest else look_use(h))
                 h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
                 with self.cond:
                     h.state = 'ready'
@@ -1261,7 +1292,7 @@ class Run:
                     return
                 # this machine's batches build in the tree too: a phone's ctil first, which they need as well, else the
                 # phone stands idle for the whole of a batch
-                if not h.ssh and not h.adb and any(x.state == 'preparing' and not x.has_ctil for x in self.hosts):
+                if not h.ssh and not h.guest and any(x.state == 'preparing' and not x.has_ctil for x in self.hosts):
                     self.cond.wait(5)
                     continue
             try:
@@ -1285,6 +1316,8 @@ class Run:
                             n = self.nbatch
                             self.inflight[n] = (h, batch)
                     if batch:
+                        if h.github:  # as many machines as github-tests.py will ask for (PART seconds of work each)
+                            lanes = min(lanes, 4 * max(1, math.ceil(sum(u.weight * (4 if u.wide else 1) for u in batch) / 240)))
                         self.slots.hold(h.name, lanes)
             if not batch:
                 note = 'no room (%s)' % why if lanes < 1 else ''
@@ -1304,7 +1337,7 @@ class Run:
             said = ''
             self.stalled = None
             try:
-                with self.tree_here if not h.ssh and not h.adb else contextlib.nullcontext():
+                with self.tree_here if not h.ssh and not h.guest else contextlib.nullcontext():
                     self.run_batch(h, n, batch, lanes)
             finally:
                 self.slots.hold(h.name, 0)
@@ -1338,19 +1371,19 @@ class Run:
         log = os.path.join(self.logdir, '%s-b%d.log' % (h.name, n))
         t0 = time.time()
         err = None
-        accept = self.accept is not None and not h.ssh and not h.adb
+        accept = self.accept is not None and not h.ssh and not h.guest
         try:
             before = git_changed(h.src) if accept else None
             try:
                 bid = 'shared-test-%d-%s-b%d' % (os.getpid(), h.name, n)
-                if h.ssh or h.adb:  # this machine's batches show through lock.sh status; the others' only so
+                if h.ssh or h.guest:  # this machine's batches show through lock.sh status; the others' only so
                     board('open', bid, host=h.name, client_pid=os.getpid(), needs='%d CPUs' % lanes,
                           what='%s on %s: %s' % (label, h.name, ' '.join(names[:4]) + (' ...' if len(names) > 4 else '')))
                 rc = None
                 try:
                     rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
                 finally:
-                    if h.ssh or h.adb:
+                    if h.ssh or h.guest:
                         board('done', bid, host=h.name, rc=rc)
             finally:
                 if accept:
@@ -1375,7 +1408,7 @@ class Run:
             del self.inflight[n]
             h.batches += 1
             h.busy += secs
-            cut = bool(h.adb) and err is None and code == 3
+            cut = h.guest and err is None and code == 3
             if cut:  # the phone could not go on: what had finished counts, the rest goes back and may come to it again
                 done = [u for u in batch if all(x in got for x in u.names)]
                 for u in done:
@@ -1406,14 +1439,23 @@ class Run:
                                                                     ', host dropped' if dead else ''))
                 return
             again = timed_out_again(batch, got, h.view(), [x.view() for x in self.live()], self.a.timeout)
+            if h.github:  # its CPUs and system are nobody's here: what fails there runs again on a host of ours, if one can
+                ours = [x.view() for x in self.live() if not x.github]
+                for u in batch:
+                    bad_there = {x: got[x] for x in u.names if got.get(x, ('',))[0] in ('fail', 'timeout')}
+                    if bad_there and u not in again and any(not capable(u, v, self.a.timeout) for v in ours):
+                        u.excluded.add(h.name)
+                        self.there.update({x: (h.name,) + g for x, g in bad_there.items()})
+                        again.append(u)
             for u in again:
                 u.tries += 1
             again = [u for u in again if u.tries < MAX_TRIES]  # the rest report their timeout
             if again:
                 self.queue.extend(again)
                 self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
-                say('%s b%d: %s timed out on a slow host, back to the queue for a faster one' % (
-                    h.name, n, ' '.join(u.label() for u in again)))
+                say('%s b%d: %s %s' % (h.name, n, ' '.join(u.label() for u in again),
+                    'did not pass there, back to the queue for a host of ours' if h.github else
+                    'timed out on a slow host, back to the queue for a faster one'))
             redo = {x for u in again for x in u.names}
             names = [x for x in names if x not in redo]
             bad = 0
@@ -1464,6 +1506,11 @@ class Run:
 
 
 # ---------------------------------------------------------------- main
+
+def is_here(cfg):
+    """is a host of the hosts file this machine: neither another one nor a guest"""
+    return not any(cfg.get(k) for k in ('ssh', 'adb', 'github'))
+
 
 def load_hosts(path):
     if not os.path.isfile(path):
@@ -1562,6 +1609,14 @@ def report(run, path_txt, path_tsv, sha, started):
             out = [l for l in res[n][4].splitlines() if l.strip()][:20]
             lines.append('--- %s (%s, %s):' % (n, res[n][0], res[n][1]))
             lines += ['    ' + l for l in out] or ['    (no output)']
+    differ = sorted(n for n in run.there if n in res and res[n][0] not in FAILED)
+    if differ:
+        lines.append('did not pass on GitHub and pass here (%d): the difference is of the machine or the system, look at it:' % len(differ))
+        for n in differ:
+            host, st, secs, out = run.there[n]
+            lines.append('--- %s: %s on %s (%.1f s), %s on %s; there it said (the golden is what it says here):' % (
+                n, st, host, secs, res[n][0], res[n][1]))
+            lines += ['    ' + l for l in out.splitlines()[:40]]
     skipped = sorted(n for n in res if res[n][0] == 'skipped')
     if skipped:
         lines.append('skipped: ' + ' '.join('%s(%s)' % (n, res[n][1]) for n in skipped))
@@ -1572,7 +1627,7 @@ def report(run, path_txt, path_tsv, sha, started):
         lines += ['  ' + e for e in run.errors]
     text = '\n'.join(lines) + '\n'
     open(path_txt, 'w').write(text)
-    return text, bool(bad), bool(run.errors)
+    return text, bool(bad or differ), bool(run.errors)
 
 
 def default_hosts_file():
@@ -1652,9 +1707,9 @@ def main(argv):
                 if why:
                     say('%s: left out, %s' % (x, why))
                     want.remove(x)
-        locals_ = [x for x in allh if not allh[x].get('ssh') and not allh[x].get('adb')]
+        locals_ = [x for x in allh if is_here(allh[x])]
         if len(locals_) != 1:
-            raise Refused('%s needs exactly one host with no "ssh" or "adb" (this machine), has %d: %s' % (
+            raise Refused('%s needs exactly one host with no "ssh", "adb" or "github" (this machine), has %d: %s' % (
                 a.hosts_file, len(locals_), ', '.join(locals_) or 'none'))
         ws = Host(locals_[0], allh[locals_[0]], a.machine)
         accept = None
@@ -1698,8 +1753,8 @@ def main(argv):
                               '--accept-into a tree at it' % (sha[:12], accept, r.stdout.strip()[:12] or 'no commit',
                                                               sha[:12]))
 
-        # a run on phones alone asks this machine for its tests' list and a ctil only: it waits for no slot of the others
-        phones = cfg['phone_slots'] if all(h.adb for h in hosts) else []
+        # a run on phones (or GitHub) alone asks this machine for its tests' list and a ctil only: it waits for no slot of the others
+        phones = cfg['phone_slots'] if all(h.guest for h in hosts) else []
         slots = Slots(archive, cfg['slots'], count=lambda: load_hosts(a.hosts_file)['slots'], only=phones,
                       queue='.queue-phones' if phones else '.queue')
         nn = len(set(a.names))
@@ -1880,6 +1935,10 @@ def main(argv):
             return 1 if left else 0
 
         write_plan(os.path.join(outdir, 'plan.txt'), units)
+        for h in hosts:
+            h.weights = os.path.join(outdir, 'weights.json')
+        with open(os.path.join(outdir, 'weights.json'), 'w') as f:
+            json.dump({n: weights[n] for u in units for n in u.names if n in weights}, f)
         with run.cond:
             run.queue = list(units)
             run.units = list(units)
@@ -1894,7 +1953,7 @@ def main(argv):
                     for x in threads:
                         x.join(timeout=1)
                     with run.cond:  # no test waits or runs: a phone still preparing is not waited for
-                        late = [] if run.queue or run.inflight else [h for h in hosts if h.adb and h.state == 'preparing']
+                        late = [] if run.queue or run.inflight else [h for h in hosts if h.guest and h.state == 'preparing']
                     for h in late:
                         if not h.late:
                             h.late = True
@@ -1917,7 +1976,7 @@ def main(argv):
                     h.use_slot(k)
                     if h.state != 'dead':
                         h.state, h.registered, h.empty, h.has_ctil = 'preparing', None, False, not h.adb
-                if any(h.adb and h.state != 'dead' for h in hosts):  # a phone reads its tests here, in the new slot
+                if any(h.guest and h.state != 'dead' for h in hosts):  # a phone reads its tests here, in the new slot
                     ws.use_slot(k)
                     try:
                         ws.registered = prepare(ws, sha, a.machine, logdir)
@@ -2123,7 +2182,7 @@ def default_cache_dirs(cfg=None):
     ws_cfg = None
     if cfg and isinstance(cfg.get('hosts'), dict):
         for hcfg in cfg['hosts'].values():
-            if not hcfg.get('ssh') and not hcfg.get('adb'):
+            if is_here(hcfg):
                 ws_cfg = hcfg
                 break
     defs = extract_cmake_defines(ws_cfg.get('configure', []) if ws_cfg else [])
@@ -3421,7 +3480,7 @@ def cmd_poco_ctil(argv):
 def full_sha(allh, rev):
     """the whole id of the commit REV, from this machine's clone, fetched when it does not have it: another machine's git
     fetches no shortened one, and said so only after the wait for its lock"""
-    repo = next((v.get('repo') for v in allh.values() if not v.get('ssh') and not v.get('adb')), '') or '.'
+    repo = next((v.get('repo') for v in allh.values() if is_here(v)), '') or '.'
     for fetch in (False, True):
         if fetch:
             subprocess.run(['git', '-C', repo, 'fetch', '-q', 'origin'], stdin=subprocess.DEVNULL, capture_output=True,

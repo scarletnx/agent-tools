@@ -202,7 +202,11 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   has it alone or waits for that) and `fast`
   (a command for short work, `FAST -t SECONDS -n NAME CMD...`, exit 75 when the time runs out: the `ctil` for the phone
   goes through it, and through the build line only then). A phone that can run none of a run's tests is left out of it. A
-  phone that is not connected is said and left out, unless `--hosts` names it. A run on phones alone asks this machine
+  phone that is not connected is said and left out, unless `--hosts` names it. A host with `github` (OWNER/NAME of a
+  public repository of workflows) is GitHub's machines, through `github-tests.py` (below). Its keys: `build` (the folder of
+  its results, here), `jobs` (machines at once, default 10), `speed`, and `min_work` (it gets no batch of less work than so
+  many seconds while another host has room for it). A test that does not pass there runs again on a host of ours; one that
+  passes here is listed with what it said there, and the exit is 1. A run on phones or GitHub alone asks this machine
   for a configure and a `ctil` only, so it waits for no slot of the others when the hosts file has `phone_slots`, a list
   of slot numbers above `slots` with a line of their own. Subcommands:
   - `shared-test.py build [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--machine M] [--target T...] [--ctest-regex RE] [--cmd 'SH'] [--prebuilt-ctil BIN] [--sync-search | --no-sync-search] [--sync-ctil] [--no-cache]`
@@ -231,6 +235,15 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   after the tests that run. A batch that ends early keeps the results of the tests that had finished, and `shared-test.py`
   runs the rest again. A phone whose address changes is found again by its own number. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
   `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
+- `tools/github-tests.py prepare|run|watch|probe` xspe's evaluator tests on GitHub's machines. What can go there is what a
+  phone can run. `run` packs the list of tests (1,400 fit in one request), deals them out to at most `--jobs` machines of 4
+  CPUs, about 240 s of work each, starts the public repository's workflow `tests.yml` once, looks at it every 30 s through
+  GraphQL, and reads its one artifact: three REST requests in all. ctil is built there once for the same sources. The
+  repository and its logs are public, so a commit that github.com does not have is refused, and so is a list with this
+  machine's name, its user or a folder of it in it. No timing goes there: the CPUs' models vary. `watch URL` waits for any
+  run the same way (0 it succeeded, 1 not, 9 no answer). Measured 2026-12-22: 11 tests 92 s from the request to the
+  result, 199 s when ctil had to be built; 1,423 tests 649 s on 10 machines. Gate test `tools/test-github-tests.sh` (a fake
+  gh that runs a copy of the workflow's script; `RUN_LIST` gives the real one).
 
 ## Profiling charts
 

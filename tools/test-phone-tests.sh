@@ -137,7 +137,7 @@ check "an output that differs is kept, its difference is in the JUnit file" 'has
 check "ctil has the paths of its Lisp files in the phone's folder" 'grep -qF "PRELUDE=$T/phone/farm/src/tools/ctil/lisp/prelude.lisp" "$T/phone/farm/ctil"'
 check "the JUnit file says which, and what differed" 'has "<failure message=\"Timeout\"/>" "$xml" && has "output differs" "$xml"'
 rm -f "$T/workers"; out=$($RUN --lanes 4 good wide exit3 2>&1) rc=$?
-check "a wide test runs first, alone, with a worker a lane; the others with one" '[ $rc = 0 ] && [ "$(sort -k2n "$T/workers" | head -1 | cut -c1-1)" = 4 ] && [ "$(grep -c "^1 " "$T/workers")" = 2 ]'
+check "a wide test runs first, alone, with a worker a lane; the others with their own count" '[ $rc = 0 ] && [ "$(sort -k2n "$T/workers" | head -1 | cut -c1-1)" = 4 ] && [ "$(grep -c "^12 " "$T/workers")" = 2 ]'
 echo changed > "$R/tests/good.lisp"; gitc rm -q tests/hold.lisp; printf '<src>/tests/good.lisp says changed\n[exit 0]\n' > "$R/tests/golden/good.out"
 out=$($RUN good 2>&1) rc=$?
 check "a source tree with changes is refused" '[ $rc = 2 ] && has "has changes" "$out"'
