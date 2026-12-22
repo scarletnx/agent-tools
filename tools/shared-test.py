@@ -1642,7 +1642,7 @@ def stop_all(hosts):
 
 _RE_CCACHE_REL = re.compile(r'^[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)?$')
 _RE_CTIL_NAME = re.compile(r'^[0-9a-f]{64}\.(?:run|inputs)$')
-_RE_SEARCH_NAME = re.compile(r'^[0-9a-f]{64}\.lisp$')
+_RE_SEARCH_NAME = re.compile(r'^(?:[0-9a-f]{64}\.lisp|sat-[0-9a-f]{64}-\d+)$')   # plans, and the solver's kept answers
 _SOCK_BUF = 1 << 20
 _STREAM_CHUNK = 1 << 18
 

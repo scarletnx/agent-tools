@@ -509,6 +509,11 @@ ok('safe_cache_relpath rejects traversal, bad chars, and wrong extensions',
    and st.safe_cache_relpath('short.run', 'ctil') is None
    and st.safe_cache_relpath(h64 + '.exe', 'ctil') is None
    and st.safe_cache_relpath(h64 + '.run', 'search') is None)
+ok("safe_cache_relpath takes the solver's kept answers, by their whole name only",
+   st.safe_cache_relpath('sat-' + h64 + '-200000', 'search') == 'sat-' + h64 + '-200000'
+   and st.safe_cache_relpath('sat-' + h64, 'search') is None
+   and st.safe_cache_relpath('sat-' + h64 + '-2/../x', 'search') is None
+   and st.safe_cache_relpath('sat-' + h64 + '-200000', 'ctil') is None)
 
 # AArch64 ELF detection
 elf_a64 = os.path.join(tmp, 'fake-a64.elf')
