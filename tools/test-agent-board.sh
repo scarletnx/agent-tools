@@ -2,6 +2,9 @@
 # Gate test of agent-board (C + X11): the board's lines, its run wrapper, and the window's text (three groups, each
 # a table with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens.
 set -u
+# a caller's own variables go, out of this process too: the board reads a holder's from /proc, and one holder is $$
+[ -z "${BOARD_OWNER+x}${BOARD_NEEDS+x}${LOCK_WHO+x}${AGENT_BOARD_AGENTS+x}" ] ||
+    exec env -u BOARD_OWNER -u BOARD_NEEDS -u LOCK_WHO -u AGENT_BOARD_AGENTS bash "$0" "$@"
 HERE=$(cd "$(dirname "$0")" && pwd)
 B=${AGENT_BOARD_BIN:-$HERE/agent-board}
 if [ ! -x "$B" ] && [ -f "$HERE/Makefile" ]; then
@@ -52,7 +55,6 @@ print(",".join(evs) + ("," if evs else ""), end="")
 }
 
 export AGENT_BOARD_FILE=$tmp/board.jsonl AGENT_BOARD_LOCK=$tmp/lock.sh AGENT_BOARD_HOSTS=
-unset BOARD_OWNER LOCK_WHO BOARD_NEEDS AGENT_BOARD_AGENTS
 printf 'cat "$(dirname "$0")/status" 2>/dev/null\n' > "$tmp/lock.sh"
 touch -d '-1 hour' "$tmp/lock.sh" # older than every process here: a holder's lock.sh says when its command runs
 # two processes that look like a lock.sh with lock.sh's own label (its command's words, cut at 100), and the command
@@ -111,6 +113,10 @@ printf '  waits  shared    medium pid 9000808  %s\n' "${lab:0:100}" >> "$tmp/sta
 "$B" note queued --id long1 --what "$lab" --pid $$ > /dev/null; run lines
 check "a label over 100 characters joins its lock job by the 100 lock.sh keeps: one row, its priority and pid" '[ "$(grep -c "xxxxxxxxxx" <<<"$out")" = 1 ] && grep -qE " medium +$$ +this PC +Aogo PS1 +.* xspe-run: x{90} \(ps1\)$" <<<"$out"'
 run note done --id long1 --rc 0
+printf '  waits  slot      urgent pid 9000809  AO55 kit of mine (speed-up)\n' >> "$tmp/status"
+"$B" note queued --id sped1 --what "AO55 kit of mine" --pid $$ > /dev/null; run lines
+check "a job lock.sh sped up joins its board run: one row, said among its needs" '[ "$(grep -c "kit of mine" <<<"$out")" = 1 ] && grep -qE " urgent +$$ +this PC +AO55 +build slot, sped up +- +kit of mine$" <<<"$out"'
+sed -i '$d' "$tmp/status"
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
 check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'

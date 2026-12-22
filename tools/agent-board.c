@@ -1379,6 +1379,10 @@ static LockJobs lock_jobs_fetch(double now) {
             char verb[16], how[64], level[16], label[4096], hms[16], until_hms[16];
             int pid = 0;
             if (match_lock_line(p, verb, how, sizeof(how), level, &pid, label, sizeof(label))) {
+                static const char sped[] = " (speed-up)"; /* status's own word after a sped-up job's label */
+                size_t lb = strlen(label), sl = sizeof(sped) - 1;
+                bool is_sped = lb > sl && !strcmp(label + lb - sl, sped);
+                if (is_sped) label[lb - sl] = '\0';
                 LockJob *j = lock_jobs_find_or_add(&lj, label, map_verb_state(verb), level);
                 last_idx = (size_t)(j - lj.v);
                 bool seen = false;
@@ -1398,6 +1402,7 @@ static LockJobs lock_jobs_fetch(double now) {
                 else if (strncmp(section, "Build slots", 11) == 0)
                     need = "build slot";
                 sl_push_uniq(&j->needs, need);
+                if (is_sped) sl_push_uniq(&j->needs, "sped up");
                 if (!strcmp(verb, "HOLDS")) j->holds = true;
             } else if (last_idx != SIZE_MAX && match_runs_line(p, hms, &pid)) {
                 LockJob *j = &lj.v[last_idx];
