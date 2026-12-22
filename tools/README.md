@@ -102,9 +102,11 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `procs_running` past 2 x the CPUs, cpu pressure some avg10 >= 90%, or memory pressure full avg10 >= 10%), the newest
   build or test still in its first `LOCK_STALL_WINDOW` minutes (3; 0 off) whose jobs lock.sh gave stops, says so in its
   output, and goes back to the queue to run again with half its jobs; one stop per `LOCK_STALL_FOR`, never a run past
-  its window, a measurement or a timed GPU run. A build takes a free slot while the processes running and its `LOCK_CPUS`
-  stay within `LOCK_RUNNABLE_MAX` (1.5 x the CPUs; 0 off); an urgent one that has been first in line for
-  `LOCK_URGENT_AFTER` minutes (2; 0 off) within `LOCK_URGENT_RUNNABLE_MAX` (twice that), so work beside the line cannot
+  its window, a measurement or a timed GPU run. A build takes a free slot while the threads running and its `LOCK_CPUS`
+  stay within `LOCK_RUNNABLE_MAX` (1.5 x the CPUs; 0 off). A thread niced above the build counts for what it takes from
+  it (1.25 to the minus levels between: 0.33 at 5 more). They are counted by `ps`, one look for all in 2 s, since
+  `procs_running` holds sleepers too since Linux 6.12. An urgent one that has been first in line for
+  `LOCK_URGENT_AFTER` minutes (2; 0 off) starts within `LOCK_URGENT_RUNNABLE_MAX` (twice that), so work beside the line cannot
   hold it for hours with a slot free; `status` says both limits. Who goes first in the slots' line, of builds and tests:
   `LOCK_KIND=infra` (what makes builds or tests faster for everybody; only for the `AGENT_ID`s that the file `infra` in the
   lock folder lists, one a line), then the urgent ones, the oldest first, and one that has waited `LOCK_URGENT_AGE`
