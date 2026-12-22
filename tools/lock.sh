@@ -1653,6 +1653,15 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed a
     return "$rc"
 }
 
+hide_dri() { # in nodri the command words that hide the GPUs (/dev/dri) from a build's command, when the file hide-dri is in the lock
+    # folder, else empty. xspe's ctil probes the GPUs by itself and sends one its own command buffers, past Vulkan; the one that
+    # drives a person's screen is not for that (DraVee's machine, 2026-12-22). A build takes no GPU: what needs one is gpu or gpu-shared
+    nodri=()
+    [ -e "$LOCKDIR/hide-dri" ] && [ -d /dev/dri ] || return 0
+    command -v bwrap > /dev/null || { echo "lock.sh: $LOCKDIR/hide-dri hides the GPUs from builds, and there is no bwrap to do it: not started" >&2; exit 2; }
+    nodri=(bwrap --dev-bind / / --tmpfs /dev/dri)
+}
+
 nice19() { # in nice19 the command words that run a build at LOCK_NICE (0 when unset): nice -n adds to the niceness of
     # this process, so the step is the difference, and a niceness below this process's cannot be asked without root
     local n want=${LOCK_NICE-0}
@@ -2734,7 +2743,8 @@ case $mode in
         nice19
         if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
-        exec "${nice19[@]}" "$@" ;;
+        hide_dri
+        exec "${nodri[@]}" "${nice19[@]}" "$@" ;;
     # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
     # else on every CPU it was given. A measurement that asks later lets it end on those CPUs: it waits for the
     # whole lane (the builds' lock exclusive), and moving the lane to the builds' CPUs only made that wait longer
@@ -2747,7 +2757,8 @@ case $mode in
         nice19
         if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
-        if [ "$hx" = 1 ]; then exec taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nice19[@]}" "$@"; fi ;;
+        hide_dri
+        if [ "$hx" = 1 ]; then exec "${nodri[@]}" taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nodri[@]}" "${nice19[@]}" "$@"; fi ;;
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
     # line would leave root's zfs pull unguarded while the builds run
     hold)
