@@ -3814,6 +3814,9 @@ def _cmd_build_locked(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_
                 let_go()
             if srv is not None:
                 say('cache (%s): %s' % (host_name, srv.store.summary()))
+    except KeyboardInterrupt:  # also one that comes before the command runs over there
+        rc = 128 + sig_caught[0] if sig_caught and sig_caught[0] else 130
+        raise
     finally:
         board('done', bid, host=host_name, rc=rc)
 
