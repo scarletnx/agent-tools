@@ -440,7 +440,7 @@ check "a slot count below 1 is refused, named" '[ $rc = 2 ] && has "\"slots\" 0 
 
 # ---- LAN cache (HTTP/1.1 + CRSH v1), offload helpers & subcommand refusals
 out=$(python3 -I - "$TOOLS/shared-test.py" "$T" <<'PY' 2>&1
-import http.client, importlib.util, json, os, shutil, socket, struct, subprocess, sys, tempfile
+import http.client, importlib.util, json, os, shutil, socket, struct, subprocess, sys, tempfile, time
 spec = importlib.util.spec_from_file_location('st', sys.argv[1])
 st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
 tmp = sys.argv[2]
@@ -480,20 +480,70 @@ else:
     ok('a kept tree takes a changed default, not a changed host setting',
        (first, second) == ('A=OFF B=OFF M=ps2', 'A=ON B=OFF M=ps2'))
 
-# the copy to another machine leaves out build folders, never a source file named like one (real rsync)
-if shutil.which('rsync') is None:
-    print('skip  no rsync here: what the copy leaves out is not tried')
-else:
-    sa, sb = os.path.join(tmp, 'sync-a'), os.path.join(tmp, 'sync-b')
-    for rel in ('docs/build-models.md', 'src/out', 'build/x.c', 'build-ps2/x.c', 'sub/build-1/x.c', 'out/x.c', 'src/x.o',
-                '.cache/x', 'src/x.c'):
-        os.makedirs(os.path.dirname(os.path.join(sa, rel)), exist_ok=True)
-        open(os.path.join(sa, rel), 'w').close()
-    subprocess.run(['rsync', '-a', *(x for pat in st.SYNC_EXCLUDES for x in ('--exclude', pat)), sa + '/', sb + '/'],
-                   check=True)
-    got = sorted(os.path.relpath(os.path.join(r, f), sb) for r, _, fs in os.walk(sb) for f in fs)
-    ok('the source copy keeps docs/build-models.md and leaves out build folders',
-       got == ['docs/build-models.md', 'src/out', 'src/x.c'])
+# the copy to another machine: by content, with the other machine played by a local folder behind a stub ssh
+sbin = os.path.join(tmp, 'sync-bin')
+os.makedirs(sbin)
+with open(os.path.join(sbin, 'ssh'), 'w') as f:
+    f.write('#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\nshift\nexec sh -c "$*"\n')
+os.chmod(os.path.join(sbin, 'ssh'), 0o755)
+os.environ['PATH'] = sbin + os.pathsep + os.environ['PATH']
+
+def put(tree, rel, text, mtime=None):
+    path = os.path.join(tree, rel)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'w') as f:
+        f.write(text)
+    if mtime:
+        os.utime(path, (mtime, mtime))
+
+def listing(tree):
+    return sorted(os.path.relpath(os.path.join(r, f), tree) for r, ds, fs in os.walk(tree)
+                  for f in fs + [d for d in ds if os.path.islink(os.path.join(r, d))])
+
+sa, sb, far = (os.path.join(tmp, d) for d in ('sync-a', 'sync-b', 'sync far'))
+keep = ('docs/build-models.md', 'src/out', 'src/x.c', 'src/same.c', 'src/run.sh', 'gone/dir/y.c', 'swap/z.c')
+for rel in keep:
+    put(sa, rel, rel)
+for rel in ('build/x.c', 'build-ps2/x.c', 'sub/build-1/x.c', 'out/x.c', 'src/x.o', '.cache/x'):
+    put(sa, rel, rel)
+os.symlink('src', os.path.join(sa, 'ln'))
+os.symlink('x.c', os.path.join(sa, 'src/alias'))
+first = st.sync_source(sa, 'far', far)
+ok('the source copy keeps docs/build-models.md and links, and leaves out build folders',
+   listing(far) == sorted(keep + ('ln', 'src/alias')) and first == {'sent': 9, 'deleted': 0})
+past = time.time() - 1000
+for rel in ('src/x.c', 'src/same.c'):
+    os.utime(os.path.join(far, rel), (past, past))
+put(far, 'src/x.o', 'the object')
+put(far, 'build-ps2/kept', 'the build')
+made = os.stat(os.path.join(far, 'src/x.o')).st_mtime_ns
+for rel in ('src/same.c', 'docs/build-models.md', 'src/out', 'ln_', 'swap'):
+    if rel == 'swap':
+        put(sb, rel, 'a file where a folder was')
+    elif rel != 'ln_':
+        put(sb, rel, rel)
+put(sb, 'src/x.c', 'other c', mtime=past - 1000)  # older than the object, and the same size as before
+put(sb, 'src/run.sh', 'src/run.sh')
+os.chmod(os.path.join(sb, 'src/run.sh'), 0o755)
+os.symlink('docs', os.path.join(sb, 'ln'))
+os.symlink('x.c', os.path.join(sb, 'src/alias'))
+same = os.stat(os.path.join(far, 'src/same.c')).st_mtime_ns
+second = st.sync_source(sb, 'far', far)
+ok('a file of other content is newer than the object, though its own time is older',
+   open(os.path.join(far, 'src/x.c')).read() == 'other c' and os.stat(os.path.join(far, 'src/x.c')).st_mtime_ns >= made)
+ok('a file of the same content is not touched', os.stat(os.path.join(far, 'src/same.c')).st_mtime_ns == same)
+ok('a deleted file, a mode bit, a link and a file in a folder\'s place arrive; the folders left out stay',
+   listing(far) == sorted(['docs/build-models.md', 'src/out', 'src/x.c', 'src/same.c', 'src/run.sh', 'swap', 'ln',
+                           'src/alias', 'src/x.o', 'build-ps2/kept'])
+   and os.access(os.path.join(far, 'src/run.sh'), os.X_OK) and os.readlink(os.path.join(far, 'ln')) == 'docs'
+   and not os.path.exists(os.path.join(far, 'gone')) and second == {'sent': 4, 'deleted': 2})
+times = {rel: os.lstat(os.path.join(far, rel)).st_mtime_ns for rel in listing(far)}
+third = st.sync_source(sb, 'far', far)
+ok('the same tree again sends and touches nothing',
+   third == {'sent': 0, 'deleted': 0} and times == {rel: os.lstat(os.path.join(far, rel)).st_mtime_ns for rel in times})
+put(far, 'src/same.c', 'SRC/same.c', mtime=same / 1e9)
+ok('a file changed over there, its size and time kept, is sent again',
+   st.sync_source(sb, 'far', far) == {'sent': 1, 'deleted': 0} and open(os.path.join(far, 'src/same.c')).read() == 'src/same.c')
 
 # safe_cache_relpath strict validation
 h64 = 'a' * 64
@@ -643,7 +693,7 @@ with st.CacheServer(bind='127.0.0.1', port=0, ccache_dir=os.path.join(croot, 'cc
 
 sys.exit(1 if bad else 0)
 PY
-)
+) || fail=1
 echo "$out"
 grep -q "^FAIL " <<<"$out" && fail=1
 

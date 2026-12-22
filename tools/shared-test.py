@@ -2534,62 +2534,104 @@ def _list_source_files(src_dir):
     return files
 
 
-def sync_source(src_dir, ssh_target, remote_src, has_rsync):
-    """uncompressed incremental source sync to REMOTE_SRC (rsync -a --no-compress on Linux,
-    incremental mtime/size-preserving tar stream over ssh on FreeBSD without rsync)"""
-    src_dir = os.path.abspath(src_dir)
-    if has_rsync:
-        ssh_cmd = 'ssh ' + ' '.join(shlex.quote(x) for x in SSH_FAST_OPTS)
-        cmd = ['rsync', '-a', '--delete', '--no-compress', '-e', ssh_cmd]
-        for pat in SYNC_EXCLUDES:
-            cmd += ['--exclude', pat]
-        cmd += [src_dir.rstrip('/') + '/', '%s:%s/' % (ssh_target, remote_src.rstrip('/'))]
-        r = subprocess.run(cmd, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise HostError('rsync to %s:%s failed (%d): %s' % (ssh_target, remote_src, r.returncode,
-                                                                 r.stderr.strip()[-300:]))
-        return {'method': 'rsync', 'sent': None, 'deleted': None}
+# What the source copy compares: each file by its content, not its time (the time of a second worktree's file can be
+# older than the object the first one's made, and ninja then keeps that object). scan_source() runs here and, as this
+# same text, on the other machine; there the hashes are kept beside the folder, each trusted while the file's size,
+# modification time and change time stay.
+SYNC_SCAN_PY = r'''
+import fnmatch, hashlib, json, os, stat, sys
 
-    # FreeBSD / no-rsync fast incremental sync: compare (size, int(mtime)) with remote manifest,
-    # then stream ONLY changed/new files via uncompressed tar + unlink deleted paths.
-    manifest_py = (
-        'import os, sys\n'
-        'root = sys.argv[1]\n'
-        'os.makedirs(root, exist_ok=True)\n'
-        'for r, ds, fs in os.walk(root):\n'
-        '    rr = os.path.relpath(r, root)\n'
-        '    for fn in fs:\n'
-        '        rel = fn if rr == "." else os.path.join(rr, fn)\n'
-        '        try:\n'
-        '            st = os.lstat(os.path.join(r, fn))\n'
-        '            sys.stdout.write("%s\\t%d\\t%d\\n" % (rel, st.st_size, int(st.st_mtime)))\n'
-        '        except OSError:\n'
-        '            pass\n'
-    )
-    r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target, 'python3', '-', remote_src],
-                       input=manifest_py, capture_output=True, text=True, timeout=120)
+
+def scan_source(root, excludes, keep=None):
+    "{relative path: [l, target] or [f, executable, sha1]} of ROOT, leaving out EXCLUDES (rsync's patterns)"
+    def left_out(name, is_dir):
+        return any((is_dir or not p.endswith('/')) and fnmatch.fnmatchcase(name, p.rstrip('/')) for p in excludes)
+
+    try:
+        with open(keep, encoding='utf-8') as f:
+            kept = json.load(f)
+    except (TypeError, OSError, ValueError):
+        kept = {}
+    hashes, out = {}, {}
+    for top, dirs, files in os.walk(root):
+        links = [d for d in dirs if os.path.islink(os.path.join(top, d))]
+        files = [n for n in files + links if not left_out(n, False) and not (n in links and left_out(n, True))]
+        dirs[:] = [d for d in dirs if d not in links and not left_out(d, True)]
+        for name in files:
+            path = os.path.join(top, name)
+            rel = os.path.relpath(path, root)
+            st = os.lstat(path)
+            if stat.S_ISLNK(st.st_mode):
+                out[rel] = ['l', os.readlink(path)]
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            key = [st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+            old = kept.get(rel)
+            if old and old[:3] == key:
+                digest = old[3]
+            else:
+                h = hashlib.sha1()
+                with open(path, 'rb') as f:
+                    for block in iter(lambda: f.read(1 << 20), b''):
+                        h.update(block)
+                digest = h.hexdigest()
+            hashes[rel] = key + [digest]
+            out[rel] = ['f', bool(st.st_mode & 0o111), digest]
+    if keep:
+        tmp = '%s.%d.tmp' % (keep, os.getpid())
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(hashes, f)
+        os.replace(tmp, keep)
+    return out
+'''
+_scan_ns = {}
+exec(SYNC_SCAN_PY, _scan_ns)
+scan_source = _scan_ns['scan_source']
+
+_SYNC_DELETE_PY = (
+    'import json, os, sys\n'
+    'root = sys.argv[1]\n'
+    'for rel in json.load(sys.stdin):\n'
+    '    if rel.startswith("/") or ".." in rel.split("/"):\n'
+    '        continue\n'
+    '    try: os.unlink(os.path.join(root, rel))\n'
+    '    except FileNotFoundError: continue\n'
+    '    d = os.path.dirname(rel)\n'
+    '    while d:\n'
+    '        try: os.rmdir(os.path.join(root, d))\n'
+    '        except OSError: break\n'
+    '        d = os.path.dirname(d)\n'
+)
+
+
+def sync_source(src_dir, ssh_target, remote_src):
+    """copy SRC_DIR to REMOTE_SRC, leaving out SYNC_EXCLUDES: what differs in content, executable bit or link target
+    is sent (an uncompressed tar stream) and takes the time it arrives, what is gone here is removed there, and what
+    is the same is not touched"""
+    src_dir = os.path.abspath(src_dir)
+    root = remote_src.rstrip('/')
+    scan_main = (SYNC_SCAN_PY + '\nos.makedirs(sys.argv[1], exist_ok=True)\n'
+                 'json.dump(scan_source(sys.argv[1], %r, sys.argv[1] + ".hashes"), sys.stdout)\n' % (SYNC_EXCLUDES,))
+    r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target, 'python3 - %s' % shlex.quote(root)],
+                       input=scan_main, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise HostError('remote manifest on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
-    remote_map = {}
-    for line in r.stdout.splitlines():
-        p = line.split('\t')
-        if len(p) == 3:
-            remote_map[p[0]] = (int(p[1]), int(p[2]))
+    there = json.loads(r.stdout)
+    here = scan_source(src_dir, SYNC_EXCLUDES)
+    to_send = sorted(rel for rel, ent in here.items() if there.get(rel) != ent)
+    to_del = sorted(set(there) - set(here))
 
-    local_files = _list_source_files(src_dir)
-    local_set = set(local_files)
-    to_send = []
-    for rel in local_files:
-        try:
-            st = os.lstat(os.path.join(src_dir, rel))
-        except OSError:
-            continue
-        if remote_map.get(rel) != (st.st_size, int(st.st_mtime)):
-            to_send.append(rel)
-    to_del = sorted(set(remote_map) - local_set)
-
+    # first, so that a file can take the place of a folder that is gone and the other way round
+    if to_del:
+        r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target,
+                            'python3 -c %s %s' % (shlex.quote(_SYNC_DELETE_PY), shlex.quote(root))],
+                           input=json.dumps(to_del), capture_output=True, text=True, timeout=120)
+        if r.returncode != 0:
+            raise HostError('remote delete on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
     if to_send:
-        recv_cmd = 'mkdir -p %s && tar -xf - -C %s' % (shlex.quote(remote_src), shlex.quote(remote_src))
+        # -m: a file takes the time it arrives, newer than any object made from what it replaces
+        recv_cmd = 'mkdir -p %s && tar -xmf - -C %s' % (shlex.quote(root), shlex.quote(root))
         p = subprocess.Popen(['ssh', *SSH_FAST_OPTS, ssh_target, recv_cmd],
                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
@@ -2603,24 +2645,7 @@ def sync_source(src_dir, ssh_target, remote_src, has_rsync):
         if p.returncode != 0:
             raise HostError('tar sync to %s failed (%d): %s' % (ssh_target, p.returncode,
                                                                  err.decode(errors='replace')[-300:]))
-    if to_del:
-        del_py = (
-            'import os, sys\n'
-            'root = sys.argv[1]\n'
-            'for line in sys.stdin:\n'
-            '    rel = line.rstrip("\\n")\n'
-            '    if not rel or rel.startswith("/") or ".." in rel.split("/"):\n'
-            '        continue\n'
-            '    p = os.path.join(root, rel)\n'
-            '    try: os.unlink(p)\n'
-            '    except OSError: pass\n'
-        )
-        r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target,
-                            'python3 -c %s %s' % (shlex.quote(del_py), shlex.quote(remote_src))],
-                           input='\n'.join(to_del) + '\n', capture_output=True, text=True, timeout=60)
-        if r.returncode != 0:
-            raise HostError('remote delete on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
-    return {'method': 'tar-inc', 'sent': len(to_send), 'deleted': len(to_del)}
+    return {'sent': len(to_send), 'deleted': len(to_del)}
 
 
 # Tiny self-contained remote HTTP/1.1 keep-alive parallel cache syncer (runs on Linux & FreeBSD stdlib python3)
@@ -3099,10 +3124,10 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
     # Step 1: Sync source (or checkout SHA) uncompressed
     t_sync = time.time()
     if src_dir:
-        sinfo = sync_source(src_dir, hcfg['ssh'], remote_src, probe['has_rsync'])
+        sinfo = sync_source(src_dir, hcfg['ssh'], remote_src)
         sync_s = time.time() - t_sync
-        detail = '' if sinfo['sent'] is None else ' (%d sent, %d deleted)' % (sinfo['sent'], sinfo['deleted'])
-        say('source synced to %s:%s via %s%s in %.2fs' % (host_name, remote_src, sinfo['method'], detail, sync_s))
+        say('source synced to %s:%s (%d sent, %d deleted) in %.2fs' % (host_name, remote_src, sinfo['sent'],
+                                                                       sinfo['deleted'], sync_s))
     else:
         sync_s = 0.0
 
