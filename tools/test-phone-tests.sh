@@ -83,7 +83,8 @@ printf '[exit 0]\n' > "$R/tests/golden/hold.out"
 echo 'int x;' > "$R/tools/btil/src/main.c"; echo '#define H' | tee "$R/tools/btil/src/lisp.h" > "$R/tools/ctil/resolute/common/ctilrt.h"
 gitc() { git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
 gitc init -q; gitc add -A; gitc commit -qm one
-printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_SEARCH_CACHE:PATH=/pc/search\n' "$R" > "$T/build/CMakeCache.txt"
+printf '#!/bin/sh\necho "$*" >> "$FAKE/ninja.log"; cat "$FAKE/ninja.says"\n' > "$T/bin/ninja"; chmod +x "$T/bin/ninja"; echo "ninja: no work to do." > "$T/ninja.says"
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_SEARCH_CACHE:PATH=/pc/search\nCMAKE_MAKE_PROGRAM:FILEPATH=%s\n' "$R" "$T/bin/ninja" > "$T/build/CMakeCache.txt"
 cat > "$T/build/build.ninja" <<J
 build tools/ctil/CMakeFiles/o.dir/main.c.o: CC $R/tools/btil/src/main.c || order
   DEFINES = -DCTIL_HAVE_VULKAN_H=1 -DCTIL_PRELUDE=\"$R/tools/ctil/lisp/prelude.lisp\"
@@ -186,7 +187,7 @@ check "a folder outside /data/local/tmp is refused" '[ $rc = 2 ] && has "/sdcard
 cat > "$T/bin/cmake" <<S
 #!/bin/bash
 case "\$*" in
-  *--build*" -- -n"*) echo "ninja: no work to do." ;;
+  *--build*) echo "built" >> "$FAKE/built" ;;
   *-B*) echo "-- Build files have been written" ;;
   *) exec $CMAKE "\$@" ;;
 esac
@@ -222,6 +223,9 @@ out=$($ST HEAD good wrong --hosts phone 2>&1) rc=$?
 tsv=$(cat "$T"/archive/*/*/report.tsv 2>/dev/null)
 check "shared-test: a phone alone runs what it can, a failure is its failure" '[ $rc = 1 ] && has "$(printf "good\tpass\tphone")" "$tsv" && has "$(printf "wrong\tfail\tphone")" "$tsv"'
 check "shared-test: the phone's folder is gone when the run ends" '[ ! -e "$T/phone/farm" ]'
+check "shared-test: a ctil that is up to date is not built, nor waits for the lock" '[ ! -e "$T/built" ] && grep -qF -- "-f $T/build/build.ninja -n ctil" "$T/ninja.log"'
+echo "[1/2] Linking C executable tools/ctil/ctil" > "$T/ninja.says"; $ST HEAD good --hosts phone > /dev/null 2>&1; echo "ninja: no work to do." > "$T/ninja.says"
+check "shared-test: one that is not is built first" '[ "$(wc -l < "$T/built")" = 1 ]'
 out=$($ST HEAD pc --hosts phone 2>&1) rc=$?
 check "shared-test: a test the phone cannot run is not given to it" 'has "not registered there: pc" "$out" && [ $rc = 1 ]'
 rm -rf "$T/archive"; out=$($ST HEAD pc good exit3 2>&1) rc=$?
