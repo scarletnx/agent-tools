@@ -617,8 +617,9 @@ def verdict(test, here, keep, name, rc, out, err):
         text = text.replace(got, os.path.join(keep, os.path.basename(got)))
         got = shutil.move(got, os.path.join(keep, os.path.basename(got)))
         if r.returncode != 0:
-            text = ''.join(list(difflib.unified_diff(*(open(f, errors='replace').readlines() for f in (
-                cmake_arg(cmd, 'EXPECTED'), got)), 'golden', 'phone', n=0))[:40]) + text
+            want = cmake_arg(cmd, 'EXPECTED')  # a test may have no golden yet: all that it said is the difference
+            text = ''.join(list(difflib.unified_diff(*(open(f, errors='replace').readlines() if os.path.isfile(f) else [] for f in (
+                want, got)), 'golden', 'phone', n=0))[:40]) + text
     return r.returncode == 0, text
 
 

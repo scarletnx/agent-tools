@@ -1617,6 +1617,9 @@ def report(run, path_txt, path_tsv, sha, started):
             lines.append('--- %s: %s on %s (%.1f s), %s on %s; there it said (the golden is what it says here):' % (
                 n, st, host, secs, res[n][0], res[n][1]))
             lines += ['    ' + l for l in out.splitlines()[:40]]
+    alone = sorted(n for n in res if res[n][0] in FAILED and res[n][1] in {h.name for h in run.hosts if h.github})
+    if alone:
+        lines.append('failed on GitHub and did not run here (%d), so whether they pass here is not known: %s' % (len(alone), ' '.join(alone)))
     skipped = sorted(n for n in res if res[n][0] == 'skipped')
     if skipped:
         lines.append('skipped: ' + ' '.join('%s(%s)' % (n, res[n][1]) for n in skipped))
