@@ -507,6 +507,7 @@ class Host:
         self.nsh = 0
         self.crsh_sock = None
         self.tree = None   # for a phone, this machine's Host: its tree has the tests
+        self.has_ctil = not self.adb  # a phone: its ctil, and the tree's here that it comes from, are built
         self.late = False  # a phone whose preparing was ended because no test waited any more
 
     def use_slot(self, k):
@@ -1067,7 +1068,7 @@ class Run:
         self.tree_here = threading.Lock()  # one build in this machine's tree at a time: its batches', a phone's ctil
 
     def live(self):
-        return [h for h in self.hosts if h.state != 'dead']
+        return [h for h in self.hosts if h.state not in ('dead', 'unused')]
 
     def finished(self):
         """with the lock held: nothing waits, or what waits no live host can run and nothing runs"""
@@ -1084,7 +1085,8 @@ class Run:
         left = [u for u in self.queue if not any(not capable(u, v, self.a.timeout) for v in views)]
         if len(left) == len(self.queue):
             for u in left:
-                why = '; '.join('%s: %s' % (v['name'], capable(u, v, self.a.timeout)) for v in views) or 'no host left'
+                why = '; '.join('%s: %s' % (v['name'], capable(u, v, self.a.timeout)) for v in views + [
+                    h.view() for h in self.hosts if h.state == 'unused']) or 'no host left'
                 self.notrun.append((u, why))
             self.queue = []
             return True
@@ -1095,11 +1097,24 @@ class Run:
             try:
                 if h.adb:  # its tests, and its ctil's C, come from this machine's tree
                     self.ready.wait()
+                    rc, out = h.sh(peek_script(h, self.sha), timeout=120)
+                    can = names_after('@@NAMES', out.decode(errors='replace')) or set()
+                    with self.cond:
+                        if not any(all(x in can for x in u.names) and not u.serial for u in self.units):
+                            h.state, h.registered = 'unused', can
+                            self.finished()  # with no other host its tests are reported not run
+                            self.cond.notify_all()
+                    if h.state == 'unused':
+                        say('%s: it can run none of these tests: left out' % h.name)
+                        return
                     log = os.path.join(self.logdir, '%s-ctil.log' % h.name)
                     with self.tree_here:
-                        rc, _ = h.sh(phone_script(h, 'ctil', '--make', h.tree.lock), log=log)
+                        rc, _ = h.sh(phone_script(h, 'ctil', '--make', h.tree.lock, '--fast', h.cfg.get('fast', '')), log=log)
                     if rc != 0:
                         raise HostError('%s: no ctil for it (%d): %s' % (h.name, rc, self.tail(log)))
+                    with self.cond:
+                        h.has_ctil = True
+                        self.cond.notify_all()
                 h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
                 with self.cond:
                     h.state = 'ready'
@@ -1115,6 +1130,11 @@ class Run:
                 if self.finished():
                     self.cond.notify_all()
                     return
+                # this machine's batches build in the tree too: a phone's ctil first, which they need as well, else the
+                # phone stands idle for the whole of a batch
+                if not h.ssh and not h.adb and any(x.state == 'preparing' and not x.has_ctil for x in self.hosts):
+                    self.cond.wait(5)
+                    continue
             try:
                 probe, line = host_probe(h)
             except HostError as e:
@@ -1737,7 +1757,7 @@ def main(argv):
                 if run.give:
                     say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
                         'that frees' % (run.gave_after, slots.k))
-                elif other or run.results or a.no_wait or len(order) < 2 or any(h.state != 'dead' for h in hosts):
+                elif other or run.results or a.no_wait or len(order) < 2 or run.live():
                     break
                 else:  # a slot that no host could prepare (22/12: 13 minutes in line, then 0 tests): another one, once
                     say('no host could prepare slot %d: it goes to the line, this run takes another' % slots.k)
@@ -1751,7 +1771,7 @@ def main(argv):
                     clean_phone(h)
                     h.use_slot(k)
                     if h.state != 'dead':
-                        h.state, h.registered, h.empty = 'preparing', None, False
+                        h.state, h.registered, h.empty, h.has_ctil = 'preparing', None, False, not h.adb
                 if any(h.adb and h.state != 'dead' for h in hosts):  # a phone reads its tests here, in the new slot
                     ws.use_slot(k)
                     try:
