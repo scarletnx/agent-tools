@@ -16,6 +16,14 @@
 #                           it waits GPU_CPU_WAIT seconds (default 10) for the CPU lock, else it gives the GPU back
 #                           and asks again: so it never keeps a measurement or a gpu-measure run out while it waits
 #   lock.sh gpu-measure CMD... exclusive CPU lock, then the exclusive GPU lock: a timed GPU run
+#   lock.sh device NAME CMD...  the device NAME alone (a phone, a console; the names are the lock folder's file devices):
+#                           a timed run on it, its camera. It waits until those that have it shared end what they run,
+#                           and nobody else gets in while it waits: nobody's work is cut, and nobody starves it
+#   lock.sh device-shared NAME CMD...  the device with others that have it shared: tests on its CPUs. No CPU, GPU or slot
+#                           of this machine goes with either; a command that needs those too takes the device last
+#   lock.sh devices [NAME [TEXT...]]  each device in one line, "NAME free|shared|exclusive N waits M" (exclusive: held or
+#                           asked for alone, so a shared request would wait); with TEXT, what status says of NAME for
+#                           the next two minutes ("battery low"), from whoever looked at it
 #   lock.sh status          who holds, waits and yields for each lock, with the level and label each declared, and
 #                           under a holder whether its command runs yet (times to the second)
 #   lock.sh line            the same in one short line, for the status bar ("cpu timing x +2 | gpu free")
@@ -172,6 +180,7 @@ fi
 LOCKDIR=${CLAUDE_LOCK_DIR:-$HOME/.local/state/claude-locks}
 PROC_LOCKS=${LOCK_PROC_LOCKS:-/proc/locks} # the gate test gives a file of its own
 CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCKDIR/who P=$LOCKDIR/prio PRIOS=$LOCKDIR/priorities NOTES=$LOCKDIR/notices
+DEVICES=$LOCKDIR/devices # "NAME shared|alone [words for people]" a line, # comments: what each allows
 SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPTS=$LOCKDIR/preemptions
 LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
 PSTAT=${LOCK_PROC_STAT:-/proc/stat} ADMITTED=$LOCKDIR/admitted # the gate test gives a stat file of its own
@@ -593,7 +602,7 @@ oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed li
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
+    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.device" "$P/$$.device.tmp" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
@@ -2585,12 +2594,80 @@ requeue_cmd() { # TEXT...|PID: the running builds and tests whose label contains
     return "$bad"
 }
 
+device_how() { # NAME: in dhow what the devices file lets NAME be, shared or alone; refused, with the names there are
+    local n h rest all=
+    dhow=
+    if [ -e "$DEVICES" ]; then
+        while read -r n h rest; do
+            case $n in ''|'#'*) continue ;; esac
+            case $h in shared|alone) ;; *) echo "lock.sh: $DEVICES: '$n $h' says neither shared nor alone" >&2; return 2 ;; esac
+            all="$all $n"
+            [ "$n" != "$1" ] || dhow=$h
+        done < "$DEVICES"
+    fi
+    [ -n "$dhow" ] || { echo "lock.sh: no device '$1'; the ones in $DEVICES:${all:- none}" >&2; return 2; }
+}
+device_mark() { # KIND STATE: this request's mark for its device: waits or HOLDS, since now
+    printf '%s %s %s %s %s\n' "$since0" "$dname" "$1" "$2" "${EPOCHREALTIME/[.,]/}" > "$P/$$.device.tmp" &&
+        mv -f "$P/$$.device.tmp" "$P/$$.device"
+}
+device_take() { # KIND: the device's lock on descriptor 8. Everybody goes through its gate (descriptor 7) first, one at a
+    # time, and leaves it with the lock: while one that wants the device alone waits for the shared ones to end, it
+    # stands in the gate, so no new one gets past it
+    exec 7> "$LOCKDIR/device-$dname.gate" 8> "$LOCKDIR/device-$dname.lock"
+    device_mark "$1" waits
+    flock -x 7
+    if [ "$1" = exclusive ]; then flock -x 8; else flock -s 8; fi
+    exec 7>&-
+    device_mark "$1" HOLDS
+}
+device_rows() { # NAME: "HOLDS|waits US PID KIND" of each live request for it, the holders first, then by the time they asked
+    local f s n k st at p
+    for f in "$P"/*.device; do
+        read -r s n k st at 2>/dev/null < "$f" && [ "$n" = "$1" ] || continue
+        p=${f##*/}; p=${p%%.*}
+        started "$p"; [ "$since" = "$s" ] || continue
+        echo "$st $at $p $k"
+    done | LC_ALL=C sort -k1,1 -k2,2n
+}
+device_names() { [ ! -e "$DEVICES" ] || awk '$1 != "" && $1 !~ /^#/ { print $1 }' "$DEVICES"; }
+devices_cmd() { # [NAME [TEXT...]]
+    local n rows
+    if [ $# -ge 1 ]; then device_how "$1" || return 2; fi
+    if [ $# -ge 2 ]; then n=$1; shift; printf '%s\n' "$*" | oneline 60 > "$LOCKDIR/device-$n.state"; return 0; fi
+    for n in ${1:-$(device_names)}; do
+        rows=$(device_rows "$n")
+        awk -v n="$n" '/exclusive$/ { x = 1 } $1 == "HOLDS" { h++ } $1 == "waits" { w++ }
+            END { print n, x ? "exclusive" : h ? "shared" : "free", h + 0, "waits", w + 0 }' <<< "$rows"
+    done
+}
+show_devices() { # a section for each device: what was last said of it, who has it and who waits, from their marks
+    local n rows st at p k say i
+    for n in $(device_names); do
+        rows=$(device_rows "$n") say=
+        [ -z "$(find "$LOCKDIR/device-$n.state" -newermt '-120 seconds' 2>/dev/null)" ] || say=$(oneline 60 < "$LOCKDIR/device-$n.state")
+        [ -n "$rows$say" ] || say=free
+        echo "Device $n:${say:+ $say}"
+        [ -n "$rows" ] || continue
+        i=0
+        while read -r st at p k; do
+            printf '  %-6s %-9s %-6s pid %-8s %s\n' "$st" "$k" "$(cat "$P/$p" 2>/dev/null)" "$p" "$(label "$p")"
+            if [ "$st" = HOLDS ]; then runs "$p"
+            else
+                i=$((i + 1))
+                printf '         waiting since %s (%s), %s in line\n' "$(clock "$at")" "$(span $(((${EPOCHREALTIME/[.,]/} - at) / 1000000)))" "$(nth $i)"
+            fi
+        done <<< "$rows"
+    done
+}
+
 status() {
     local f b l
     date +%H:%M:%S
     show "$CPU" CPU cpu
     show "$GPU" GPU gpu
     [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
+    show_devices
     show_slots
     show_elastic
     show_gate
@@ -2701,6 +2778,15 @@ case $mode in
         [ -n "$hsince" ] || { echo "lock.sh: hold --pid $hpid: no such process" >&2; exit 2; }
         set -- hold --pid "$hpid"
         waits_given || exit 2
+        level=$(choose_level "$@") || exit 2
+        rank "$level"; mine=$r
+        register none "$@" ;;
+    device|device-shared)
+        [ $# -ge 2 ] || usage
+        dname=$1; shift
+        device_how "$dname" || exit 2
+        [ "$mode$dhow" != device-sharedalone ] || { echo "lock.sh: $DEVICES gives '$dname' to one at a time (alone):" \
+            "lock.sh device $dname, not device-shared" >&2; exit 2; }
         level=$(choose_level "$@") || exit 2
         rank "$level"; mine=$r
         register none "$@" ;;
@@ -2873,6 +2959,10 @@ case $mode in
             cpu_holders; [ "$hx" = 1 ] || repin_lane "$ALLC"
         fi
         exit "$rc" ;;
+    device|device-shared)
+        if [ "$mode" = device ]; then device_take exclusive; else device_take shared; fi
+        run_fwd "$@"; exit $? ;;
+    devices) devices_cmd "$@" ;;
     status)  status ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;
     busy)    [ $# -eq 0 ] || usage; busy ;;

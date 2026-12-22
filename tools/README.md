@@ -106,8 +106,13 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from
   util-linux): a run that dies lets go of them as its descriptors close, and TERM, INT and HUP to lock.sh go on to the
   command. No build starts
-  while a GPU run labelled `$LOCK_WATCHED...` ("a person watches" by default) holds or waits. Gate test
-  `tools/test-lock.sh` (about 13 s, private lock folders).
+  while a GPU run labelled `$LOCK_WATCHED...` ("a person watches" by default) holds or waits.
+  `lock.sh device NAME CMD...` runs CMD with a device alone (a phone, a console), `device-shared` with others that share
+  it (tests on its CPUs): one that wants it alone waits until the shared ones end what they run, and nobody new gets in
+  while it waits, so no work is cut. The names are lines `NAME shared|alone [words]` of the file `devices` in the lock
+  folder (`alone`: never shared). `status` has a section for each, `lock.sh devices` one line each for scripts, and
+  `lock.sh devices NAME TEXT` says a state of it for two minutes ("battery low"). lock.py's own engine has no devices.
+  Gate test `tools/test-lock.sh` (about 13 s, private lock folders).
 - `tools/presence.sh status | set present|away [HOURS] | clear` says whether someone is at this machine: `present`,
   `away` or `unknown`, then one line of evidence each with its value, then what follows (`display:` the person's display
   while they are here, else `xvfb`; `long suites:` yes or no). It reads, without root and each under a timeout, the
