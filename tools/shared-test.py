@@ -37,7 +37,8 @@ reported and its units go back to the queue.
 
 A host with "adb" (a phone's serial) in the place of "ssh" is an Android phone: its tests are read from this machine's
 tree and run here, and only their ctil runs on the phone (phone-tests.py, which says which tests that can be). One that
-is not connected is said and left out, unless --hosts names it.
+is not connected is said and left out, unless --hosts names it. A run whose hosts are phones alone takes one of the
+hosts file's "phone_slots" (numbers above "slots"; default none), which have a line of their own.
 
 Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
@@ -802,10 +803,12 @@ class Slots:
     trees) or ARCHIVE/.lock-K; its holder says who it is, and the lanes its batches hold on each host, in
     ARCHIVE/.slot-K.json. A run that finds every slot taken waits in line: a ticket in ARCHIVE/.queue/ named by the
     time it came, flocked by its waiter (a ticket whose flock is free is a waiter gone, and is removed); only the
-    first in line takes a slot that frees"""
+    first in line takes a slot that frees. ONLY: another set of slots, by number, with a line of its own (QUEUE)"""
 
-    def __init__(self, archive, n, count=None):
+    def __init__(self, archive, n, count=None, only=(), queue='.queue'):
         self.archive, self.n = archive, n
+        self.only = list(only)  # the slots of a run on phones alone ("phone_slots"); else 1..n
+        self.qdir = os.path.join(archive, queue)
         self.count = count  # reads the hosts file's slot count again while a run waits in line, else None
         self.k, self.fd, self.info = 0, None, {}
         self.mu = threading.Lock()
@@ -876,9 +879,12 @@ class Slots:
             fcntl.flock(f, fcntl.LOCK_EX)
             yield
 
+    def numbers(self):
+        return self.only or list(range(1, self.n + 1))
+
     def holders(self):
         now = time.time()
-        return '; '.join('slot %d: %s' % (k, describe(self.read(k), now)) for k in range(1, self.n + 1))
+        return '; '.join('slot %d: %s' % (k, describe(self.read(k), now)) for k in self.numbers())
 
     def ahead(self, qdir, mine):
         """the live tickets before MINE (every live one when MINE is None), in the order of line_place"""
@@ -920,7 +926,7 @@ class Slots:
             self.k, self.fd = 0, None
 
     def waiting(self):
-        qdir = os.path.join(self.archive, '.queue')
+        qdir = self.qdir
         return bool(os.path.isdir(qdir) and self.ahead(qdir, None))
 
     def give(self, order):
@@ -936,7 +942,7 @@ class Slots:
     def take(self, order, wait, info):
         """take a free slot of ORDER (slot numbers, the preferred first) for the run INFO says; with WAIT, wait in
         line for one, else refuse. The slot's number"""
-        qdir = os.path.join(self.archive, '.queue')
+        qdir = self.qdir
         os.makedirs(qdir, exist_ok=True)
         ticket = tf = None
         said, said_at, t0 = None, 0.0, time.time()
@@ -955,7 +961,7 @@ class Slots:
                                 board('done', 'shared-test-%d' % os.getpid(), rc=0)
                             return k
                 busy = ('%d run(s) wait in line before this one' % len(ahead) if ahead else
-                        'all %d slots are taken' % self.n)
+                        'all %d slots are taken' % len(self.numbers()))
                 if not wait:
                     raise Refused('%s (%s): --no-wait refuses instead of waiting in line' % (busy, self.holders()))
                 if ticket is None:
@@ -963,7 +969,7 @@ class Slots:
                     board('queued', 'shared-test-%d' % os.getpid(), pid=os.getpid(), needs='a shared-test slot',
                           what='%s, waiting for a slot: %s' % (os.environ.get('LOCK_LABEL', 'shared-test'), busy))
                     continue
-                now = (len(ahead), tuple(self.read(k).get('pid') for k in range(1, self.n + 1)))
+                now = (len(ahead), tuple(self.read(k).get('pid') for k in self.numbers()))
                 if now != said or time.time() - said_at >= SLOT_SAY:
                     say('%s (%s); waiting, %s in line for %d s (%s; --no-wait refuses instead)' % (
                         busy, self.holders(), ordinal(len(ahead) + 1), time.time() - t0, qdir))
@@ -978,7 +984,7 @@ class Slots:
     def recount(self, order):
         """ORDER with the slots the hosts file has now: a run waiting in line takes a slot added while it waits,
         and no longer one taken away"""
-        if self.count is None:
+        if self.count is None or self.only:
             return order
         try:
             n = self.count()
@@ -1283,6 +1289,9 @@ def load_hosts(path):
     n = cfg.setdefault('slots', 3)
     if not isinstance(n, int) or isinstance(n, bool) or n < 1:
         raise Refused('%s: "slots" %r is no whole number of 1 or more' % (path, n))
+    ps = cfg.setdefault('phone_slots', [])
+    if not isinstance(ps, list) or any(not isinstance(k, int) or isinstance(k, bool) or k <= n for k in ps):
+        raise Refused('%s: "phone_slots" %r is no list of slot numbers above "slots", %d' % (path, ps, n))
     return cfg
 
 
@@ -1495,7 +1504,10 @@ def main(argv):
                               '--accept-into a tree at it' % (sha[:12], accept, r.stdout.strip()[:12] or 'no commit',
                                                               sha[:12]))
 
-        slots = Slots(archive, cfg['slots'], count=lambda: load_hosts(a.hosts_file)['slots'])
+        # a run on phones alone asks this machine for its tests' list and a ctil only: it waits for no slot of the others
+        phones = cfg['phone_slots'] if all(h.adb for h in hosts) else []
+        slots = Slots(archive, cfg['slots'], count=lambda: load_hosts(a.hosts_file)['slots'], only=phones,
+                      queue='.queue-phones' if phones else '.queue')
         nn = len(set(a.names))
         what = ('%d test%s' % (nn, '' if nn == 1 else 's') if a.names else '-R %s' % a.regex if a.regex else
                 '--range %s' % a.range if a.range else '--tests-from-file %s' % os.path.basename(a.file))
@@ -1506,7 +1518,7 @@ def main(argv):
             o = subprocess.run(['git', '-C', slot_path(ws.cfg['src'], k), 'rev-parse', 'HEAD'], capture_output=True,
                                text=True)
             return o.returncode == 0 and o.stdout.strip() == sha
-        order = sorted(range(1, slots.n + 1), key=lambda k: (not at_sha(k), k))
+        order = sorted(slots.numbers(), key=lambda k: (not at_sha(k), k))
         listed = sorted(set(a.names)) or None
         if a.file and os.path.isfile(a.file):
             listed = sorted(set(resolve_names(open(a.file).read().splitlines())))
@@ -1519,7 +1531,7 @@ def main(argv):
             h.use_slot(k)
         if accept is not None and os.path.realpath(accept) == os.path.realpath(ws.src):
             raise Refused('--accept-into %s is slot %d\'s own checkout' % (accept, k))
-        say('slot %d of %d: %s, %s' % (k, slots.n, ws.src, ws.build))
+        say('slot %d of %s: %s, %s' % (k, 'the phones\'' if phones else slots.n, ws.src, ws.build))
 
         stamp = time.strftime('%Y-%m-%d'), time.strftime('%H%M%S')
         outdir = base = os.path.join(archive, stamp[0], '%s-%s%s' % (stamp[1], sha[:10], '-dry' if a.dry_run else ''))
@@ -1897,7 +1909,7 @@ def default_cache_dirs(cfg=None):
     ws_cfg = None
     if cfg and isinstance(cfg.get('hosts'), dict):
         for hcfg in cfg['hosts'].values():
-            if not hcfg.get('ssh'):
+            if not hcfg.get('ssh') and not hcfg.get('adb'):
                 ws_cfg = hcfg
                 break
     defs = extract_cmake_defines(ws_cfg.get('configure', []) if ws_cfg else [])
