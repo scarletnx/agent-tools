@@ -317,13 +317,14 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
         return []
     share = total * speed * room / pool
     budget = min(room * max(first.weight, min_batch), max(share, first.weight, min_batch))
-    batch, used = [first], first.weight
+    batch, used, count = [first], first.weight, len(first.names)
     for u in mine:
         if u is first or u.serial != first.serial or leave(u):
             continue
-        if used + u.weight <= budget:
+        if used + u.weight <= budget and count + len(u.names) <= me.get('most', 1e9):
             batch.append(u)
             used += u.weight
+            count += len(u.names)
     return batch
 
 
@@ -566,7 +567,9 @@ class Host:
         self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
 
     def view(self):
-        return {'name': self.name, 'gpu': self.gpu, 'min_work': float(self.cfg.get('min_work', 0)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
+        return {'name': self.name, 'gpu': self.gpu, 'min_work': float(self.cfg.get('min_work', 0)),
+                # a workflow's input takes the list of about 1,650 tests (github-tests.py, LIMIT)
+                'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full}
 
     def sh(self, script, log=None, timeout=None):

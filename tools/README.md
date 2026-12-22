@@ -205,7 +205,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   phone that is not connected is said and left out, unless `--hosts` names it. A host with `github` (OWNER/NAME of a
   public repository of workflows) is GitHub's machines, through `github-tests.py` (below). Its keys: `build` (the folder of
   its results, here), `jobs` (machines at once, default 10), `speed`, and `min_work` (it gets no batch of less work than so
-  many seconds while another host has room for it). A test that does not pass there runs again on a host of ours; one that
+  many seconds while another host has room for it) and `most`
+  (tests in one batch, default 1500: about 1,650 fit in a request). A test that does not pass there runs again on a host of ours; one that
   passes here is listed with what it said there, and the exit is 1. A run on phones or GitHub alone asks this machine
   for a configure and a `ctil` only, so it waits for no slot of the others when the hosts file has `phone_slots`, a list
   of slot numbers above `slots` with a line of their own. Subcommands:

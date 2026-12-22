@@ -8,7 +8,8 @@
 #     config is used, GH_CONFIG_DIR=~/.config/gh-plain with D-Bus pointed at no socket; a gh-plain with no login is
 #     refused, with the login command DraVee runs (in tmux, pressing Enter and typing the code on the device page).
 # --env prints the choice as shell lines for eval (a script that runs gh itself); otherwise gh runs with ARGS and its
-# exit status is gh.sh's. Exit 2: a refused argument or no login to use. GH_SH_PROC (/proc), GH_SH_PLAIN (the
+# exit status is gh.sh's. Each call is a line of ~/.local/state/gh-sh/calls.log (GH_SH_LOG; none: no log): when, AGENT_ID,
+# the parent's pid, the first 160 letters of ARGS, and the end of the parent's command. It stays on this machine. Exit 2: a refused argument or no login to use. GH_SH_PROC (/proc), GH_SH_PLAIN (the
 # plain config dir) and GH_SH_GH (gh) are the gate test's. Gate test: tools/test-gh-sh.sh.
 set -u
 PROC=${GH_SH_PROC:-/proc}
@@ -39,6 +40,13 @@ if [ "$as_env" = 1 ]; then
     for v in "${vars[@]}"; do printf 'export %s=%q\n' "${v%%=*}" "${v#*=}"; done
     [ "$unset_cfg" = 0 ] || echo "unset GH_CONFIG_DIR"
     exit 0
+fi
+# who asked what: GitHub counts REST requests (5,000 an hour for the account), and says nothing of who made them
+log=${GH_SH_LOG:-${XDG_STATE_HOME:-$HOME/.local/state}/gh-sh/calls.log}
+if [ "$log" != none ] && mkdir -p "${log%/*}" 2>/dev/null; then
+    [ "$(stat -c %s "$log" 2>/dev/null || echo 0)" -lt 4000000 ] || mv -f "$log" "$log.1"
+    who=$({ tr '\0\n\t' '   ' < "$PROC/$PPID/cmdline"; } 2>/dev/null) what="$*"
+    printf '%s\t%s\t%s\t%s\t%s\n' "$(date '+%F %T')" "${AGENT_ID:--}" "$PPID" "$(tr '\n\t' '  ' <<< "${what:0:160}")" "${who: -160}" >> "$log" 2>/dev/null
 fi
 if [ "$unset_cfg" = 1 ]; then exec env -u GH_CONFIG_DIR "${vars[@]}" "$GH" "$@"; fi
 exec env "${vars[@]}" "$GH" "$@"
