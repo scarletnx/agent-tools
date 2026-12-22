@@ -3336,6 +3336,8 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                     'if ! git -C "$R" cat-file -e "$SHA^{commit}" 2>/dev/null; then git -C "$R" fetch -q origin "$SHA" 9>&-; fi',
                     'if [ -e "$SRC/.git" ]; then git -C "$SRC" checkout -q --detach "$SHA" 9>&-; '
                     'else rm -rf "$SRC" && git -C "$R" worktree prune 9>&- && git -C "$R" worktree add -q --detach "$SRC" "$SHA" 9>&-; fi',
+                    '[ "$(git -C "$SRC" rev-parse HEAD)" = "$(git -C "$R" rev-parse -q --verify "$SHA^{commit}")" ] || '
+                    '{ echo "shared-test: $SRC is not at $SHA after the checkout: nothing is built" >&2; exit 1; }',
                 ]
             if rsock:
                 lines += [
