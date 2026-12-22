@@ -1226,6 +1226,15 @@ class Run:
             del self.inflight[n]
             h.batches += 1
             h.busy += secs
+            cut = bool(h.adb) and err is None and code == 3
+            if cut:  # the phone could not go on: what had finished counts, the rest goes back and may come to it again
+                done = [u for u in batch if all(x in got for x in u.names)]
+                for u in done:
+                    for x in u.names:
+                        self.results[x] = (got[x][0], h.name, got[x][1], n, got[x][2])
+                batch = [u for u in batch if u not in done]
+                got = {}
+                say('%s b%d: cut short, %d of its tests had finished' % (h.name, n, sum(len(u.names) for u in done)))
             if err is not None or code not in (0, 1) or not got:
                 why = err or '%s b%d: run-tests.py exited %s with %d JUnit result(s): %s' % (
                     h.name, n, code, len(got), self.tail(log))
@@ -1233,7 +1242,7 @@ class Run:
                 self.errors.append(why)
                 for u in batch:
                     u.tries += 1
-                    if err is None:
+                    if err is None and not cut:
                         u.excluded.add(h.name)
                     if u.tries >= MAX_TRIES:
                         self.notrun.append((u, 'sent back %d times; last: %s' % (u.tries, why)))

@@ -161,7 +161,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   The test-queue mode also accepts `--lan-cache` (or `SHARED_TEST_LAN_CACHE=1`) to tunnel the CRSH `ccache` cache into remote test batches.
   Gate test `tools/test-shared-test.sh` (the scheduler's pure parts, LAN HTTP/1.1 + CRSH v1 cache & live `ccache` hit check, offload helpers, then whole runs against a fake xspe and a fake `lock.sh`: two runs in two slots, a third in
   line, `--no-wait`, a host's cap held by another run, SIGTERM and `--accept`).
-- `tools/phone-tests.py where|list|ctil|probe|prepare|run|clean` xspe's evaluator tests with their `ctil` on an Android phone,
+- `tools/phone-tests.py where|hold|release|list|ctil|probe|prepare|run|clean` xspe's evaluator tests with their `ctil` on an Android phone,
   over adb, with no root and no app. The test runs here and its `ctil` there: `run` has the phone run the command that
   `tests/golden.cmake` would, brings back stdout, stderr and the exit status, and runs the test's own command here with a
   `CTIL` that says them again, so the comparison is the test's. `list` reads from each test's own command and properties
@@ -173,7 +173,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   brought back after each batch and sent again to the next. A process on the phone ends the batch (exit 3, the reason
   said) at 45 C of the battery, under 40 % when it is not charging, or under `--mem-floor` MiB of memory, and removes the
   folder after two minutes without a word from this machine; a folder that the tool did not make is refused. `touch DIR/stop` there ends a batch
-  after the tests that run. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
+  after the tests that run. A batch that ends early keeps the results of the tests that had finished, and `shared-test.py`
+  runs the rest again. A phone whose address changes is found again by its own number. `hold --serial S --minutes N WHY`
+  keeps it free for a measurement: no batch starts and nothing is copied to it until `release`, or the minutes are over. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
   `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
 
 ## Profiling charts

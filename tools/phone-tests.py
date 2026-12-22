@@ -4,6 +4,8 @@
 
   phone-tests.py list    --build B                                 the tests a phone can run, one a line
   phone-tests.py where   --serial S                                what adb calls the phone now, or exit 3
+  phone-tests.py hold    --serial S [--minutes N] WHY...           no test starts there and nothing is copied to it
+  phone-tests.py release --serial S                                ... until this, or until the minutes are over
   phone-tests.py ctil    --build B --ctil-dir D [--cpu FLAG]       ctil for arm64 Android, from the C that B's own holds
   phone-tests.py probe   --serial S [--dir P] [--lanes N] [--screen-lanes N]
                                                                    the phone's room, as shared-test.py's load probe
@@ -34,7 +36,10 @@ refused.
 What stops a batch, with its reason said and exit 3 (its tests are then nobody's result): the battery at BATTERY_HOT or
 over, or under BATTERY_LOW and not charging; less than MEM_FLOOR of memory left; or no word from this machine for LEASE
 seconds. A process on the phone looks at these for as long as P is there, so a lost connection or a killed run ends the
-tests there too and removes P: `run` and `probe --dir P` are such a word. `touch P/stop` on the phone ends a batch after the tests that run (exit 3).
+tests there too and removes P: `run` and `probe --dir P` are such a word. (adb's own restart on the phone ends all that
+adb started, that process too: P then stays until the run's `clean`.) `touch P/stop` on the phone ends a batch after the tests that run (exit 3).
+
+A batch that ends early has a result, in the JUnit file, for each test that had finished.
 
 Exit 0 when every NAME passed, 1 when one failed or timed out, 2 refused, 3 the phone could not do it."""
 import argparse, concurrent.futures, contextlib, difflib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile
@@ -298,8 +303,13 @@ class Phone:
         if there and (not self.there.startswith(ROOT) or len(self.there) <= len(ROOT) or
                       not re.match(r'^[A-Za-z0-9._/-]+$', self.there) or '..' in self.there):
             raise Refused('--dir %s: the phone\'s folder is one under %s' % (there, ROOT))
+        self.given = serial
+        self.find()
+
+    def find(self):
+        """the phone at the address it has now: a phone named by its own number is found again after that changed"""
         adb = os.environ.get('PHONE_TESTS_ADB', 'adb')
-        self.serial = transport(adb, serial)
+        self.serial = transport(adb, self.given)
         self.adb = [adb, '-s', self.serial]
 
     def sh(self, script, data=None, timeout=60, check=True):
@@ -364,7 +374,60 @@ def lanes_now(state, lanes, screen_lanes, floor=MEM_FLOOR, start=MEM_START):
     return (fit, '%s MiB of memory available' % state['mem']) if fit < n else (n, why)
 
 
+def hold_file(serial):
+    state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+    return os.path.join(state, 'phone-tests', 'hold-' + re.sub(r'[^A-Za-z0-9.-]', '_', serial))
+
+
+def held(serial):
+    """why no test may start on the phone SERIAL now (`hold`), '' when one may"""
+    try:
+        with open(hold_file(serial)) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        return ''
+    return 'held until %s: %s' % (time.strftime('%H:%M', time.localtime(d['until'])), d['why']) if \
+        d['until'] > time.time() else ''
+
+
+def cmd_hold(a):
+    """no batch starts on the phone, and nothing is copied to it, for --minutes or until `release`; says what runs there"""
+    ph = Phone(a.serial)
+    names = sorted({a.serial, ph.serial, ph.sh('getprop ro.serialno').decode().strip()} - {''})
+    for x in names:  # under each of its names
+        path = hold_file(x)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path + '.new', 'w') as f:
+            json.dump({'until': time.time() + 60 * a.minutes, 'why': ' '.join(a.why), 'names': names}, f)
+        os.replace(path + '.new', path)
+    print(held(a.serial))
+    n = ph.sh('ls -d %s*/%s 2>/dev/null | wc -l' % (ROOT, MARK), check=False).decode().strip()
+    print('%s run(s) have a folder on it now%s' % (n, '' if n == '0' else ': a batch that runs goes on to its end'))
+    return 0
+
+
+def cmd_release(a):
+    try:
+        with open(hold_file(a.serial)) as f:
+            names = json.load(f)['names']
+    except FileNotFoundError:
+        print('the phone %s is not held' % a.serial)
+        return 0
+    for x in names:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(hold_file(x))
+    return 0
+
+
 def cmd_probe(a):
+    why = held(a.serial)
+    if why:  # the phone is not even asked
+        if a.dir:
+            with contextlib.suppress(PhoneError):
+                ph = Phone(a.serial, a.dir)
+                ph.sh('[ -e %s/lease ] && touch %s/lease' % (ph.there, ph.there), check=False)
+        print('load 0\nrun 0\nncpu 0\nphone: 0 lanes (%s)' % why)
+        return 0
     ph = Phone(a.serial, a.dir)
     # a run's folder there, if any, hears that this machine still is
     out = ph.sh(('[ -e %s/lease ] && touch %s/lease\n' % (ph.there, ph.there) if a.dir else '') + STATE.replace('@MEM@', str(a.mem_floor)) + r'''
@@ -538,6 +601,12 @@ def pull_cache(ph, a, key):
 
 
 def cmd_prepare(a):
+    said = ''
+    while held(a.serial):
+        if held(a.serial) != said:
+            said = held(a.serial)
+            print('phone %s %s: waiting' % (a.serial, said), flush=True)
+        time.sleep(POLL)
     tree, ph, t0 = Tree(a.build), Phone(a.serial, a.dir), time.time()
     how = push_tree(ph, tree, tree.commit(), a.mem_floor)
     key = push_ctil(ph, a, tree)
@@ -604,6 +673,8 @@ def seconds_for(test, timeout, speed):
 
 
 def cmd_run(a):
+    with contextlib.suppress(FileNotFoundError):  # the last batch's results are not this one's
+        os.unlink(os.path.join(a.out, 'phone.xml'))
     tree = Tree(a.build)
     ph = Phone(a.serial, a.dir)
     sha, tests = tree.commit(), selectable(tree, max(a.lanes, a.most_lanes))
@@ -659,6 +730,8 @@ def cmd_run(a):
                     raise PhoneError('no answer for %d s: %s' % (LEASE, e))
                 if ':' in ph.serial:
                     subprocess.run([ph.adb[0], 'connect', ph.serial], capture_output=True, timeout=30)
+                with contextlib.suppress(PhoneError):
+                    ph.find()
                 continue
             lost = None
             if done:
@@ -689,9 +762,9 @@ def cmd_run(a):
                 ph.sh(ENDS_SH.replace('@DIR@', ph.there) + 'touch %s/stop; ends; rm -rf %s' % (batch, batch), check=False)
             except PhoneError as e:
                 print('phone-tests: %s; its own watch ends the batch in %d s' % (e, LEASE), file=sys.stderr)
-    os.makedirs(a.out, exist_ok=True)
-    with open(os.path.join(a.out, 'phone.xml'), 'w') as f:
-        f.write(junit(results))
+        os.makedirs(a.out, exist_ok=True)  # a batch cut short too: what finished has its result
+        with open(os.path.join(a.out, 'phone.xml'), 'w') as f:
+            f.write(junit(results))
     if ended:
         raise PhoneError('%s stopped after %d of %d tests: %s' % (ph.serial, len(results), len(ids), ended))
     bad = sorted(n for n, r in results.items() if r[0] != 'pass')
@@ -719,6 +792,8 @@ def main(argv):
              ('--mem-floor', dict(type=int, default=MEM_FLOOR, help='MiB of memory that stay free, else a batch ends')),
              ('--mem-start', dict(type=int, default=MEM_START, help='MiB over that for each test that starts'))]
     add('where', serial)
+    add('hold', serial, ('--minutes', dict(type=int, default=30)), ('why', dict(nargs='+', help='said to who waits')))
+    add('release', serial)
     add('list', build, lanes[0])
     add('ctil', build, *ctil, ('--make', dict(default='', metavar='LOCK', help='tools/lock.sh: build under it')))
     add('probe', serial, ('--dir', dict(default='', help="the phone's folder, kept by this look")), *lanes, ('--screen-lanes', dict(type=int, default=1, help='while the screen is on')))
@@ -731,7 +806,7 @@ def main(argv):
     add('clean', serial, there)
     a = ap.parse_args(argv)
     try:
-        for k in ('lanes', 'screen_lanes', 'timeout', 'speed', 'mem_floor', 'mem_start'):
+        for k in ('lanes', 'screen_lanes', 'timeout', 'speed', 'mem_floor', 'mem_start', 'minutes'):
             if getattr(a, k, 1) <= 0:
                 raise Refused('--%s %s is not above 0' % (k.replace('_', '-'), getattr(a, k)))
         if a.cmd == 'where':
@@ -740,7 +815,7 @@ def main(argv):
         if a.cmd == 'list':
             print('\n'.join(sorted(selectable(Tree(a.build), a.lanes))))
             return 0
-        return {'ctil': cmd_ctil, 'probe': cmd_probe, 'prepare': cmd_prepare, 'run': cmd_run, 'clean': cmd_clean}[a.cmd](a)
+        return {'hold': cmd_hold, 'release': cmd_release, 'ctil': cmd_ctil, 'probe': cmd_probe, 'prepare': cmd_prepare, 'run': cmd_run, 'clean': cmd_clean}[a.cmd](a)
     except Refused as e:
         print('phone-tests: refused: %s' % e, file=sys.stderr)
         return 2
