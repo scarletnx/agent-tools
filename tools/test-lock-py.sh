@@ -438,16 +438,20 @@ cat > "$T/spill-bin/ssh" <<'EOS'
 #!/bin/sh
 case "$*" in
   *"sh -s"*)
-    body=$(cat)
+    body=; while IFS= read -r l; do body="$body$l
+"; [ "$l" = "# the end" ] && break; done # what follows is the line that shared-test holds open
     case "$body" in
       *"offload_busy"*)
         printf 'os Linux\nncpu 8\nmem_mb 16384\nfree_mb 50000\nload 0.1\nrun 0\nhas_rsync 1\nhas_crsh 0\nhas_ccache 0\noffload_busy 0\n'
         exit 0 ;;
       *)
+        case "$body" in *"echo @@LOCKED"*) echo @@LOCKED; exec cat > /dev/null 2>&1 ;; esac
         if [ -e "__FAIL_INFRA__" ]; then exit 255; fi
         echo "REMOTE_RAN_ON_FARBOX"
         exit 0 ;;
     esac ;;
+  *"python3 - "*) cat > /dev/null; echo '[false, {}]' ;; # the copy asks what is there: nothing
+  *"tar -xmf - "*) cat > /dev/null; exit 0 ;;
   *) exit 0 ;;
 esac
 EOS
