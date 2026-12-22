@@ -984,6 +984,7 @@ class Run:
         self.stop = False
         self.ready = threading.Event()
         self.give = False       # its host loops end so that the slot goes to the line
+        self.gave_after = 0     # the seconds with no batch on any host when it gave the slot
         self.stalled = None     # since when no host has had a batch of it
         self.yield_after = YIELD_AFTER
 
@@ -1059,6 +1060,7 @@ class Run:
                     h.empty = True
                     if self.stall_over():
                         self.give = True
+                        self.gave_after = time.time() - self.stalled   # a batch that ends now resets stalled
                     if self.finished():
                         self.cond.notify_all()
                         return
@@ -1620,7 +1622,7 @@ def main(argv):
                 if not run.give:
                     break
                 say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
-                    'that frees' % (time.time() - run.stalled, slots.k))
+                    'that frees' % (run.gave_after, slots.k))
                 k = slots.give(order)
                 run.give, run.stalled, threads = False, None, []
                 for h in hosts:
