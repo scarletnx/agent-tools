@@ -70,8 +70,10 @@ SSH_FAST_OPTS = (
     '-o', 'ServerAliveCountMax=6', '-o', 'Compression=no',
     '-o', 'Ciphers=aes128-gcm@openssh.com,chacha20-poly1305@openssh.com',
 )
+# rsync's patterns; a / at the end is a folder alone: 'build-*' also left out the file docs/build-models.md, and the
+# documents' check then failed on the other machine only
 SYNC_EXCLUDES = (
-    '.git', 'build', 'build-*', 'out', '*.o', '*.a', '__pycache__', '.cache', 'ctil-cache', 'search-cache',
+    '.git', 'build/', 'build-*/', 'out/', '*.o', '*.a', '__pycache__/', '.cache/', 'ctil-cache/', 'search-cache/',
 )
 DEFAULT_POCO_SERIAL = 'cf8a5797'
 DEFAULT_MIN_FREE_MB = 2048
@@ -540,10 +542,16 @@ def quiet(h):
     return 'nice -n %d %s' % (h.nice, 'taskset -c %s ' % shlex.quote(h.pin) if h.pin else '')
 
 
+def cmake_args_for(machine):
+    """what every tree is configured with. A kept tree's cache holds each option's default of the day it was made: -U
+    forgets what is built, so that the commit's own default counts (XSPE_BUILD_XCC became ON, and older trees went on
+    without xcc's tests, reported as not registered). A -D after it still wins."""
+    return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON']
+
+
 def prepare_script(h, sha, machine):
     q = shlex.quote
-    args = ' '.join(q(a) for a in ['-G', 'Ninja', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON'] +
-                    h.configure)
+    args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
     # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
     return script(f'''R={q(h.repo)} S={q(h.src)} B={q(h.build)} SHA={sha} Q={q(quiet(h))}
@@ -3118,7 +3126,7 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
 
     # Step 2: Build remote shell command & configure arguments
     cfg_args = override_cmake_define(list(hcfg.get('configure', [])), 'XSPE_CTIL_WORKERS', str(ctil_workers))
-    cfg_args = ['-G', 'Ninja', '-DXSPE_MACHINE=' + a.machine, '-DXSPE_ENABLE_TESTING=ON'] + cfg_args + list(a.cmake_args)
+    cfg_args = cmake_args_for(a.machine) + cfg_args + list(a.cmake_args)
     cfg_sig = hashlib.sha256('\0'.join(cfg_args).encode()).hexdigest()
 
     cdirs = default_cache_dirs(cfg)
