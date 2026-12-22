@@ -35,6 +35,10 @@ with no -j; elsewhere at nice, -j its room). A slower host leaves a unit that wo
 there and take it more than twice as long as on another host with room. JUnit files and logs come back over ssh. A host that cannot be reached, or fails a batch twice, is
 reported and its units go back to the queue.
 
+A host with "adb" (a phone's serial) in the place of "ssh" is an Android phone: its tests are read from this machine's
+tree and run here, and only their ctil runs on the phone (phone-tests.py, which says which tests that can be). One that
+is not connected is said and left out, unless --hosts names it.
+
 Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
 for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A run takes
@@ -473,11 +477,12 @@ class Host:
         self.name = name
         self.cfg = cfg
         self.ssh = cfg.get('ssh', '')
+        self.adb = cfg.get('adb', '')  # an Android phone's serial: its tests run here, their ctil there (phone-tests.py)
         sub = machine.replace('/', '-')
-        for k in ('repo', 'src', 'build'):
+        for k in ('dir', 'ctil_dir', 'build') if self.adb else ('repo', 'src', 'build'):
             if not cfg.get(k):
                 raise Refused('host %s has no "%s" in the hosts file' % (name, k))
-        self.repo = cfg['repo']
+        self.repo = cfg.get('repo', '')
         self.sub = sub
         self.use_slot(1)
         self.speed = float(cfg.get('speed', 1.0))
@@ -485,7 +490,7 @@ class Host:
         self.nice = int(cfg.get('nice', 0))
         self.pin = cfg.get('pin', '')
         self.gpu = bool(cfg.get('gpu', False))
-        self.lock = cfg.get('lock') or (os.path.join(HERE, 'lock.sh') if not self.ssh else '')
+        self.lock = '' if self.adb else cfg.get('lock') or (os.path.join(HERE, 'lock.sh') if not self.ssh else '')
         self.configure = list(cfg.get('configure', []))
         self.state = 'preparing'
         self.registered = None
@@ -498,11 +503,14 @@ class Host:
         self.procs = []
         self.nsh = 0
         self.crsh_sock = None
+        self.tree = None   # for a phone, this machine's Host: its tree has the tests
+        self.late = False  # a phone whose preparing was ended because no test waited any more
 
     def use_slot(self, k):
         """this host's checkout and build tree for slot K"""
         self.slot = k
-        self.src = slot_path(self.cfg['src'], k)
+        self.src = slot_path(self.cfg['src'], k) if not self.adb else ''
+        self.dir = slot_path(self.cfg['dir'], k) if self.adb else ''
         self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
 
     def view(self):
@@ -584,8 +592,31 @@ def cmake_args_for(machine):
     return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON']
 
 
+def phone_script(h, verb, *more):
+    """phone-tests.py VERB for the phone H, whose tests are read from this machine's tree (h.tree, its Host)"""
+    words = [sys.executable, os.path.join(HERE, 'phone-tests.py'), verb]
+    if verb != 'ctil':
+        words += ['--serial', h.adb]
+    if verb in ('probe', 'prepare', 'run'):
+        words += [x for k in ('mem_floor', 'mem_start') if k in h.cfg for x in ('--' + k.replace('_', '-'), str(h.cfg[k]))]
+    if verb in ('probe', 'prepare'):
+        words += ['--lanes', str(h.cfg.get('lanes', 1))]
+    if verb == 'probe':
+        words += ['--screen-lanes', str(h.cfg.get('screen_lanes', 1))]
+    if verb == 'run':
+        words += ['--most-lanes', str(h.cfg.get('lanes', 1))]
+    if verb in ('ctil', 'prepare', 'run'):
+        words += ['--build', h.tree.build, '--ctil-dir', h.cfg['ctil_dir']]
+        words += ['--cpu=' + h.cfg['cpu']] if h.cfg.get('cpu') else []
+    if verb in ('probe', 'prepare', 'run', 'clean'):
+        words += ['--dir', h.dir]
+    return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
+
+
 def prepare_script(h, sha, machine):
     q = shlex.quote
+    if h.adb:
+        return phone_script(h, 'prepare')
     args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
     # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
@@ -620,6 +651,9 @@ $Q ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; prin
 def peek_script(h, sha):
     """the host's test list when its tree is already at SHA (for --dry-run: nothing is changed)"""
     q = shlex.quote
+    if h.adb:
+        return 'echo @@NAMES\n' + script(' '.join(q(w) for w in (
+            sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(h.cfg.get('lanes', 1)))))
     return script(f'''S={q(h.src)} B={q(h.build)}
 [ "$(git -C "$S" rev-parse HEAD 2>/dev/null)" = {sha} ] && [ -f "$B/CTestTestfile.cmake" ] || {{ echo @@NOTREADY; exit 0; }}
 echo @@NAMES
@@ -660,7 +694,7 @@ def prepare(h, sha, machine, logdir):
 
 def host_probe(h):
     """the host's load probe, and on this machine lock.sh line's words (None elsewhere)"""
-    rc, out = h.sh(PROBE, timeout=60)
+    rc, out = h.sh(phone_script(h, 'probe') if h.adb else PROBE, timeout=60)
     probe = parse_probe(out.decode(errors='replace'))
     h.ncpu = int(probe['ncpu'])
     line = None
@@ -692,6 +726,9 @@ def host_room(h, probe, line, held=0, by=()):
 
 def run_script(h, names, lanes, serial, label, timeout, accept=False):
     q = shlex.quote
+    if h.adb:
+        return phone_script(h, 'run', '--lanes', str(lanes), '--speed', str(h.speed), '--timeout', str(timeout), '--out',
+                            os.path.join(h.build, 'Testing', 'run-tests'), *names) + 'echo "@@EXIT $?"\n'
     tests = ' '.join(q(n) for n in names)
     rt = f'env -u DISPLAY -u WAYLAND_DISPLAY python3 tools/ci/run-tests.py --build {q(h.build)} --timeout {timeout}'
     if accept:
@@ -988,6 +1025,7 @@ class Run:
         self.gave_after = 0     # the seconds with no batch on any host when it gave the slot
         self.stalled = None     # since when no host has had a batch of it
         self.yield_after = YIELD_AFTER
+        self.tree_here = threading.Lock()  # one build in this machine's tree at a time: its batches', a phone's ctil
 
     def live(self):
         return [h for h in self.hosts if h.state != 'dead']
@@ -1016,12 +1054,20 @@ class Run:
     def host_loop(self, h):
         if h.state == 'preparing':
             try:
+                if h.adb:  # its tests, and its ctil's C, come from this machine's tree
+                    self.ready.wait()
+                    log = os.path.join(self.logdir, '%s-ctil.log' % h.name)
+                    with self.tree_here:
+                        rc, _ = h.sh(phone_script(h, 'ctil', '--make', h.tree.lock), log=log)
+                    if rc != 0:
+                        raise HostError('%s: no ctil for it (%d): %s' % (h.name, rc, self.tail(log)))
                 h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
                 with self.cond:
                     h.state = 'ready'
                     self.cond.notify_all()
             except HostError as e:
-                self.drop(h, str(e))
+                if not h.late:
+                    self.drop(h, str(e))
                 return
         self.ready.wait()  # the queue is filled once the selection is resolved here
         said = ''
@@ -1070,7 +1116,8 @@ class Run:
             said = ''
             self.stalled = None
             try:
-                self.run_batch(h, n, batch, lanes)
+                with self.tree_here if not h.ssh and not h.adb else contextlib.nullcontext():
+                    self.run_batch(h, n, batch, lanes)
             finally:
                 self.slots.hold(h.name, 0)
 
@@ -1103,19 +1150,19 @@ class Run:
         log = os.path.join(self.logdir, '%s-b%d.log' % (h.name, n))
         t0 = time.time()
         err = None
-        accept = self.accept is not None and not h.ssh
+        accept = self.accept is not None and not h.ssh and not h.adb
         try:
             before = git_changed(h.src) if accept else None
             try:
                 bid = 'shared-test-%d-%s-b%d' % (os.getpid(), h.name, n)
-                if h.ssh:  # this machine's batches show through lock.sh status; the others' only so
+                if h.ssh or h.adb:  # this machine's batches show through lock.sh status; the others' only so
                     board('open', bid, host=h.name, client_pid=os.getpid(), needs='%d CPUs' % lanes,
                           what='%s on %s: %s' % (label, h.name, ' '.join(names[:4]) + (' ...' if len(names) > 4 else '')))
                 rc = None
                 try:
                     rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
                 finally:
-                    if h.ssh:
+                    if h.ssh or h.adb:
                         board('done', bid, host=h.name, rc=rc)
             finally:
                 if accept:
@@ -1397,9 +1444,14 @@ def main(argv):
                     ', '.join(unknown), a.hosts_file, ', '.join(allh)))
         else:
             want = list(allh)
-        locals_ = [x for x in allh if not allh[x].get('ssh')]
+            for x in [x for x in want if allh[x].get('adb')]:  # a phone comes and goes: one named in --hosts must be there
+                why = phone_missing(allh[x]['adb'])
+                if why:
+                    say('%s: left out, %s' % (x, why))
+                    want.remove(x)
+        locals_ = [x for x in allh if not allh[x].get('ssh') and not allh[x].get('adb')]
         if len(locals_) != 1:
-            raise Refused('%s needs exactly one host with no "ssh" (this machine), has %d: %s' % (
+            raise Refused('%s needs exactly one host with no "ssh" or "adb" (this machine), has %d: %s' % (
                 a.hosts_file, len(locals_), ', '.join(locals_) or 'none'))
         ws = Host(locals_[0], allh[locals_[0]], a.machine)
         accept = None
@@ -1421,6 +1473,8 @@ def main(argv):
             if not os.path.isfile(os.path.join(accept, 'tools', 'ci', 'run-tests.py')):
                 raise Refused('--accept-into %s: no xspe tree there (no tools/ci/run-tests.py)' % accept)
         hosts = [ws if x == ws.name else Host(x, allh[x], a.machine) for x in want]
+        for h in hosts:
+            h.tree = ws
         archive = cfg['archive']
         os.makedirs(archive, exist_ok=True)
 
@@ -1620,6 +1674,12 @@ def main(argv):
                 while any(x.is_alive() for x in threads):
                     for x in threads:
                         x.join(timeout=1)
+                    with run.cond:  # no test waits or runs: a phone still preparing is not waited for
+                        late = [] if run.queue or run.inflight else [h for h in hosts if h.adb and h.state == 'preparing']
+                    for h in late:
+                        if not h.late:
+                            h.late = True
+                            stop_all([h])
                 if not run.give:
                     break
                 say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
@@ -1627,9 +1687,17 @@ def main(argv):
                 k = slots.give(order)
                 run.give, run.stalled, threads = False, None, []
                 for h in hosts:
+                    clean_phone(h)
                     h.use_slot(k)
                     if h.state != 'dead':
                         h.state, h.registered, h.empty = 'preparing', None, False
+                if any(h.adb and h.state != 'dead' for h in hosts):  # a phone reads its tests here, in the new slot
+                    ws.use_slot(k)
+                    try:
+                        ws.registered = prepare(ws, sha, a.machine, logdir)
+                        ws.state = 'ready'
+                    except HostError as e:
+                        raise Refused('this machine (%s) could not prepare %s again: %s' % (ws.name, sha[:10], e))
                 say('slot %d of %d: %s, %s' % (k, slots.n, ws.src, ws.build))
                 with slots.mu:
                     slots.info['outdir'] = outdir
@@ -1664,6 +1732,26 @@ def main(argv):
         stop_all(hosts)
         print('shared-test: stopped', file=sys.stderr)
         return 130
+    finally:
+        for h in hosts:
+            clean_phone(h)
+
+
+def phone_missing(serial):
+    """'' when adb has the phone SERIAL ready, else what phone-tests.py says"""
+    r = subprocess.run([sys.executable, os.path.join(HERE, 'phone-tests.py'), 'where', '--serial', serial],
+                       capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    return '' if r.returncode == 0 else r.stderr.strip()[-200:]
+
+
+def clean_phone(h):
+    """what this run put on the phone H goes, and what may still run there ends"""
+    if h.adb and h.procs:
+        with contextlib.suppress(HostError):
+            rc, _ = h.sh(phone_script(h, 'clean'), timeout=150)
+            if rc != 0:
+                say('%s: its folder %s could not be removed (%d)' % (h.name, h.dir, rc))
+        h.procs = []
 
 
 def interrupt(signum, frame):

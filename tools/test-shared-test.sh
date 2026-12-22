@@ -502,7 +502,7 @@ ov2 = st.override_cmake_define(['-DFOO=1'], 'XSPE_CTIL_WORKERS', '2')
 ok('override_cmake_define appends missing define', ov2 == ['-DFOO=1', '-DXSPE_CTIL_WORKERS=2'])
 
 # a kept tree takes the commit's own default of what is built, a host's own setting still wins (real cmake)
-class H: repo = src = build = '/x'; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
+class H: repo = src = build = '/x'; adb = ''; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
 script = st.prepare_script(H, 'a' * 40, 'ps2')
 ok('prepare_script forgets the kept build options, quoted, before the settings',
    " -U 'XSPE_BUILD_*' -DXSPE_MACHINE=ps2 -DXSPE_ENABLE_TESTING=ON -DXSPE_BUILD_B=OFF" in script)
