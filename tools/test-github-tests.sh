@@ -191,6 +191,7 @@ tsv() { cat "$(ls -td "$T"/archive/*/*/ | head -1)report.tsv"; }
 out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf "good\tpass\tgh")" "$(tsv)"'
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
+check "shared-test: the output that is not the golden's is kept with the report" 'grep -q "^odd" "$(ls -td "$T"/archive/*/*/ | head -1)got/gh/odd.github"'
 check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
 sed -i 's/"cap": 4/"cap": 4, "speed": 0.01/' "$T/hosts.json"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
 late() { # the machine here is full until GitHub has been asked

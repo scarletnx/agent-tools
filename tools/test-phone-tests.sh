@@ -133,9 +133,9 @@ check "nothing of the batch stays on the phone" '[ ! -e "$T/phone/farm/batch" ] 
 out=$($RUN --lanes 3 good wrong sleep 2>&1) rc=$?
 xml=$(cat "$T/out/phone.xml")
 check "a wrong output fails and a test past its own TIMEOUT times out: exit 1" '[ $rc = 1 ] && has "1 passed, 2 did not: sleep wrong" "$out"'
+check "an output that differs is kept, its difference is in the JUnit file" 'has "+&lt;src&gt;/tests/wrong.lisp says wrong" "$xml" && has "says wrong" "$(cat "$T/out/got/wrong.got")"'
 out2=$($RUN good bare 2>&1) rc2=$?
 check "a test with no golden fails alone, and the others have their results" '[ $rc2 = 1 ] && has "1 passed, 1 did not: bare" "$out2"'
-check "an output that differs is kept, its difference is in the JUnit file" 'has "+&lt;src&gt;/tests/wrong.lisp says wrong" "$xml" && has "says wrong" "$(cat "$T/out/got/wrong.got")"'
 check "ctil has the paths of its Lisp files in the phone's folder" 'grep -qF "PRELUDE=$T/phone/farm/src/tools/ctil/lisp/prelude.lisp" "$T/phone/farm/ctil"'
 check "the JUnit file says which, and what differed" 'has "<failure message=\"Timeout\"/>" "$xml" && has "output differs" "$xml"'
 rm -f "$T/workers"; out=$($RUN --lanes 4 good wide exit3 2>&1) rc=$?
