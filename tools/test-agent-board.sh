@@ -260,11 +260,13 @@ Device f8:
   waits  exclusive high   pid $p3  make thing
          waiting since $(date -d '-200 sec' +%T) (3 min), 1st in line
 Device m3: free
+Device m4: battery low
+  HOLDS  exclusive low    pid 9000403  the last run
 Device ps3: not reachable
 Build slots (lock.sh slots 8): 0 held, 8 free, 0 waiting
 EOS
 AGENT_BOARD_HOSTS= run groups
-check "groups: a line for each device lock.sh status names: who holds it and who waits, each with its time; free; not reachable" 'grep -A3 -x Devices <<<"$out" | sed -n 2p | grep -qE "^          f8           held by pictures: Bpic tests, first half \(2m1[0-9]s\), a run of a stranger \(1m0[5-9]s\); 1 waiting: sound: make thing \(3m2[0-9]s\)$" && grep -qxE " +m3 +free" <<<"$out" && grep -qxE " +ps3 +not reachable" <<<"$out"'
+check "groups: a line for each device lock.sh status names: who holds it and who waits, each with its time; a state and a holder together; free; not reachable" 'grep -A3 -x Devices <<<"$out" | sed -n 2p | grep -qE "^          f8           held by pictures: Bpic tests, first half \(2m1[0-9]s\), a run of a stranger \(1m0[5-9]s\); 1 waiting: sound: make thing \(3m2[0-9]s\)$" && grep -qxE " +m3 +free" <<<"$out" && grep -qxE " +m4 +battery low, held by the last run" <<<"$out" && grep -qxE " +ps3 +not reachable" <<<"$out"'
 check "its jobs are under their agents too, and the device is what they need" 'under pictures | grep -qE "^ +runs +2m1[0-9]s .* Bpic tests, first half  \[medium, f8\]$" && under sound | grep -qE "waits +3m2[0-9]s +1st in line +make thing  \[high, f8\]$"'
 run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
 "$B" note done --id t1 --rc 0 > /dev/null
