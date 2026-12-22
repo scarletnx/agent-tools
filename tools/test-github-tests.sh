@@ -35,7 +35,7 @@ import os, sys, types
 class Refused(Exception): pass
 at = types.SimpleNamespace(GATE_FIXTURES=set())
 if __name__ == '__main__':
-    b = sys.argv[sys.argv.index('--build') + 1]; os.makedirs(b + '/Testing/run-tests', exist_ok=True)
+    b = sys.argv[sys.argv.index('--build') + 1]; os.path.exists(b + '/dies') and sys.exit(3); os.makedirs(b + '/Testing/run-tests', exist_ok=True)
     names = [x for x in sys.argv[1:] if not x.startswith('-') and x != b and not x.isdigit()]
     open(b + '/Testing/run-tests/pc.xml', 'w').write('<testsuite>%s</testsuite>' % ''.join(
         '<testcase name="%s" time="1" status="run"/>' % n if n != 'wrong' else
@@ -193,9 +193,15 @@ check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
 check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
 sed -i 's/"cap": 4/"cap": 4, "speed": 0.01/' "$T/hosts.json"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
-( until [ -e "$T/sent2" ]; do grep -q . "$T/archive"/*/*/logs/gh-b1.log 2>/dev/null && touch "$T/sent2"; sleep 0.1; done; echo "0.00 0.00 0.00 1/100 1" > "$T/loadavg" ) &
+late() { # the machine here is full until GitHub has been asked
+    : > "$T/gh.log"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
+    ( for _ in $(seq 600); do grep -q "^workflow run" "$T/gh.log" && break; sleep 0.1; done; echo "0.00 0.00 0.00 1/100 1" > "$T/loadavg" ) &
+}
+late
 out=$($ST HEAD odd wrong good 2>&1); rc=$?; wait
 check "shared-test: what fails on GitHub runs again here; one that passes here is said, with its output there, exit 1" '[ $rc = 1 ] && has "did not pass on GitHub and pass here (1)" "$out" && has "+odd" "$out" && has "$(printf "odd\tpass\tws")" "$(tsv)" && has "$(printf "wrong\tfail\tws")" "$(tsv)"'
+touch "$T/build/dies"; sleep 1; late; out=$($ST HEAD odd 2>&1); rc=$?; wait; rm "$T/build/dies"
+check "shared-test: one that failed on GitHub and could not run again here is said, not taken for settled" '[ $rc != 0 ] && has "did not run here (1), so whether they pass here is not known: odd" "$out"'
 sed -i 's/"jobs": 2,/"jobs": 2, "min_work": 500,/' "$T/hosts.json"; : > "$T/gh.log"; out=$($ST HEAD good 2>&1); rc=$?
 check "shared-test: min_work: little work stays here while there is room" '[ $rc = 0 ] && ! grep -q "^workflow run" "$T/gh.log" && has "$(printf "good\tpass\tws")" "$(tsv)"'
 echo; [ $fails = 0 ] && echo "test-github-tests: all passed" || { echo "test-github-tests: $fails FAILED"; exit 1; }

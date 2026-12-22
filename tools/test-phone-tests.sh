@@ -76,8 +76,8 @@ if(NOT text STREQUAL want)
     message(FATAL_ERROR "output differs: ${BIN}/tests/golden/${GOT}.got")
 endif()
 S
-for t in good wrong exit3 sleep hold wide; do echo "$t" > "$R/tests/$t.lisp"; printf '<src>/tests/%s.lisp says %s\n[exit 0]\n' $t $t > "$R/tests/golden/$t.out"; done
-echo "something else" > "$R/tests/golden/wrong.out"
+for t in good wrong exit3 sleep hold wide bare; do echo "$t" > "$R/tests/$t.lisp"; printf '<src>/tests/%s.lisp says %s\n[exit 0]\n' $t $t > "$R/tests/golden/$t.out"; done
+echo "something else" > "$R/tests/golden/wrong.out"; rm "$R/tests/golden/bare.out"
 printf '<src>/tests/exit3.lisp says exit3\nbad\n[exit 3]\n' > "$R/tests/golden/exit3.out"
 printf '[exit 0]\n' > "$R/tests/golden/hold.out"
 echo 'int x;' > "$R/tools/btil/src/main.c"; echo '#define H' | tee "$R/tools/btil/src/lisp.h" > "$R/tools/ctil/resolute/common/ctilrt.h"
@@ -104,7 +104,7 @@ def t(name, inp=None, ctil=None, mode='--eval', opts='a', **props):
         cmake, '-DCTIL=' + (ctil or T + '/build/tools/ctil/ctil'), '-DRUN_CACHE=/pc/runs', '-DRUN_CACHE_MAX=9',
         '-DCTIL_OPTS=@%s/build/opts/%s.rsp' % (T, opts), '-DMODE=' + mode, '-DINPUT=' + (inp or '%s/tests/%s.lisp' % (R, name)),
         '-DEXPECTED=%s/tests/golden/%s.out' % (R, name), '-DGOT=' + name, '-DSRC=' + R, '-DBIN=%s/build' % T, '-P', R + '/tests/golden.cmake']}
-tests = [t('good'), t('wrong'), t('exit3'), t('sleep', TIMEOUT=2.0), t('hold'),
+tests = [t('good'), t('wrong'), t('bare'), t('exit3'), t('sleep', TIMEOUT=2.0), t('hold'),
          t('gen', inp=R + '/tests/good.lisp;%s/build/gen/plans.lisp' % T), t('xcc', ctil=T + '/build/tools/xcc/xcc'),
          t('emit', mode='--emit x.c'), t('serial', RUN_SERIAL=True), t('wide', PROCESSORS=12), t('outside', opts='outside'),
          {'name': 'pc', 'command': ['/bin/true'], 'properties': []}]
@@ -115,7 +115,7 @@ PT="python3 -I $TOOLS/phone-tests.py"; CT="--ctil-dir $T/ctils --cc $T/bin/cc"; 
 RUN="$PT run $W --out $T/out --mem-floor 1 --mem-start 1"
 
 check "list: a test of many processors only for a phone with the lanes" 'has "wide" "$($PT list --build $T/build --lanes 4)"'
-check "list: the tests a phone can run, by their own commands" '[ "$($PT list --build $T/build | tr "\n" " ")" = "exit3 good hold sleep wrong " ]'
+check "list: the tests a phone can run, by their own commands" '[ "$($PT list --build $T/build | tr "\n" " ")" = "bare exit3 good hold sleep wrong " ]'
 out=$($RUN gen 2>&1) rc=$?
 check "a test that reads a generated file is refused, the file named" '[ $rc = 2 ] && has "gen: reads $T/build/gen/plans.lisp" "$out"'
 out=$($PT prepare $W 2>&1) rc=$?
@@ -133,6 +133,8 @@ check "nothing of the batch stays on the phone" '[ ! -e "$T/phone/farm/batch" ] 
 out=$($RUN --lanes 3 good wrong sleep 2>&1) rc=$?
 xml=$(cat "$T/out/phone.xml")
 check "a wrong output fails and a test past its own TIMEOUT times out: exit 1" '[ $rc = 1 ] && has "1 passed, 2 did not: sleep wrong" "$out"'
+out2=$($RUN good bare 2>&1) rc2=$?
+check "a test with no golden fails alone, and the others have their results" '[ $rc2 = 1 ] && has "1 passed, 1 did not: bare" "$out2"'
 check "an output that differs is kept, its difference is in the JUnit file" 'has "+&lt;src&gt;/tests/wrong.lisp says wrong" "$xml" && has "says wrong" "$(cat "$T/out/got/wrong.got")"'
 check "ctil has the paths of its Lisp files in the phone's folder" 'grep -qF "PRELUDE=$T/phone/farm/src/tools/ctil/lisp/prelude.lisp" "$T/phone/farm/ctil"'
 check "the JUnit file says which, and what differed" 'has "<failure message=\"Timeout\"/>" "$xml" && has "output differs" "$xml"'
