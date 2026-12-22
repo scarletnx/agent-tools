@@ -118,6 +118,11 @@ printf '  waits  slot      urgent pid 9000809  AO55 kit of mine (speed-up)\n' >>
 check "a job lock.sh sped up joins its board run: one row, said among its needs" '[ "$(grep -c "kit of mine" <<<"$out")" = 1 ] && grep -qE " urgent +$$ +this PC +AO55 +build slot, sped up +- +kit of mine$" <<<"$out"'
 sed -i '$d' "$tmp/status"
 run note done --id sped1 --rc 0
+printf '  yields slot      urgent pid 9000810  AO55 old kit (aged from medium)\n' >> "$tmp/status"
+"$B" note queued --id aged1 --what "AO55 old kit" --pid $$ > /dev/null; run lines
+check "so does one that aged" '[ "$(grep -c "old kit" <<<"$out")" = 1 ] && grep -qE " urgent +$$ +this PC +AO55 +build slot, aged from medium +- +old kit$" <<<"$out"'
+sed -i '$d' "$tmp/status"
+run note done --id aged1 --rc 0
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
 check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'
