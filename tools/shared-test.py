@@ -70,7 +70,8 @@ its tree is already at SHA, and prints the units, weights and the expected assig
 
 The hosts file: --hosts-file, else SHARED_TEST_HOSTS, else $XDG_CONFIG_HOME/shared-test/hosts.json
 (tools/shared-test.hosts.example.json shows its keys). Each run writes ARCHIVE/<date>/<time>-<sha>/: plan.txt,
-report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/. SIGTERM (timeout,
+report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/. got/<host>/ has
+what each test on a phone or on GitHub said that is not its golden (NAME.out.got, NAME.github). SIGTERM (timeout,
 kill) stops a run as Ctrl-C does, its children too.
 
 Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run, or failed on GitHub alone; 2 on a refused
@@ -1392,6 +1393,10 @@ class Run:
             m = re.findall(r'^@@EXIT (\d+)$', text, re.M)
             code = int(m[-1]) if m else rc
             files = fetch_junit(h, os.path.join(self.outdir, 'junit', h.name, 'b%d' % n))
+            if h.guest:  # the outputs that are not their goldens' are here already, till its next batch
+                got_dir = os.path.join(h.build, 'Testing', 'run-tests', 'got')
+                if os.path.isdir(got_dir):
+                    shutil.copytree(got_dir, os.path.join(self.outdir, 'got', h.name), dirs_exist_ok=True)
         except HostError as e:
             err, code, files = str(e), None, []
         secs = time.time() - t0

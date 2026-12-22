@@ -643,6 +643,7 @@ def seconds_for(test, timeout, speed):
 def cmd_run(a):
     with contextlib.suppress(FileNotFoundError):  # the last batch's results are not this one's
         os.unlink(os.path.join(a.out, 'phone.xml'))
+    shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
     tree = Tree(a.build)
     ph = Phone(a.serial, a.dir)
     sha, tests = tree.commit(), selectable(tree, max(a.lanes, a.most_lanes))
