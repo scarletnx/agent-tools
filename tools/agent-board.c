@@ -9,7 +9,7 @@
  *   agent-board lines
  *   agent-board who [TEXT] [--team FILE]
  *   agent-board groups [--all] [--team FILE]
- *   agent-board show [groups] [--team FILE]
+ *   agent-board show [groups] [--team FILE] [--geometry WxH+X+Y]
  */
 #define _XOPEN_SOURCE 700 /* POSIX.1-2008, and realpath */
 
@@ -73,7 +73,8 @@ static const char *USAGE =
     "    agent-board lines\n"
     "    agent-board who [TEXT] [--team FILE]       the team's agents, or those with TEXT (a file: who has it)\n"
     "    agent-board groups [--all] [--team FILE]   each group, its agents, their running and waiting jobs\n"
-    "    agent-board show [groups] [--team FILE]    the window, on the jobs or on the groups (key a changes)\n";
+    "    agent-board show [groups] [--team FILE] [--geometry WxH+X+Y]\n"
+    "                                               the window, on the jobs or on the groups (key a changes)\n";
 
 static const struct { const char *name; int width; } COLUMNS[10] = {
     {"Since", 8}, {"For", 7}, {"Left", 10}, {"Priority", 8}, {"PID", 8},
@@ -2049,7 +2050,13 @@ static bool is_one_word(const char *s) {
 }
 
 /* When agent-ID.jsonl last grew, of any session under g_cfg.sessions; 0 when there is none. The folders are listed
- * again every POLL_S, and the last one that held an agent is asked first: a team is one session's. */
+ * again every POLL_S, and the last one that held an agent is asked first: a team is one session's. The id "main" is
+ * that session itself, whose log is SESSION.jsonl beside the folder SESSION/subagents: ask for it after the others. */
+static double log_time(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0 ? (double)st.st_mtim.tv_sec : 0.0;
+}
+
 static double agent_seen(const char *id) {
     static StrList dirs;
     static double listed = -1.0;
@@ -2068,16 +2075,19 @@ static double agent_seen(const char *id) {
         listed = now;
         hit = 0;
     }
-    for (size_t k = 0; k < dirs.len; k++) {
+    bool is_main = !strcmp(id, "main");
+    double seen = 0.0;
+    for (size_t k = 0; k < dirs.len && seen <= 0.0; k++) {
         size_t i = (hit + k) % dirs.len;
         StrBuf f; sb_init(&f);
-        sb_printf(&f, "%s/agent-%s.jsonl", dirs.v[i], id);
-        struct stat st;
-        bool there = stat(f.s, &st) == 0;
+        if (is_main) sb_printf(&f, "%.*s.jsonl", (int)(strrchr(dirs.v[i], '/') - dirs.v[i]), dirs.v[i]);
+        else sb_printf(&f, "%s/agent-%s.jsonl", dirs.v[i], id);
+        seen = log_time(f.s);
         sb_free(&f);
-        if (there) { hit = i; return (double)st.st_mtim.tv_sec; }
+        if (is_main) break; /* another session's is not its log */
+        if (seen > 0.0) hit = i;
     }
-    return 0.0;
+    return seen;
 }
 
 static void team_bad(Team *t, int line, const char *fmt, const char *what) {
@@ -2146,7 +2156,6 @@ static Team team_load(void) {
                     a.lead = true;
                     memmove(r, r + 6 + strspn(r + 6, ", "), strlen(r + 6 + strspn(r + 6, ", ")) + 1);
                 }
-                a.seen = agent_seen(a.f[TC_ID]);
                 if (t.len == t.cap) {
                     t.cap = t.cap ? t.cap * 2 : 32;
                     t.v = xrealloc(t.v, t.cap * sizeof(Agent));
@@ -2156,6 +2165,9 @@ static Team team_load(void) {
         }
         sl_free(&c);
     }
+    for (int pass = 0; pass < 2; pass++) /* main last */
+        for (size_t i = 0; i < t.len; i++)
+            if (!strcmp(t.v[i].f[TC_ID], "main") == (pass == 1)) t.v[i].seen = agent_seen(t.v[i].f[TC_ID]);
     if (!found) team_bad(&t, 0, "no table with the columns Group and Id%s", "");
     free(group);
     free(buf);
@@ -2678,12 +2690,13 @@ static void render_cell(const Cell *c, double now, char *buf, size_t sz) {
 
 typedef enum {
     TAG_HEAD, TAG_HEADER, TAG_RED, TAG_RAN, TAG_ROW,
-    TAG_LEAD, TAG_IDLE, TAG_FOLDED, TAG_JOB, TAG_WAIT, TAG_PLAY, TAG_BAD /* the view by group */
+    TAG_LEAD, TAG_IDLE, TAG_FOLDED, TAG_JOB, TAG_WAIT, TAG_PLAY, TAG_BAD, TAG_SELECTED /* the view by group */
 } LineTag;
 
 typedef struct {
     LineTag tag;
     char *text;
+    char *id; /* the agent it is about, or NULL */
 } TableLine;
 
 typedef struct {
@@ -2701,7 +2714,7 @@ static void tl_push(TableLines *tl, LineTag tag, const char *text) {
 }
 
 static void tl_free(TableLines *tl) {
-    for (size_t i = 0; i < tl->len; i++) free(tl->v[i].text);
+    for (size_t i = 0; i < tl->len; i++) { free(tl->v[i].text); free(tl->v[i].id); }
     free(tl->v);
     memset(tl, 0, sizeof(*tl));
 }
@@ -2797,6 +2810,9 @@ static TableLines build_table_lines(const BoardData *bd, double now) {
 
 /* ---- The view by group: its leader first, each agent with its work, its running and waiting jobs under it ---- */
 
+#define JOB_TEXT_AT   42 /* the columns where a job's label and an agent's work begin */
+#define AGENT_TEXT_AT 59
+
 static void job_line(StrBuf *b, const Row *r, int g, double now, bool named) {
     char dur[64], left[80];
     render_cell(&r->cells[1], now, dur, sizeof(dur));
@@ -2820,7 +2836,32 @@ static void job_line(StrBuf *b, const Row *r, int g, double now, bool named) {
     sb_puts(b, "]");
 }
 
-static size_t push_jobs(TableLines *tl, const BoardData *bd, int agent, double now) {
+/* TEXT on as many lines of WIDTH columns as it takes, those after the first begun at INDENT; one line when WIDTH is 0 */
+static void push_lines(TableLines *tl, LineTag tag, const char *id, const char *text, int indent, int width) {
+    if (width && width < indent + 20) width = indent + 20; /* a narrow window: some words a line, never none */
+    const char *p = text;
+    int at = 0; /* the column where p goes */
+    do {
+        size_t end = 0, space = 0;
+        for (int c = at; p[end] && (!width || c < width); c++) {
+            if (p[end] == ' ' && c > indent) space = end;
+            end = utf8_next(p, end, NULL);
+        }
+        if (p[end] && p[end] != ' ' && space) end = space;
+        StrBuf b; sb_init(&b);
+        for (int i = 0; i < at; i++) sb_putc(&b, ' ');
+        sb_putn(&b, p, end);
+        sb_rstrip(&b);
+        tl_push(tl, tag, b.s);
+        if (id) tl->v[tl->len - 1].id = xstrdup(id);
+        sb_free(&b);
+        p += end;
+        while (*p == ' ') p++;
+        at = indent;
+    } while (*p);
+}
+
+static size_t push_jobs(TableLines *tl, const BoardData *bd, int agent, double now, int width) {
     size_t n = 0;
     for (int g = 0; g < 2; g++) {
         for (size_t i = 0; i < bd->groups[g].len; i++) {
@@ -2828,7 +2869,8 @@ static size_t push_jobs(TableLines *tl, const BoardData *bd, int agent, double n
             if (r->agent != agent) continue;
             StrBuf b; sb_init(&b);
             job_line(&b, r, g, now, agent < 0);
-            tl_push(tl, !strcmp(r->cells[8].str, "play it") ? TAG_PLAY : r->red ? TAG_RED : g ? TAG_WAIT : TAG_JOB, b.s);
+            push_lines(tl, !strcmp(r->cells[8].str, "play it") ? TAG_PLAY : r->red ? TAG_RED : g ? TAG_WAIT : TAG_JOB,
+                       agent < 0 ? NULL : bd->team.v[agent].f[TC_ID], b.s, JOB_TEXT_AT, width);
             sb_free(&b);
             n++;
         }
@@ -2836,7 +2878,9 @@ static size_t push_jobs(TableLines *tl, const BoardData *bd, int agent, double n
     return n;
 }
 
-static TableLines build_group_lines(const BoardData *bd, double now, bool all) {
+/* ALL: the idle groups' agents too. The lines of the agent whose id is SEL are whole, on lines of WIDTH columns, with
+ * its files and its id. */
+static TableLines build_group_lines(const BoardData *bd, double now, bool all, const char *sel, int width) {
     TableLines tl = {0};
     const Team *t = &bd->team;
     size_t *jobs = xcalloc((t->len + 1) * 2, sizeof(size_t)); /* of each agent: running, waiting; the last: nobody's */
@@ -2890,9 +2934,13 @@ static TableLines build_group_lines(const BoardData *bd, double now, bool all) {
                 sb_append_fit_pad(&b, a->f[TC_ROLE], 34);
                 sb_printf(&b, "  %s", a->f[TC_ON]);
                 bool idle = !strncmp(st, "quiet", 5) || !strncmp(st, "gone", 4);
-                tl_push(&tl, idle ? TAG_IDLE : a->lead ? TAG_LEAD : TAG_ROW, b.s);
+                bool is_sel = !strcmp(a->f[TC_ID], sel);
+                if (is_sel && *a->f[TC_WHERE]) sb_printf(&b, "  [%s]", a->f[TC_WHERE]);
+                if (is_sel) sb_printf(&b, "  id %s", a->f[TC_ID]);
+                push_lines(&tl, is_sel ? TAG_SELECTED : idle ? TAG_IDLE : a->lead ? TAG_LEAD : TAG_ROW, a->f[TC_ID], b.s,
+                           AGENT_TEXT_AT, is_sel ? width : 0);
                 sb_free(&b);
-                push_jobs(&tl, bd, (int)i, now);
+                push_jobs(&tl, bd, (int)i, now, is_sel ? width : 0);
             }
         }
     }
@@ -2902,7 +2950,7 @@ static TableLines build_group_lines(const BoardData *bd, double now, bool all) {
                   jobs[t->len * 2], jobs[t->len * 2 + 1]);
         tl_push(&tl, TAG_HEAD, h.s);
         sb_free(&h);
-        push_jobs(&tl, bd, -1, now);
+        push_jobs(&tl, bd, -1, now, 0);
     }
     free(jobs);
     return tl;
@@ -3291,6 +3339,7 @@ typedef enum {
     ST_LEAD,        /* a group's leader */
     ST_JOB,         /* an agent's running job */
     ST_JOB_WAIT,    /* an agent's waiting job */
+    ST_SELECTED,    /* the selected agent */
     ST_BAR_NORM,    /* top bar normal text */
     ST_BAR_DIM,     /* top bar muted hint */
     ST_BAR_RED,     /* top bar alert badge */
@@ -3321,6 +3370,7 @@ static const StyleSpec UI_STYLES[ST_COUNT] = {
     [ST_LEAD]      = { {0xff,0xff,0xff}, {0x20,0x22,0x2a}, true,  false, {0,0,0} },
     [ST_JOB]       = { {0x9c,0xdc,0xb4}, {0x1b,0x1c,0x22}, false, false, {0,0,0} },
     [ST_JOB_WAIT]  = { {0xd8,0xb4,0x6e}, {0x1b,0x1c,0x22}, false, false, {0,0,0} },
+    [ST_SELECTED]  = { {0xff,0xff,0xff}, {0x2c,0x3a,0x5c}, false, true,  {0x8a,0xb4,0xf8} },
     [ST_BAR_NORM]  = { {0xf0,0xf0,0xf4}, {0x24,0x26,0x30}, true,  false, {0,0,0} },
     [ST_BAR_DIM]   = { {0x8b,0x91,0xa0}, {0x24,0x26,0x30}, false, false, {0,0,0} },
     [ST_BAR_RED]   = { {0xff,0x6b,0x6b}, {0x24,0x26,0x30}, true,  false, {0,0,0} },
@@ -3551,6 +3601,7 @@ static int fb_draw_str(FrameBuf *fb, const char *text, int x_start, int y0,
 typedef struct {
     UiStyle style;
     char *text;
+    char *id; /* the agent it is about, or NULL */
 } UiLine;
 
 typedef struct {
@@ -3568,7 +3619,7 @@ static void ul_push(UiLines *ul, UiStyle style, const char *text) {
 }
 
 static void ul_free(UiLines *ul) {
-    for (size_t i = 0; i < ul->len; i++) free(ul->v[i].text);
+    for (size_t i = 0; i < ul->len; i++) { free(ul->v[i].text); free(ul->v[i].id); }
     free(ul->v);
     memset(ul, 0, sizeof(*ul));
 }
@@ -3685,14 +3736,22 @@ static UiLines build_ui_lines(const BoardData *bd, double now, bool show_ran,
     return ul;
 }
 
-static UiLines build_ui_groups(const BoardData *bd, double now, bool all) {
+/* FOLDED: how many idle groups are one line */
+static UiLines build_ui_groups(const BoardData *bd, double now, bool all, const char *sel, int width, size_t *folded) {
     static const UiStyle styles[] = {
         [TAG_HEAD] = ST_HEAD, [TAG_RED] = ST_RED, [TAG_ROW] = ST_ROW, [TAG_LEAD] = ST_LEAD, [TAG_IDLE] = ST_RAN,
-        [TAG_FOLDED] = ST_RAN, [TAG_JOB] = ST_JOB, [TAG_WAIT] = ST_JOB_WAIT, [TAG_PLAY] = ST_PLAY, [TAG_BAD] = ST_NOTE
+        [TAG_FOLDED] = ST_RAN, [TAG_JOB] = ST_JOB, [TAG_WAIT] = ST_JOB_WAIT, [TAG_PLAY] = ST_PLAY, [TAG_BAD] = ST_NOTE,
+        [TAG_SELECTED] = ST_SELECTED
     };
     UiLines ul = {0};
-    TableLines tl = build_group_lines(bd, now, all);
-    for (size_t i = 0; i < tl.len; i++) ul_push(&ul, styles[tl.v[i].tag], tl.v[i].text);
+    TableLines tl = build_group_lines(bd, now, all, sel, width);
+    *folded = 0;
+    for (size_t i = 0; i < tl.len; i++) {
+        ul_push(&ul, styles[tl.v[i].tag], tl.v[i].text);
+        ul.v[i].id = tl.v[i].id;
+        tl.v[i].id = NULL;
+        if (tl.v[i].tag == TAG_FOLDED) (*folded)++;
+    }
     tl_free(&tl);
     push_notes(&ul, bd->note);
     return ul;
@@ -3731,7 +3790,7 @@ typedef struct {
 
 static void draw_top_bar(FrameBuf *fb, Window win, GC gc, const char *clk,
                          const BarSummary *sum, bool show_ran, bool compact_cols,
-                         HostFilter filt, bool by_group, bool all_groups, int win_w, bool full_bar,
+                         HostFilter filt, bool by_group, bool all_groups, size_t folded, int win_w, bool full_bar,
                          const Palette *pal) {
     const int bar_h = 28;
     const int clk_w = 108;
@@ -3774,8 +3833,13 @@ static void draw_top_bar(FrameBuf *fb, Window win, GC gc, const char *clk,
             x = fb_draw_str(fb, seg, x, 6, draw_w, 0, bar_h - 1, true, pal->luts[ST_BAR_AMBER]) + 12;
         }
 
-        char hint[96];
-        if (by_group) snprintf(hint, sizeof(hint), "[a]jobs [r]quiet:%s [q]quit", all_groups ? "on" : "off");
+        char hint[128];
+        if (by_group) {
+            char idle[48] = ""; /* no idle group: r has nothing to show, and says nothing */
+            if (all_groups) snprintf(idle, sizeof(idle), "  [r]fold idle groups");
+            else if (folded) snprintf(idle, sizeof(idle), "  [r]show %zu idle group%s", folded, folded == 1 ? "" : "s");
+            snprintf(hint, sizeof(hint), "[a]jobs  [click, n, p]show whole text%s  [q]quit", idle);
+        }
         else snprintf(hint, sizeof(hint), "[a]groups [r]ran:%s [c]cmp:%s [f]%s [q]quit",
                       show_ran ? "on" : "off", compact_cols ? "on" : "off", filter_name(filt));
         int hint_w = (int)strlen(hint) * 8;
@@ -3823,9 +3887,18 @@ static void set_window_icon(Display *dpy, Window win) {
 }
 #endif
 
-static int cmd_show(bool by_group) {
+static int cmd_show(bool by_group, const char *geometry) {
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) die(2, "show needs a display: DISPLAY is unset");
+
+    int win_x = 0, win_y = 0, geo = 0;
+    unsigned geo_w = 0, geo_h = 0;
+    if (geometry) {
+        geo = XParseGeometry(geometry, &win_x, &win_y, &geo_w, &geo_h);
+        if (!geo || !(geo & WidthValue) != !(geo & HeightValue) ||
+            ((geo & WidthValue) && (!geo_w || !geo_h || geo_w > 16384 || geo_h > 16384)))
+            die(2, "--geometry takes WxH, +X+Y or WxH+X+Y, not '%s'", geometry);
+    }
 
     Display *dpy = XOpenDisplay(NULL);
     if (!dpy) die(1, "cannot open X display '%s'", disp);
@@ -3845,11 +3918,21 @@ static int cmd_show(bool by_group) {
 
     int win_w = 1280, win_h = by_group ? 1000 : 340;
     if (win_h > DisplayHeight(dpy, scr) - 80) win_h = DisplayHeight(dpy, scr) - 80;
-    Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), 0, 0,
+    if (geometry) {
+        if (geo & WidthValue) { win_w = (int)geo_w; win_h = (int)geo_h; }
+        if (geo & XNegative) win_x += DisplayWidth(dpy, scr) - win_w;
+        if (geo & YNegative) win_y += DisplayHeight(dpy, scr) - win_h;
+    }
+    Window win = XCreateSimpleWindow(dpy, RootWindow(dpy, scr), win_x, win_y,
                                      (unsigned)win_w, (unsigned)win_h, 0, base_bg, base_bg);
     XStoreName(dpy, win, "agent-board");
     XClassHint chint = { .res_name = "agent-board", .res_class = "agent-board" };
     XSetClassHint(dpy, win, &chint);
+    if (geo) { /* the person's own choice, so the window manager keeps to it */
+        XSizeHints hints = { .flags = (geo & WidthValue ? USSize : 0) | (geo & XValue ? USPosition : 0),
+                             .x = win_x, .y = win_y, .width = win_w, .height = win_h };
+        XSetWMNormalHints(dpy, win, &hints);
+    }
 #ifdef AGENT_BOARD_ICON
     set_window_icon(dpy, win);
 #endif
@@ -3897,7 +3980,10 @@ static int cmd_show(bool by_group) {
     int scroll_y = 0, scroll_x = 0;
     bool show_ran = true;
     bool compact_cols = false;
-    bool all_groups = false; /* the quiet groups' agents too */
+    bool all_groups = false; /* the idle groups' agents too */
+    size_t folded = 0;       /* how many idle groups are one line */
+    char sel[64] = "";       /* the id of the agent whose lines are whole */
+    bool to_sel = false;     /* bring it into the window */
     HostFilter filt = FILT_ALL;
     bool running = true;
     bool mapped = true;
@@ -3925,15 +4011,16 @@ static int cmd_show(bool by_group) {
 
             UiLines ul = {0};
             BarSummary sum = {0};
+            size_t was_folded = folded;
             pthread_mutex_lock(&sh.mu);
             if (sh.has_data) {
                 sum = compute_summary(&sh.data);
-                ul = by_group ? build_ui_groups(&sh.data, t, all_groups)
+                ul = by_group ? build_ui_groups(&sh.data, t, all_groups, sel, (win_w - 6) / 8, &folded)
                               : build_ui_lines(&sh.data, t, show_ran, compact_cols, filt);
             }
             pthread_mutex_unlock(&sh.mu);
 
-            if (memcmp(&sum, &prev_sum, sizeof(sum)) != 0) {
+            if (memcmp(&sum, &prev_sum, sizeof(sum)) != 0 || folded != was_folded) {
                 bar_dirty = true;
                 prev_sum = sum;
             }
@@ -3941,12 +4028,21 @@ static int cmd_show(bool by_group) {
             char clk[32];
             clock_str(t, clk, sizeof(clk));
             if (full_redraw || bar_dirty || strcmp(clk, last_clk) != 0) {
-                draw_top_bar(&fb, win, gc, clk, &sum, show_ran, compact_cols, filt, by_group, all_groups,
+                draw_top_bar(&fb, win, gc, clk, &sum, show_ran, compact_cols, filt, by_group, all_groups, folded,
                              win_w, full_redraw || bar_dirty, &pal);
                 strcpy(last_clk, clk);
                 bar_dirty = false;
             }
 
+            for (size_t i = 0; to_sel && i < ul.len; i++) {
+                if (!ul.v[i].id || strcmp(ul.v[i].id, sel)) continue;
+                size_t e = i + 1;
+                while (e < ul.len && ul.v[e].id && !strcmp(ul.v[e].id, sel)) e++;
+                if ((int)e * line_h - scroll_y > win_h - bar_h) scroll_y = (int)e * line_h - (win_h - bar_h);
+                if ((int)i * line_h < scroll_y) scroll_y = (int)i * line_h;
+                to_sel = false;
+            }
+            to_sel = false;
             int max_scroll = (int)ul.len * line_h - (win_h - bar_h);
             if (max_scroll < 0) max_scroll = 0;
             if (scroll_y > max_scroll) { scroll_y = max_scroll; full_redraw = true; }
@@ -4043,7 +4139,13 @@ static int cmd_show(bool by_group) {
                 pthread_mutex_unlock(&sh.mu);
                 break;
             case ButtonPress:
-                if (ev.xbutton.button == 4)      { scroll_y -= line_h * 3; need_redraw = full_redraw = true; }
+                if (ev.xbutton.button == 1 && by_group && ev.xbutton.y >= bar_h) {
+                    size_t i = (size_t)(ev.xbutton.y - bar_h + scroll_y) / (size_t)line_h;
+                    const char *id = i < prev_ul.len && prev_ul.v[i].id ? prev_ul.v[i].id : "";
+                    snprintf(sel, sizeof(sel), "%s", strcmp(id, sel) ? id : ""); /* a second click closes it */
+                    need_redraw = full_redraw = true;
+                }
+                else if (ev.xbutton.button == 4) { scroll_y -= line_h * 3; need_redraw = full_redraw = true; }
                 else if (ev.xbutton.button == 5) { scroll_y += line_h * 3; need_redraw = full_redraw = true; }
                 else if (ev.xbutton.button == 6) { scroll_x -= 40; need_redraw = full_redraw = true; }
                 else if (ev.xbutton.button == 7) { scroll_x += 40; need_redraw = full_redraw = true; }
@@ -4052,6 +4154,21 @@ static int cmd_show(bool by_group) {
                 KeySym ks = XLookupKeysym(&ev.xkey, 0);
                 if (ks == XK_Escape || ks == XK_q || ks == XK_Q) running = false;
                 else if (ks == XK_a || ks == XK_A) { by_group = !by_group; scroll_y = scroll_x = 0; need_redraw = full_redraw = bar_dirty = true; }
+                else if (by_group && (ks == XK_n || ks == XK_p)) { /* the agent after the selected one, or before it */
+                    const char *before = "", *want = NULL;
+                    bool past = !*sel;
+                    for (size_t i = 0; i < prev_ul.len && !want; i++) {
+                        const char *id = prev_ul.v[i].id;
+                        if (!id || !strcmp(id, before)) continue;
+                        bool is_sel = !strcmp(id, sel);
+                        if (ks == XK_n && past) want = id;
+                        if (ks == XK_p && is_sel && *before) want = before;
+                        past = past || is_sel;
+                        before = id;
+                    }
+                    if (want) snprintf(sel, sizeof(sel), "%s", want);
+                    to_sel = need_redraw = full_redraw = true;
+                }
                 else if (by_group && (ks == XK_r || ks == XK_R)) { all_groups = !all_groups; need_redraw = full_redraw = bar_dirty = true; }
                 else if (ks == XK_r || ks == XK_R) { show_ran = !show_ran; need_redraw = full_redraw = bar_dirty = true; }
                 else if (ks == XK_c || ks == XK_C) { compact_cols = !compact_cols; need_redraw = full_redraw = bar_dirty = true; }
@@ -4096,10 +4213,10 @@ static int cmd_show(bool by_group) {
 
 #else
 
-static int cmd_show(bool by_group) {
+static int cmd_show(bool by_group, const char *geometry) {
     const char *disp = getenv("DISPLAY");
     if (!disp || !*disp) die(2, "show needs a display: DISPLAY is unset");
-    (void)by_group;
+    (void)by_group; (void)geometry;
     die(1, "built with AGENT_BOARD_NO_X11; rebuild with libX11 to use show");
     return 1;
 }
@@ -4109,7 +4226,17 @@ static int cmd_show(bool by_group) {
 /* ---- Internal selftest (used by tools/test-agent-board.sh) ---- */
 
 static int cmd_selftest(int argc, char **argv) {
-    if (argc < 1) die(2, "selftest needs cells, queue or icon");
+    if (argc < 1) die(2, "selftest needs cells, queue, icon or groups");
+    if (!strcmp(argv[0], "groups")) {
+        if (argc < 3) die(2, "selftest groups needs ID WIDTH");
+        double t = now_sec();
+        BoardData bd = build_rows(t, NULL, NULL, NULL);
+        TableLines tl = build_group_lines(&bd, t, false, argv[1], atoi(argv[2]));
+        for (size_t i = 0; i < tl.len; i++) puts(tl.v[i].text);
+        tl_free(&tl);
+        board_data_free(&bd);
+        return 0;
+    }
     if (!strcmp(argv[0], "cells")) {
         char b1[64], b2[64], b3[64], b4[64], s1[64], s2[64], s3[64];
         Cell c1 = cell_for(1000.0, false, 0.0);
@@ -4242,7 +4369,13 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "who") || !strcmp(argv[1], "groups") || !strcmp(argv[1], "show")) {
         int n = 0;
         char **rest = argv + 2;
+        const char *geometry = NULL;
         for (int i = 2; i < argc; i++) {
+            if (!strcmp(argv[i], "--geometry") && !strcmp(argv[1], "show")) {
+                if (++i >= argc) die(2, "--geometry needs WxH+X+Y");
+                geometry = argv[i];
+                continue;
+            }
             if (strcmp(argv[i], "--team")) { rest[n++] = argv[i]; continue; }
             if (++i >= argc) die(2, "--team needs a file");
             free(g_cfg.team);
@@ -4252,11 +4385,11 @@ int main(int argc, char **argv) {
         const char *word = !strcmp(argv[1], "show") ? "groups" : "--all";
         if (n > 1 || (n && strcmp(rest[0], word)))
             die(2, "%s takes %s or nothing, not '%s'", argv[1], word, rest[n > 1 ? 1 : 0]);
-        if (!strcmp(argv[1], "show")) return cmd_show(n == 1);
+        if (!strcmp(argv[1], "show")) return cmd_show(n == 1, geometry);
         double t = now_sec();
         PollSet ps = poll_all();
         BoardData bd = build_rows(t, NULL, NULL, &ps);
-        TableLines tl = build_group_lines(&bd, t, n == 1);
+        TableLines tl = build_group_lines(&bd, t, n == 1, "", 0);
         for (size_t i = 0; i < tl.len; i++) puts(tl.v[i].text);
         if (bd.note && *bd.note) puts(bd.note);
         int rc = bd.team.len ? 0 : 2;
