@@ -2022,6 +2022,38 @@ case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a
     wait
     check "gate: near the line, two builds start LOCK_ADMIT_GAP (3 s) apart" \
         "[ -s '$T/n1' ] && [ -s '$T/n2' ] && awk -v a=\"\$(cat '$T/n1')\" -v b=\"\$(cat '$T/n2')\" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d >= 2.9) }'"
+    # an urgent request first in line for LOCK_URGENT_AFTER has twice the limit: 8 running, its 1, 12 for it and 6 for others
+    printf 'procs_running 9\n' > "$T/stat"
+    check "gate: status says the urgent request's own limit" \
+        "seen status '^ +an urgent one that has been first in line for 5 min \(LOCK_URGENT_AFTER\) starts within 12 \(LOCK_URGENT_RUNNABLE_MAX\)'"
+    out=$(LOCK_URGENT_RUNNABLE_MAX=5 lk build true 2>&1); rc=$?
+    check "gate: LOCK_URGENT_RUNNABLE_MAX=5 under the 6 of the others is refused, both said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_URGENT_RUNNABLE_MAX='5' is not a whole number of running processes from LOCK_RUNNABLE_MAX (6)\" <<< \"\$out\""
+    date +%s.%N > "$T/uat"
+    LOCK_URGENT_AFTER=0 LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build off" lk build sh -c "$(stamp u0)" &
+    wait_for "in_line 'coordinator-build off'"
+    LOCK_URGENT_AFTER=0.05 LOCK_PRIORITY=high LOCK_LABEL="a high one" lk build sh -c "$(stamp h1)" &
+    sleep 5
+    check "gate: past the limit, LOCK_URGENT_AFTER=0: the urgent one waits as the others do" "[ ! -e '$T/u0' ]"
+    printf 'procs_running 2\n' > "$T/stat"
+    wait_for "[ -s '$T/u0' ] && [ -s '$T/h1' ]"; wait
+    printf 'procs_running 9\n' > "$T/stat"; rm -f "$T/h1"
+    date +%s.%N > "$T/uat"
+    LOCK_URGENT_AFTER=0.05 LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build first" lk build sh -c "$(stamp u1)" &
+    LOCK_URGENT_AFTER=0.05 LOCK_PRIORITY=high LOCK_LABEL="a high one" lk build sh -c "$(stamp h1)" &
+    wait_for "[ -s '$T/u1' ]"
+    check "gate: an urgent one starts once it was first for LOCK_URGENT_AFTER (3 s), not before" \
+        "awk -v a=\"\$(cat '$T/uat')\" -v b=\"\$(cat '$T/u1')\" 'BEGIN { exit !(b - a >= 3) }'"
+    printf 'procs_running 13\n' > "$T/stat" # 12 and its 1 pass 12
+    LOCK_URGENT_AFTER=0.05 LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build past it" lk build sh -c "$(stamp u2)" &
+    wait_for "in_line 'coordinator-build past it'"
+    sleep 5
+    check "gate: past its own limit too, the urgent one waits" "[ ! -e '$T/u2' ]"
+    check "gate: a high one waits however long" "[ ! -e '$T/h1' ]"
+    printf 'procs_running 2\n' > "$T/stat"
+    wait_for "[ -s '$T/u2' ] && [ -s '$T/h1' ]"
+    check "gate: and both start once few run" "[ -s '$T/u2' ] && [ -s '$T/h1' ]"
+    wait
     printf 'procs_running 99\n' > "$T/stat"
     out=$(LOCK_RUNNABLE_MAX=0 lk build echo ran 2>&1)
     check "gate: LOCK_RUNNABLE_MAX=0 turns it off: 98 running, the build runs at once ($out)" "[ \"\$out\" = ran ]"
