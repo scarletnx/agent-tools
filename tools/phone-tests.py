@@ -75,6 +75,8 @@ class Tree:
         self.src = os.path.realpath(m[1]) if m else ''
         m = re.search(r'^XSPE_SEARCH_CACHE:[A-Z]+=(.*)$', cache, re.M)
         self.search = m[1] if m else ''
+        m = re.search(r'^CMAKE_MAKE_PROGRAM:[A-Z]+=(.*)$', cache, re.M)
+        self.ninja = m[1] if m else 'ninja'
 
     def commit(self):
         r = subprocess.run(['git', '-C', self.src, 'rev-parse', 'HEAD'], capture_output=True, text=True)
@@ -233,7 +235,10 @@ def cmd_ctil(a):
     if a.make:
         cmd, label = ['cmake', '--build', tree.build, '--target', 'ctil'], os.environ.get('LOCK_LABEL', 'phone-tests')
         env = dict(os.environ, LOCK_LABEL=label + ': ctil')
-        dry = subprocess.run(cmd + ['--', '-n'], capture_output=True, text=True)
+        # is it up to date? With build.ninja by its whole path ninja does not take it for a target of its own: else its
+        # dry run ends at "Re-running CMake", which the globs of xspe's files ask for each time
+        dry = subprocess.run([tree.ninja, '-C', tree.build, '-f', os.path.join(tree.build, 'build.ninja'), '-n', 'ctil'],
+                             capture_output=True, text=True)
         if 'no work to do' not in dry.stdout:
             r = subprocess.run([a.make, 'build'] + cmd, env=env)
             if r.returncode != 0:
