@@ -30,7 +30,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 
 ## The machine
 
-- `tools/agent-board show | lines | note queued|open|done --id ID ... [--host H] | run --id ID ... -- CMD` (C11 over Xlib;
+- `tools/agent-board show [groups] | groups [--all] | who [TEXT] | lines | note queued|open|done --id ID ... [--host H] |
+  run --id ID ... -- CMD` (C11 over Xlib;
   `make -C tools` builds it, `NO_X11=1` without the window, as the CI does; the window's icon is
   `tools/icons/wimsy-aogo.svg`, CC-BY-NC-SA-4.0, drawn in when rsvg-convert, magick and xxd are on PATH) every
   agent's job in one small window, so the person at the machine can tell whose window is on their screen, what each
@@ -59,6 +60,22 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   machine that answers nothing is said under the tables. Its rows are the runs runners note on the board
   (`$XDG_STATE_HOME/agent-board/board.jsonl`, `AGENT_BOARD_FILE`) and every holder and waiter of `lock.sh status`,
   joined by label. `lines` prints the same tables. Gate test `tools/test-agent-board.sh`.
+  - **Who is who:** the team is a table in a Markdown file that its agents keep by hand, one row each, with the columns
+    `Group`, `Role` (`LEADER, ...` leads the group), `Id`, `Works on`, one whose name ends in `files`, and `Label` (may
+    be missing). A row with no group is of the one above it; one that does not parse is named with its line. The file is
+    `--team FILE`, `AGENT_BOARD_TEAM`, else `team.md` beside the board file (a link to it does).
+  - `who [TEXT]` prints one line an agent: id, group, state, role, work, files. TEXT is any text of the row; one with a
+    `/` or a `.` is a file too, and a folder above it, a glob, `a{b,c}` or its bare name in the files column has it
+    (`agent-board who src/rec/gen.lisp`). Exit 1 when nobody has it, 2 with no team file. The state is not what the agent
+    says: its session log (`agent-ID.jsonl` under `AGENT_BOARD_SESSIONS`, else `sessions` beside the board file, else
+    `$CLAUDE_CONFIG_DIR/projects`) grew in the last 5 min (`works`), or how long ago (`quiet 41m`, `gone 14h00m` past
+    12 h, `-` with no log).
+  - `groups`, and in the window `show groups` or the key `a`: each group with its counts, its leader first, each agent with
+    its state and work, and under it its running and waiting jobs with their place in the lock's line (`waits` in place of
+    `quiet` for one with a job). A job is the agent's whose id is its `AGENT_ID` (in the environment of `lock.sh`, `note`
+    or `run`), else the one whose `Label` name (several, parted by commas) begins its label or owner, the longest name
+    first; two agents with the same name, or none: it stands under `NOBODY'S`. A group with nobody at work and no job
+    is one line; `--all`, or the key `r`, opens it.
 - `tools/lock.py` (unified cross-platform Python entrypoint; `tools/lock.sh` remains backward-compatible and transparently delegates offload-safe `lock.sh build` commands to `lock.py`'s smart LAN auto-spill router — opt out with `LOCK_LOCAL=1`, `LOCK_NO_AUTO_SPILL=1`, `LOCK_REMOTE=local`, `--local`, or `XSPE_ACCEPT=ON` — in addition to delegating non-Linux OSes, `LOCK_ENGINE=python`, `play`, `route`, `--host`, `--remote`, `--spillover`, and `shared-test.py` subcommands):
   - **Default smart auto-placement, remote busy awareness & automatic pull-back (`LOCK_REMOTE_PULLBACK_AFTER`, default `120` s, `0` off)**: probes `local` + LAN hosts (`devola`, `popola`, `zero`, plus `poco` for pure-Lisp `ctil --eval`) in parallel over multiplexed SSH `ControlMaster` (~30–150 ms live real-time load), checks both remote `offload.lock` and local `$CLAUDE_LOCK_DIR/remote-active/<host>` leases (penalizing any already-busy remote host to `score = 0.0` so fast jobs spread across free hosts instead of piling behind a long remote sweep), scores free compute (`max(0, cap - load1) * speed`; `local` drops to `0` when blocked by a measure, watched game, full/queued slots, or saturated CPU gate), gracefully falls back to local on remote infrastructure failure (`rc` 3/127/255), and automatically pulls an auto-spilled remote run back to `local` (cleanly terminating the remote process group) if it runs past `LOCK_REMOTE_PULLBACK_AFTER` and the main PC becomes free/faster. Local-only commands (`XSPE_ACCEPT=ON`, `/tmp/` or `.gemini/` scratch paths, `adb`, `perf`, `DISPLAY=`, standalone local artifact builds) stay local automatically. Pin explicitly with `--local` (`LOCK_LOCAL=1`), `--host HOST`, or `--remote[=HOST]`; inspect live decisions with `lock.py route [CMD...]`; `requeue` accepts either a label substring or a numeric lock/command PID directly.
   - **Automatic measure-starvation / underutilized-holder requeue (`LOCK_MEASURE_REQUEUE_AFTER`, default `90` s, `0` off; `LOCK_MEASURE_REQUEUE_QUEUE`, default `2`; `LOCK_MEASURE_REQUEUE_UTIL`, default `60`%; `LOCK_PATIENCE`, default `5` min)**: in both `lock.sh` and `lock.py`, when an exclusive `measure` / `gpu-measure` waits past `LOCK_MEASURE_REQUEUE_AFTER` behind shared build holders AND either `>= LOCK_MEASURE_REQUEUE_QUEUE` builds yield behind it OR total CPUs busy stay under `LOCK_MEASURE_REQUEUE_UTIL%` of `NCPU`, eligible shared holders (never `urgent`, watched game, or one already requeued twice) are automatically requeued so the measurement finishes fast and unblocks the queue while caches keep completed work; if still kept out by un-preemptible holders past `LOCK_PATIENCE` (default 5 min), the waiting measurement defers so queued builds proceed.
