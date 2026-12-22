@@ -458,6 +458,43 @@ ok('override_cmake_define replaces existing define', ov == ['-DXSPE_CTIL_WORKERS
 ov2 = st.override_cmake_define(['-DFOO=1'], 'XSPE_CTIL_WORKERS', '2')
 ok('override_cmake_define appends missing define', ov2 == ['-DFOO=1', '-DXSPE_CTIL_WORKERS=2'])
 
+# a kept tree takes the commit's own default of what is built, a host's own setting still wins (real cmake)
+class H: repo = src = build = '/x'; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
+script = st.prepare_script(H, 'a' * 40, 'ps2')
+ok('prepare_script forgets the kept build options, quoted, before the settings',
+   " -U 'XSPE_BUILD_*' -DXSPE_MACHINE=ps2 -DXSPE_ENABLE_TESTING=ON -DXSPE_BUILD_B=OFF" in script)
+cmake = next((c for c in ('/usr/bin/cmake', '/usr/local/bin/cmake') if os.access(c, os.X_OK)), None)
+if cmake is None:
+    print('skip  no real cmake here: the kept option default is not tried')
+else:
+    ot = os.path.join(tmp, 'options'); os.makedirs(ot)
+    def conf(default, args):
+        with open(ot + '/CMakeLists.txt', 'w') as f:
+            f.write('cmake_minimum_required(VERSION 3.28)\nproject(t NONE)\n'
+                    'option(XSPE_BUILD_A "a" %s)\noption(XSPE_BUILD_B "b" %s)\n'
+                    'message(STATUS "A=${XSPE_BUILD_A} B=${XSPE_BUILD_B} M=${XSPE_MACHINE}")\n' % (default, default))
+        r = subprocess.run([cmake, '-S', ot, '-B', ot + '/b', *args], capture_output=True, text=True)
+        return next((l[3:] for l in r.stdout.splitlines() if l.startswith('-- A=')), r.stdout + r.stderr)
+    args = [a for a in st.cmake_args_for('ps2') if a not in ('-G', 'Ninja')] + ['-DXSPE_BUILD_B=OFF']
+    first, second = conf('OFF', args), conf('ON', args)
+    ok('a kept tree takes a changed default, not a changed host setting',
+       (first, second) == ('A=OFF B=OFF M=ps2', 'A=ON B=OFF M=ps2'))
+
+# the copy to another machine leaves out build folders, never a source file named like one (real rsync)
+if shutil.which('rsync') is None:
+    print('skip  no rsync here: what the copy leaves out is not tried')
+else:
+    sa, sb = os.path.join(tmp, 'sync-a'), os.path.join(tmp, 'sync-b')
+    for rel in ('docs/build-models.md', 'src/out', 'build/x.c', 'build-ps2/x.c', 'sub/build-1/x.c', 'out/x.c', 'src/x.o',
+                '.cache/x', 'src/x.c'):
+        os.makedirs(os.path.dirname(os.path.join(sa, rel)), exist_ok=True)
+        open(os.path.join(sa, rel), 'w').close()
+    subprocess.run(['rsync', '-a', *(x for pat in st.SYNC_EXCLUDES for x in ('--exclude', pat)), sa + '/', sb + '/'],
+                   check=True)
+    got = sorted(os.path.relpath(os.path.join(r, f), sb) for r, _, fs in os.walk(sb) for f in fs)
+    ok('the source copy keeps docs/build-models.md and leaves out build folders',
+       got == ['docs/build-models.md', 'src/out', 'src/x.c'])
+
 # safe_cache_relpath strict validation
 h64 = 'a' * 64
 ok('safe_cache_relpath accepts valid ccache/ctil/search keys',
