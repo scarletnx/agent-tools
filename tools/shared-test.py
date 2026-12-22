@@ -3351,6 +3351,22 @@ def cmd_poco_ctil(argv):
     return r.returncode
 
 
+def full_sha(allh, rev):
+    """the whole id of the commit REV, from this machine's clone, fetched when it does not have it: another machine's git
+    fetches no shortened one, and said so only after the wait for its lock"""
+    repo = next((v.get('repo') for v in allh.values() if not v.get('ssh') and not v.get('adb')), '') or '.'
+    for fetch in (False, True):
+        if fetch:
+            subprocess.run(['git', '-C', repo, 'fetch', '-q', 'origin'], stdin=subprocess.DEVNULL, capture_output=True,
+                           env=dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='/bin/false'))
+        r = subprocess.run(['git', '-C', repo, 'rev-parse', '-q', '--verify', rev + '^{commit}'], capture_output=True, text=True)
+        if r.returncode == 0:
+            return r.stdout.strip()
+    if re.match(r'^[0-9a-f]{40}$', rev):
+        return rev  # the other machine's clone may have it
+    raise Refused('--sha %s is no commit of %s, fetched' % (rev, repo))
+
+
 def cmd_build(argv):
     ap = argparse.ArgumentParser(prog='shared-test.py build',
                                  description='Offload an xspe cmake/ninja/ctest or ctil command to a remote host with LAN cache')
@@ -3413,6 +3429,8 @@ def cmd_build(argv):
 
     # Resolve source mode (--sha vs --src)
     src_dir = None
+    if a.sha:
+        a.sha = full_sha(allh, a.sha)
     if not a.sha:
         if a.src:
             src_dir = os.path.abspath(a.src)
@@ -3455,7 +3473,9 @@ def cmd_build(argv):
 
     work_dir = os.path.dirname(hcfg['repo'].rstrip('/'))
     remote_src = os.path.join(work_dir, 'offload-src-sha' if a.sha else 'offload-src')
-    remote_build = os.path.join(work_dir, 'offload-build-' + a.machine.replace('/', '-'))
+    # a build tree reads the source folder that it was configured with: one for each of the two (2026-12-22: one for both
+    # built the other folder's sources, with exit 0 and no word)
+    remote_build = os.path.join(work_dir, ('offload-build-sha-' if a.sha else 'offload-build-') + a.machine.replace('/', '-'))
     remote_lock = os.path.join(work_dir, 'offload.lock')
     rdefs = extract_cmake_defines(hcfg.get('configure', []))
     remote_search_cache = rdefs.get('XSPE_SEARCH_CACHE') or os.path.join(work_dir, 'cache', 'search')
@@ -3497,6 +3517,35 @@ def cmd_build(argv):
 def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build, remote_lock,
                     remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
                     search_budget_mb, user_cmd, what_desc, t_all, sig_caught=None):
+    # the lock of that machine's folders for as long as this run lives, taken before a file is copied there: a second run
+    # changed the sources under the first one's build. Its holder ends with its line
+    hold = subprocess.Popen(['ssh', *SSH_FAST_OPTS, hcfg['ssh'], 'sh -s'], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    let_hold_go = hold_line(hold, tied('''mkdir -p %s; exec 9>>%s
+if command -v flock >/dev/null 2>&1; then
+  flock -n 9 || { echo "== waiting for offload lock on %s" >&2; flock 9; }
+else
+  python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"
+fi
+echo @@LOCKED
+while :; do sleep 3600; done''' % (shlex.quote(work_dir), shlex.quote(remote_lock), host_name)).encode())
+    try:
+        if hold.stdout.readline().strip() != b'@@LOCKED':
+            raise HostError('%s: no lock on %s there' % (host_name, remote_lock))
+        return _cmd_build_locked(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build,
+                                 remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
+                                 search_budget_mb, user_cmd, what_desc, t_all, sig_caught)
+    finally:
+        let_hold_go()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            hold.wait(10)
+        hold.kill()
+        hold.wait()
+        hold.stdout.close()
+
+
+def _cmd_build_locked(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_src, remote_build,
+                      remote_search_cache, remote_ctil_cache, build_jobs, ctil_workers, ctest_jobs, remote_only,
+                      search_budget_mb, user_cmd, what_desc, t_all, sig_caught=None):
     # Step 1: Sync source (or checkout SHA) uncompressed
     t_sync = time.time()
     if src_dir:
@@ -3571,19 +3620,12 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                 'set -u',
                 'PGFILE=%s' % q(pgfile),
                 'ps -o pgid= -p $$ > "$PGFILE"',
-                'WORK=%s SRC=%s BUILD=%s LOCK=%s' % (q(work_dir), q(remote_src), q(remote_build), q(remote_lock)),
+                'WORK=%s SRC=%s BUILD=%s' % (q(work_dir), q(remote_src), q(remote_build)),
                 'export WORK SRC BUILD',
                 'mkdir -p "$WORK" "$WORK/cache/ccache-meta" %s %s' % (q(remote_search_cache), q(remote_ctil_cache)),
                 'RSOCK=%s' % q(rsock),
                 'cleanup() { [ -n "$RSOCK" ] && rm -f "$RSOCK"; rm -f "$PGFILE"; }',
                 'trap cleanup EXIT',
-                # Per-host exclusive offload lock (flock on Linux, portable fcntl.flock on FreeBSD)
-                'exec 9>>"$LOCK"',
-                'if command -v flock >/dev/null 2>&1; then',
-                '  flock -n 9 || { echo "== waiting for offload lock on %s ($LOCK)" >&2; flock 9; }' % host_name,
-                'else',
-                '  python3 -c "import fcntl; fcntl.flock(9, fcntl.LOCK_EX)"',
-                'fi',
             ]
             if a.sha:
                 lines += [
@@ -3617,7 +3659,16 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                 lines.append('python3 -c %s pull %s search %s %g %g 8 || true' % (
                     q(_REMOTE_HTTP_SYNC_PY), q(http_url), q(remote_search_cache), search_budget_mb, a.min_free_mb))
 
-            lines.append('RC=0')
+            lines += [
+                'RC=0',
+                # a tree of another source folder: its cache goes, it is configured again; without a configure it is refused
+                'H=$(sed -n "s/^CMAKE_HOME_DIRECTORY:INTERNAL=//p" "$BUILD/CMakeCache.txt" 2>/dev/null)',
+                'if [ -n "$H" ] && [ "$(cd "$H" 2>/dev/null && pwd -P)" != "$(cd "$SRC" && pwd -P)" ]; then',
+                '  echo "== $BUILD was configured for $H, not $SRC%s"' % (
+                    ': refused with --no-configure" >&2; exit 1; : "' if a.no_configure else ': configured again'),
+                '  rm -rf "$BUILD/CMakeCache.txt" "$BUILD/CMakeFiles" "$BUILD/build.ninja" "$BUILD/.offload-cfg.sha256"',
+                'fi',
+            ]
             if not a.no_configure:
                 args_str = ' '.join(q(x) for x in cfg_args)
                 lines += [
@@ -3663,6 +3714,9 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                 lines.append('python3 -c %s push %s ctil %s 0 %g 8 || true' % (
                     q(_REMOTE_HTTP_SYNC_PY), q(http_url), q(remote_ctil_cache), a.min_free_mb))
 
+            lines.append('echo "== built from %s"' % (
+                '$SRC at $(git -C "$SRC" rev-parse HEAD)' if a.sha else '$SRC, the files of %s as they were copied' % (
+                    re.sub(r'[^A-Za-z0-9./_+@-]', '?', src_dir))))
             lines.append('exit "$RC"')
             rscript = script('\n'.join(lines))
             p = subprocess.Popen(ssh_cmd, stdin=subprocess.PIPE)

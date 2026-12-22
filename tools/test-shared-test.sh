@@ -834,6 +834,9 @@ case "$*" in
       *"offload_busy"*)
         printf 'os Linux\nncpu 4\nmem_mb 4096\nfree_mb 10000\nload 0.1\nrun 0\nhas_rsync 0\nhas_crsh 0\nhas_ccache 0\noffload_busy 0\n'
         exit 0 ;;
+      *"echo @@LOCKED"*)
+        echo @@LOCKED; sleep 30
+        exit 0 ;;
       *)
         sleep 30
         exit 0 ;;
@@ -849,7 +852,7 @@ cat > "$T/hosts-sig.json" <<'EOS'
            "fakebox": {"ssh": "fakebox", "repo": "/tmp/fb/repo", "build": "/tmp/fb/build", "lanes": 2}}}
 EOS
 PATH="$T/fakebin:$PATH" CLAUDE_LOCK_DIR="$T/locks-sig" \
-    python3 -I "$TOOLS/shared-test.py" build --host fakebox --hosts-file "$T/hosts-sig.json" --sha deadbeef --no-cache --cmd "sleep 30" > "$T/sigb.out" 2>&1 &
+    python3 -I "$TOOLS/shared-test.py" build --host fakebox --hosts-file "$T/hosts-sig.json" --sha deadbeefdeadbeefdeadbeefdeadbeefdeadbeef --no-cache --cmd "sleep 30" > "$T/sigb.out" 2>&1 &
 sig_pid=$!
 for _i in $(seq 1 60); do
     grep -q "shared-build-$sig_pid-fakebox" "$AGENT_BOARD_FILE" 2>/dev/null && break
@@ -871,5 +874,37 @@ assert not left, ("leftover leases", left)
 print("ok")
 ' "$AGENT_BOARD_FILE" "shared-build-$sig_pid-fakebox" "$T/locks-sig" "$sig_pid" 2>&1) rc=$?
 check "SIGTERM to shared-test.py build writes board done (rc=143) and cleans remote-active lease" '[ $rc = 0 ] && has "ok" "$out"'
+
+# `build` with real folders, "the other machine" being this one behind a stub ssh: what is built is what was asked for
+W=$T/bw; mkdir -p "$W/bin" "$W/work" "$W/a" "$W/b"
+printf '#!/bin/bash\nwhile [ "$1" = -o ] || [ "$1" = -R ]; do shift 2; done; shift\n[ "$*" != "sh -s" ] || exec setsid sh -s\nexec sh -c "$*"\n' > "$W/bin/ssh"
+cat > "$W/bin/cmake" <<'S'
+#!/bin/bash
+while [ $# -gt 0 ]; do [ "$1" = -S ] && S=$2; [ "$1" = -B ] && B=$2; shift; done
+mkdir -p "$B"; echo "CMAKE_HOME_DIRECTORY:INTERNAL=$S" > "$B/CMakeCache.txt"; touch "$B/build.ninja"
+S
+cat > "$W/bin/ninja" <<'S'
+#!/bin/bash
+[ "$1" = -C ]; S=$(sed -n 's/^CMAKE_HOME_DIRECTORY:INTERNAL=//p' "$2/CMakeCache.txt")
+if [ -e "$W_HOLD" ]; then touch "$W_HOLD.on"; for i in $(seq 600); do [ -e "$W_HOLD" ] || break; sleep 0.05; done; fi
+echo "built $(cat "$S/what")"
+S
+chmod +x "$W/bin/"*
+echo commit > "$W/a/what"; git -C "$W/a" init -q; git -C "$W/a" add -A; git -C "$W/a" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c
+C=$(git -C "$W/a" rev-parse HEAD); git clone -q "$W/a" "$W/work/repo"; echo edited > "$W/a/what"; echo other > "$W/b/what"
+echo "{\"archive\": \"$W/ar\", \"hosts\": {\"ws\": {\"repo\": \"$W/a\"}, \"far\": {\"ssh\": \"far\", \"repo\": \"$W/work/repo\"}}}" > "$W/hosts.json"
+bld() { PATH="$W/bin:$PATH" W_HOLD=$W/hold CLAUDE_LOCK_DIR=$W/locks python3 -I "$TOOLS/shared-test.py" build --host far --hosts-file "$W/hosts.json" --no-cache --target x "$@" 2>&1; }
+out=$(bld --src "$W/a"; bld --sha "${C:0:9}"; bld --src "$W/a"); rc=$?
+check "build: --src, --sha (a short id) and --src again each build their own sources" '[ $rc = 0 ] && [ "$(grep "^built" <<<"$out" | tr "\n" " ")" = "built edited built commit built edited " ]'
+check "build: ... and say what they built" 'has "== built from $W/work/offload-src-sha at $C" "$out" && has "== built from $W/work/offload-src, the files of $W/a" "$out"'
+sed -i "s#=.*offload-src\$#=$W/work/offload-src-sha#" "$W/work/offload-build-ps3/CMakeCache.txt"
+out=$(bld --src "$W/a"); rc=$?
+check "build: a tree of the other source folder is configured again, said" '[ $rc = 0 ] && has "configured again" "$out" && has "built edited" "$out"'
+touch "$W/hold"; bld --src "$W/a" > "$W/1.out" & p1=$!; for i in $(seq 200); do [ -e "$W/hold.on" ] && break; sleep 0.1; done
+bld --src "$W/b" > "$W/2.out" & p2=$!; sleep 3; now=$(cat "$W/work/offload-src/what"); rm "$W/hold"; wait $p1; wait $p2
+out=$(cat "$W/1.out" "$W/2.out")
+check "build: a second run copies nothing until the first has ended" '[ "$now" = edited ] && grep -q "^built edited" "$W/1.out" && grep -q "^built other" "$W/2.out"'
+out=$(bld --sha 0123456); rc=$?
+check "build: an id that is no commit is refused here, before the wait" '[ $rc = 2 ] && has "0123456 is no commit" "$out"'
 
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }
