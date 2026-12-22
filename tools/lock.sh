@@ -132,9 +132,10 @@
 # the jobs before and after, and goes back to the queue to run again with half its jobs (the caches keep the work). One
 # stop per LOCK_STALL_FOR of stall; a run past its window, a measurement and a timed GPU run are never stopped.
 # LOCK_PREEMPT_AFTER (minutes, default 5, 0 off): an urgent build with no slot that long sends one holder back to the
-# queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game, or
-# one requeued twice. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in place of /proc/loadavg and a CPU count in place of
-# getconf's (the gate test's)
+# queue (as lock.sh requeue): the lowest level, then the one that started last; never an urgent one, the watched game,
+# or one requeued twice. A request that is urgent by speedup alone sends only the youngest low or medium one back, whose
+# command has not run for LOCK_REQUEUE_RUN, as LOCK_REQUEUE_AGE says. LOCK_PROC_LOADAVG and LOCK_NCPU read a file in
+# place of /proc/loadavg and a CPU count in place of getconf's (the gate test's)
 # LOCK_MEASURE_REQUEUE_AFTER (seconds, default 90, 0 off), LOCK_MEASURE_REQUEUE_QUEUE (builds yielding, default 2, 0 off),
 # LOCK_MEASURE_REQUEUE_UTIL (percent of CPUs busy threshold, default 60, 0 off): while an exclusive measure or gpu-measure
 # waits past LOCK_MEASURE_REQUEUE_AFTER for shared holders to drain AND either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield
@@ -1251,7 +1252,10 @@ elastic_try() { # a slot past the computed count, on descriptor slotfd, when the
 # machine (P/../preempt.lock), and the next one by this request a full LOCK_PREEMPT_AFTER later; each is logged for status.
 # preempt_one young (DraVee, 2026-12-22): for an infra request or one that waited past LOCK_REQUEUE_AGE, only the youngest
 # low or medium holder whose command has run less than LOCK_REQUEUE_RUN and that had not waited until it aged.
-preempt_one() { # [young]
+# That is for a request that asked for urgent. One that is urgent by speedup alone (preempt_one sped) chooses as
+# preempt_one young does, since 2026-12-22: a speed-up had sent back a high run 7 minutes in, the last check before eight
+# pull requests landed.
+preempt_one() { # [young|sped]
     local pfd f p k l s state at n rest best= bk= ba= bl= blv= q c label m cw now=${EPOCHREALTIME/[.,]/} top=4
     [ -z "${1:-}" ] || top=3
     exec {pfd}> "$LOCKDIR/preempt.lock"
@@ -1281,7 +1285,7 @@ preempt_one() { # [young]
     if [ -n "$best" ]; then
         mys=$since0 now=${EPOCHREALTIME/[.,]/}
         local forwhat="'$(cat "$WHO/$$")' (urgent, no slot for $(span_us "$pwait"))"
-        if [ -n "${1:-}" ]; then
+        if [ "${1:-}" = young ]; then
             forwhat="'$(cat "$WHO/$$")' (${infra:+infra, }waiting for $(span_us "$asked0"))"
             echo "lock.sh: pid $best '$bl' ($blv, its command ran for $(span_us "$ba")) goes back to the queue for this request" >&2
         fi
@@ -1507,7 +1511,10 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
             fi
             if [ "$mine" = 4 ] && [ -z "$nopre" ] && [ "$preempt" -gt 0 ] && [ -z "$end" ] && io_room; then
                 [ -n "$pwait" ] || pwait=$slot_at
-                if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then preempt_one; pwait=${EPOCHREALTIME/[.,]/}; fi
+                if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then
+                    if [ "$level0" = urgent ]; then preempt_one; else preempt_one sped; fi
+                    pwait=${EPOCHREALTIME/[.,]/}
+                fi
             fi
         fi
         if [ -n "$end" ] && [ "$SECONDS" -ge "$end" ]; then rm -f "$P/$$.slot"; smarked=; return 1; fi
@@ -2100,7 +2107,7 @@ show_preempt() { # the preemptions of the last hour, from their log, and the rul
     local at vp vl ran vlab ulab now line=
     now=${EPOCHREALTIME/[.,]/}
     if [ "$preempt" = 0 ]; then echo "preemption: off here (LOCK_PREEMPT_AFTER=0)"
-    else echo "preemption: an urgent request with no build slot for $preempt_min min (LOCK_PREEMPT_AFTER) sends one holder back to the queue"; fi
+    else echo "preemption: an urgent request with no build slot for $preempt_min min (LOCK_PREEMPT_AFTER) sends one holder back to the queue; one that a speedup made urgent only a low or medium one that has just begun (LOCK_REQUEUE_RUN)"; fi
     [ -s "$PREEMPTS" ] || return 0
     while IFS=$'\t' read -r at vp vl ran vlab ulab; do
         [ $((now - at)) -lt 3600000000 ] || continue
