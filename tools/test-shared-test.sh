@@ -395,6 +395,46 @@ touch "$F/release-p2"
 wait $pa; wait $pb
 mv "$T/hosts2.keep" "$T/hosts2.json"
 
+# one slot: the short run that came later goes first
+sed 's/"slots": 2/"slots": 1/' "$T/hosts2.json" > "$T/hosts1.json"
+(cd "$T/wa" && SHARED_TEST_HOSTS=$T/hosts1.json FAKE_HOLD=line1 exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
+wait_for "$F/holding" "line1 " 1
+rm -f "$T/b.out" "$T/c.out"
+(cd "$T/wb" && SHARED_TEST_HOSTS=$T/hosts1.json exec $ST HEAD good1 good2 freq1) > "$T/b.out" 2>&1 & pb=$!
+wait_for "$T/b.out" "waiting, 1st in line" 1
+(cd "$T/wc" && SHARED_TEST_HOSTS=$T/hosts1.json exec $ST HEAD good1) > "$T/c.out" 2>&1 & pc=$!
+wait_for "$T/c.out" "waiting, 1st in line" 1
+out=$(cat "$T/c.out")
+check "a run of less work goes before one that came first" 'has "waiting, 1st in line" "$out"'
+touch "$F/release-line1"
+wait $pa; wait $pc; rc=$?; wait $pb
+out=$(cat "$T/c.out"; cat "$T/b.out")
+check "... and both end" '[ $rc = 0 ] && has "slot 1 taken after" "$out"'
+
+# a run whose hosts have no room gives its slot to the line, and runs when one frees
+cat > "$T/full-lock.sh" <<'J'
+#!/bin/sh
+if [ -e "${0%/*}/room-full" ] && [ "${PWD##*/}" = wa ]; then echo "lock: builds 8/8 +1"; else exec "${0%/*}/fake/lock.sh" "$@"; fi
+J
+chmod +x "$T/full-lock.sh"
+python3 - "$T/hosts1.json" "$T/hosts-y.json" "$T/full-lock.sh" <<'J'
+import json, sys
+d = json.load(open(sys.argv[1]))
+d['yield_after'] = 1
+d['hosts'] = {'ws': dict(d['hosts']['ws'], lock=sys.argv[3])}
+json.dump(d, open(sys.argv[2], 'w'))
+J
+touch "$T/room-full"
+rm -f "$T/a.out" "$T/c.out"
+(cd "$T/wa" && SHARED_TEST_HOSTS=$T/hosts-y.json exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
+wait_for "$T/a.out" "no room" 1
+(cd "$T/wc" && SHARED_TEST_HOSTS=$T/hosts-y.json exec $ST HEAD good2) > "$T/c.out" 2>&1 & pc=$!
+wait $pc; rc=$?
+rm "$T/room-full"
+wait $pa; ra=$?
+out=$(cat "$T/a.out")
+check "a run with no room for yield_after gives its slot to the line, takes one again and runs" '[ $rc = 0 ] && [ $ra = 0 ] && has "goes to the line" "$out" && has "1 pass" "$out"'
+
 python3 -c 'import fcntl, sys, time; f = open(sys.argv[1], "a"); fcntl.flock(f, fcntl.LOCK_EX); open(sys.argv[2], "w").close(); time.sleep(60)' "$T/archive2/.lock" "$T/oldheld" & pold=$!
 while [ ! -e "$T/oldheld" ]; do sleep 0.1; done
 out=$($ST HEAD good1 --no-wait 2>&1) rc=$?
@@ -541,6 +581,27 @@ times = {rel: os.lstat(os.path.join(far, rel)).st_mtime_ns for rel in listing(fa
 third = st.sync_source(sb, 'far', far)
 ok('the same tree again sends and touches nothing',
    third == {'sent': 0, 'deleted': 0} and times == {rel: os.lstat(os.path.join(far, rel)).st_mtime_ns for rel in times})
+os.unlink(far + '.sent')
+past_all = {rel: time.time() - 1000 for rel in listing(far)}
+for rel, t in past_all.items():
+    os.utime(os.path.join(far, rel), (t, t), follow_symlinks=False)
+fourth = st.sync_source(sb, 'far', far)
+ok('a copy with no record of a whole send gets every file once, newer than before',
+   fourth == {'sent': 8, 'deleted': 0} and os.path.exists(far + '.sent')
+   and os.stat(os.path.join(far, 'src/same.c')).st_mtime > time.time() - 500
+   and st.sync_source(sb, 'far', far) == {'sent': 0, 'deleted': 0})
+
+# the line: the least work first, nobody who waited LINE_AGE passed by a younger one
+now = 1e9
+order = sorted({'head': {'came': now - 5, 'head': True, 'est': 9000}, 'old': {'came': now - st.LINE_AGE, 'est': 8000},
+                'short': {'came': now - 10, 'est': 20}, 'long': {'came': now - 600, 'est': 900},
+                'older-tool': {'came': now - 700}}.items(), key=lambda kv: st.line_place(kv[1], kv[0], now))
+ok('the line: a run that gave its slot away, then the aged, then the least work',
+   [k for k, _ in order] == ['head', 'old', 'short', 'long', 'older-tool'])
+w = {'a_one': 30.0, 'a_two': 50.0, 'b': 7.0}
+ok('the estimate: past times, the default for the unknown, -R its timed matches, a build where no tree is there',
+   st.estimate(['a_one', 'new'], None, w, 10, True) == 40 and st.estimate(None, '^a_', w, 10, True) == 80
+   and st.estimate(['b'], None, w, 10, False) == 7 + st.BUILD_COST and st.estimate(None, None, w, 10, True) == st.RANGE_COST)
 put(far, 'src/same.c', 'SRC/same.c', mtime=same / 1e9)
 ok('a file changed over there, its size and time kept, is sent again',
    st.sync_source(sb, 'far', far) == {'sent': 1, 'deleted': 0} and open(os.path.join(far, 'src/same.c')).read() == 'src/same.c')
