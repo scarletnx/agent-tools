@@ -1460,10 +1460,17 @@ static LockJobs lock_jobs_fetch(double now) {
             char verb[16], how[64], level[16], label[4096], hms[16], until_hms[16];
             int pid = 0;
             if (match_lock_line(p, verb, how, sizeof(how), level, &pid, label, sizeof(label))) {
-                static const char sped[] = " (speed-up)"; /* status's own word after a sped-up job's label */
-                size_t lb = strlen(label), sl = sizeof(sped) - 1;
-                bool is_sped = lb > sl && !strcmp(label + lb - sl, sped);
-                if (is_sped) label[lb - sl] = '\0';
+                /* status's own word after a label says why it ranks as it does: it goes to the needs, for a board run
+                 * has the label without it */
+                static const char *const tags[][2] = {{" (speed-up)", "sped up"}, {" (infra)", "infra"},
+                    {" (final)", "final"}, {" (aged from low)", "aged from low"},
+                    {" (aged from medium)", "aged from medium"}, {" (aged from high)", "aged from high"}};
+                const char *tag = NULL;
+                size_t lb = strlen(label);
+                for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]) && !tag; i++) {
+                    size_t tl = strlen(tags[i][0]);
+                    if (lb > tl && !strcmp(label + lb - tl, tags[i][0])) { label[lb - tl] = '\0'; tag = tags[i][1]; }
+                }
                 LockJob *j = lock_jobs_find_or_add(&lj, label, map_verb_state(verb), level);
                 last_idx = (size_t)(j - lj.v);
                 bool seen = false;
@@ -1495,7 +1502,7 @@ static LockJobs lock_jobs_fetch(double now) {
                 else if (strncmp(section, "Build slots", 11) == 0)
                     need = "build slot";
                 sl_push_uniq(&j->needs, need);
-                if (is_sped) sl_push_uniq(&j->needs, "sped up");
+                if (tag) sl_push_uniq(&j->needs, tag);
                 if (!strcmp(verb, "HOLDS")) j->holds = true;
             } else if (last_idx != SIZE_MAX && match_runs_line(p, hms, &pid)) {
                 LockJob *j = &lj.v[last_idx];
