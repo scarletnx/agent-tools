@@ -61,6 +61,7 @@
 #define KEEP_S          (12 * 3600)
 #define TRIM_BYTES      (1 << 20)
 #define HERE_HOST       "this PC"
+#define NO_NAME         "an agent (no name)"
 #define WORKS_S         300 /* an agent whose session log grew this lately works */
 
 static const char *USAGE =
@@ -369,7 +370,7 @@ static void cfg_init(void) {
 
     const char *ea = getenv("AGENT_BOARD_AGENTS");
     const char *agents_src = (ea && *ea) ? ea :
-        "Aogo,Afugo,Asugo,Xuji,Gena,Asuto,AO55,AF52,AS55,XG47,GN40,OA62,DraVee,coordinator";
+        "Aogo,Afugo,Asugo,Xuji,Gena,Asuto,AO55,AO56,AF52,AS55,AS56,XG47,GN40,OA62,DraVee,coordinator";
     const char *p = agents_src;
     while (*p) {
         const char *c = strchr(p, ',');
@@ -1113,7 +1114,7 @@ static void agent_of(const char *owner, const char *label, char **out_who, char 
             return;
         }
     }
-    *out_who = xstrdup("an agent (no name)");
+    *out_who = xstrdup(NO_NAME);
     *out_what = xstrdup(label);
 }
 
@@ -2463,7 +2464,7 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
                 row.cells[3] = cell_str("-");
                 row.cells[4] = cell_str(pids);
                 row.cells[5] = cell_str(hp->host);
-                row.cells[6] = cell_str("an agent (no name)");
+                row.cells[6] = cell_str(NO_NAME);
                 row.cells[7] = cell_str("-");
                 row.cells[8] = cell_str("-");
                 row.cells[9] = cell_str(rp->args);
@@ -2562,7 +2563,7 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
         row.cells[3] = cell_str(j ? j->level : "-");
         row.cells[4] = cell_str(pids);
         row.cells[5] = cell_str((r->host && *r->host) ? r->host : HERE_HOST);
-        row.cells[6] = cell_str(who);
+        row.cells[6] = cell_str(row.agent >= 0 && !strcmp(who, NO_NAME) ? bd.team.v[row.agent].f[TC_ROLE] : who);
         row.cells[7] = cell_str(*needs_str ? needs_str : "-");
         row.cells[8] = cell_str(window ? kind_to_you(r->kind) : "-");
         row.cells[9] = cell_str(what);
@@ -2633,7 +2634,7 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
         row.cells[3] = cell_str(j->level);
         row.cells[4] = cell_str(pids);
         row.cells[5] = cell_str(HERE_HOST);
-        row.cells[6] = cell_str(who);
+        row.cells[6] = cell_str(row.agent >= 0 && !strcmp(who, NO_NAME) ? bd.team.v[row.agent].f[TC_ROLE] : who);
         row.cells[7] = cell_str(*needs_str ? needs_str : "-");
         row.cells[8] = cell_str(touch);
         row.cells[9] = cell_str(what);
@@ -2807,7 +2808,7 @@ static void job_line(StrBuf *b, const Row *r, int g, double now, bool named) {
     sb_printf(b, "%-7s  %-7s  ", g ? "waits" : "runs", dur);
     sb_append_fit_pad(b, left, 12);
     sb_puts(b, "  ");
-    if (named && strcmp(r->cells[6].str, "an agent (no name)")) sb_printf(b, "%s: ", r->cells[6].str);
+    if (named && strcmp(r->cells[6].str, NO_NAME)) sb_printf(b, "%s: ", r->cells[6].str);
     const char *what = r->cells[9].str;
     if (g == 1 && !strncmp(what, "[yielding] ", 11)) what += 11; /* its place in line says it */
     sb_puts(b, what);

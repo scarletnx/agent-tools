@@ -40,7 +40,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   length), Left (a countdown to its end at the latest, from the command's own `timeout N` or the first time in
   `--needs`/`BOARD_NEEDS`: `<=10 min`, `~90 s`, `up to 2 h`; in ran, when it ended), Priority (the lock's level), PID
   (the command's once it runs, else its runner's or lock.sh's), Host (`this PC`, or the other machine), Agent
-  (`--owner` or `BOARD_OWNER`, else the start of the label when it is an agent's name, else "an agent (no name)"),
+  (`--owner` or `BOARD_OWNER`, else the start of the label when it is an agent's name, else the role of the team's agent
+  it is tied to, below, else "an agent (no name)"),
   Needs in short words built from the lane and mode lock.sh status prints (GPU alone, GPU shared, measure CPUs, CPUs
   shared, build slot, build CPUs, :0, you play, and the `--needs` text), You (play it, hands off, leave open, or `-`
   with no window) and What last, never cut (lock.sh's own label, its command's words, shows as the whole command line
