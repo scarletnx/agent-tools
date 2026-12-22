@@ -2081,6 +2081,44 @@ case_young() { # an infra request, or one that waited past LOCK_REQUEUE_AGE, sen
     touch "$T/old.go" "$T/f.go"; wait
 }
 
+case_preempt_limits() { # a request that is urgent by speedup alone sends no high run back and none past LOCK_REQUEUE_RUN
+    # (2026-12-22, one had sent back a high run 7 minutes in); one that asked for urgent takes both (DraVee, 2026-12-07)
+    local rc
+    export LOCK_BUILD_SLOTS=2 LOCK_PREEMPT_AFTER=0.05 # 3 s
+    pjob() { # NAME LABEL LEVEL: a build that appends to T/NAME.runs and holds until T/NAME.go
+        LOCK_PRIORITY=$3 LOCK_LABEL="$2" lkl build sh -c "echo run >> '$T/$1.runs'; until [ -e '$T/$1.go' ]; do sleep 0.05; done" 2> "$T/$1.err" &
+        wait_for "runs_are $1 1"
+    }
+    pjob a "high a" high; pjob b "high b" high
+    LOCK_PRIORITY=medium LOCK_LABEL="a sped one" lkl build sh -c "$(stamp s)" 2> /dev/null &
+    wait_for "slot_is 'a sped one' waits"
+    lk speedup "a sped one" > /dev/null
+    seen status '^  waits +slot +urgent +pid [0-9]+ +a sped one \(speed-up\)$'
+    sleep 7 # two LOCK_PREEMPT_AFTER
+    check "preempt limits: a speed-up sends no high run back" "runs_are a 1 && runs_are b 1 && [ ! -e '$T/s' ]"
+    touch "$T/a.go"; wait_for "[ -e '$T/s' ]"
+    pjob m "medium m" medium
+    LOCK_LABEL="another sped one" lkl build sh -c "$(stamp s2)" 2> /dev/null &
+    wait_for "slot_is 'another sped one' waits"
+    lk speedup "another sped one" > /dev/null
+    wait_for "[ -e '$T/s2' ]"; rc=$?
+    check "preempt limits: but the medium one" "[ $rc = 0 ] && runs_are b 1"
+    wait_for "runs_are m 2"
+    LOCK_REQUEUE_RUN=0 LOCK_LABEL="a third sped one" lkl build sh -c "$(stamp s3)" 2> /dev/null &
+    wait_for "slot_is 'a third sped one' waits"
+    lk speedup "a third sped one" > /dev/null
+    sleep 7
+    check "preempt limits: a speed-up sends none back that ran past LOCK_REQUEUE_RUN" \
+        "runs_are b 1 && runs_are m 2 && [ ! -e '$T/s3' ]"
+    touch "$T/m.go"; wait_for "[ -e '$T/s3' ]"
+    pjob h "high h" high
+    LOCK_REQUEUE_RUN=0 LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build asked" lkl build sh -c "$(stamp c)" 2> /dev/null &
+    wait_for "[ -e '$T/c' ]"; rc=$?
+    check "preempt limits: one that asked for urgent sends a high run back that ran past it" "[ $rc = 0 ]"
+    wait_for "runs_are h 2"
+    touch "$T/b.go" "$T/h.go"; wait
+}
+
 case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a build takes a free slot only while
     # the running processes (the mean of its looks) and its LOCK_CPUS stay within LOCK_RUNNABLE_MAX; near it, past half,
     # LOCK_ADMIT_GAP after the last start; off at 0; a bad value refused, named
@@ -2562,7 +2600,7 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young option gate io_gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits option gate io_gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

@@ -121,7 +121,10 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   minutes (45; 0 off) is urgent whatever it asked. With every slot held, an infra request or one that has waited
   `LOCK_REQUEUE_AGE` minutes (90; 0 off) sends the youngest low or medium holder back to the line, one a minute at most:
   never one that has run `LOCK_REQUEUE_RUN` minutes (5), one sent back twice, or one that had waited until it aged. Both
-  say it in their output. A game and a measurement take no part in this. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  say it in their output. A request that asked for urgent and has no slot for `LOCK_PREEMPT_AFTER` minutes (5; 0 off)
+  sends one back whatever its level and however long it ran; one that is urgent by `speedup` alone keeps to the limits
+  above. A game and a measurement take no part in
+  this. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from
