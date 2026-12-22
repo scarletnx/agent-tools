@@ -2025,7 +2025,7 @@ case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a
     # an urgent request first in line for LOCK_URGENT_AFTER has twice the limit: 8 running, its 1, 12 for it and 6 for others
     printf 'procs_running 9\n' > "$T/stat"
     check "gate: status says the urgent request's own limit" \
-        "seen status '^ +an urgent one that has been first in line for 5 min \(LOCK_URGENT_AFTER\) starts within 12 \(LOCK_URGENT_RUNNABLE_MAX\)'"
+        "seen status '^ +an urgent one that has been first in line for 2 min \(LOCK_URGENT_AFTER\) starts within 12 \(LOCK_URGENT_RUNNABLE_MAX\)'"
     out=$(LOCK_URGENT_RUNNABLE_MAX=5 lk build true 2>&1); rc=$?
     check "gate: LOCK_URGENT_RUNNABLE_MAX=5 under the 6 of the others is refused, both said (exit $rc): $out" \
         "[ $rc = 2 ] && grep -qF \"LOCK_URGENT_RUNNABLE_MAX='5' is not a whole number of running processes from LOCK_RUNNABLE_MAX (6)\" <<< \"\$out\""
