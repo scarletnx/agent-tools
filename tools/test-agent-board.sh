@@ -3,8 +3,8 @@
 # a table with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens.
 set -u
 # a caller's own variables go, out of this process too: the board reads a holder's from /proc, and one holder is $$
-[ -z "${BOARD_OWNER+x}${BOARD_NEEDS+x}${LOCK_WHO+x}${AGENT_BOARD_AGENTS+x}" ] ||
-    exec env -u BOARD_OWNER -u BOARD_NEEDS -u LOCK_WHO -u AGENT_BOARD_AGENTS bash "$0" "$@"
+[ -z "${BOARD_OWNER+x}${BOARD_NEEDS+x}${LOCK_WHO+x}${AGENT_ID+x}${AGENT_BOARD_AGENTS+x}" ] ||
+    exec env -u BOARD_OWNER -u BOARD_NEEDS -u LOCK_WHO -u AGENT_ID -u AGENT_BOARD_AGENTS bash "$0" "$@"
 HERE=$(cd "$(dirname "$0")" && pwd)
 B=${AGENT_BOARD_BIN:-$HERE/agent-board}
 if [ ! -x "$B" ] && [ -f "$HERE/Makefile" ]; then
@@ -117,6 +117,7 @@ printf '  waits  slot      urgent pid 9000809  AO55 kit of mine (speed-up)\n' >>
 "$B" note queued --id sped1 --what "AO55 kit of mine" --pid $$ > /dev/null; run lines
 check "a job lock.sh sped up joins its board run: one row, said among its needs" '[ "$(grep -c "kit of mine" <<<"$out")" = 1 ] && grep -qE " urgent +$$ +this PC +AO55 +build slot, sped up +- +kit of mine$" <<<"$out"'
 sed -i '$d' "$tmp/status"
+run note done --id sped1 --rc 0
 run note queued --id a1 --owner AF52 --what "xspe-run: bf4 (ps3)" --kind hands-off --display :0 --needs "~2 min" --pid $$
 run lines
 check "a queued board run joins its lock job by label: one row, since queued, its priority, pid and needs" '[ "$(grep -c "bf4" <<<"$out")" = 1 ] && row AF52 | grep -qE "^  $T +[0-9]+s +- +high +$$ +this PC +AF52 +GPU shared, :0, ~2 min +hands off +xspe-run: bf4 \(ps3\)$"'
@@ -183,6 +184,66 @@ CPU:
 EOS
 run lines
 check "waiting measure with dead/ephemeral pid gets Since, For, and Left (patience countdown) from lock.sh detail line" 'awk "/^WAITING/{f=1} /^RAN/{f=0} f" <<<"$out" | grep -qE "^  $m_since +2m0[4-9]s +2m(5[0-9]|4[5-9])s +medium +9000909 +this PC +an agent \(no name\) +measure CPUs +hands off +bench-measure-waiting$"'
+# the team: who is who from a Markdown table, and each agent's jobs under it
+mkdir -p "$tmp/sessions/p/s/subagents"
+seen() { touch -d "$2" "$tmp/sessions/p/s/subagents/agent-$1.jsonl"; } # ID WHEN: its session log last grew then
+seen b01 now; seen b02 '-12 min'; seen c01 '-41 min'; seen c02 '-14 hours'; seen d01 now; seen d02 now
+cat > "$tmp/team.md" <<'EOS'
+# Who is who
+| Other | Table |
+|---|---|
+| x | y |
+
+| Group | Role | Id | Works on | Branches, files | Label |
+|---|---|---|---|---|---|
+| **Engines** | sound | b01 | the mixer | `src/snd/{mix,dsp}.lisp`, src/out | Bsound |
+| | LEADER, pictures | b02 | #12 a \| b | src/gfx, vu.lisp | Afugo, Bpic |
+| **Away** | LEADER, one | c01 | nothing | docs | |
+| | two | c02 | nothing | docs | |
+| **Twins** | LEADER, one | d01 | reads | | Same |
+| | two | d02 | reads | | Same |
+| | short | e01 | x |
+| | no id | (started 14:05) | x | y | |
+EOS
+export AGENT_BOARD_TEAM=$tmp/team.md AGENT_BOARD_SESSIONS=$tmp/sessions
+ids() { "$B" who "$@" 2>/dev/null | grep -oE '^[bcde]0[0-9]' | tr '\n' ' '; }
+run who
+check "who: one line an agent, id and group first, its state, a leader said so, its work with its own |, its files" '[ $rc -eq 0 ] && [ "$(grep -c "^[bcd]0" <<<"$out")" = 6 ] && grep -qE "^b02 +Engines +quiet 12m +LEADER, pictures: #12 a \| b  \[src/gfx, vu.lisp\]$" <<<"$out"'
+check "who: a log that grew now: works; 14 h ago: gone" 'grep -qE "^b01 +Engines +works +sound: the mixer" <<<"$out" && grep -qE "^c02 +Away +gone 14h00m +two" <<<"$out"'
+check "a row that does not parse is named with its line and why, not left out in silence" 'grep -qF "team.md line 14: 4 cells, the header has 6" <<<"$out" && grep -qF "team.md line 15: its id '"'(started 14:05)'"' is not one word" <<<"$out"'
+got="$(ids src/snd/dsp.lisp)/$(ids src/gfx/a/b.lisp)/$(ids src/core/vu.lisp)/$(ids dsp.lisp)/$(ids src/out)/$(ids eNGines)/$(ids '#12')"
+check "who FILE: a{b,c}, a folder above it, a name in any folder; a name with no folder; else any text: $got" '[ "$got" = "b01 /b02 /b02 /b01 /b01 /b01 b02 /b02 " ]'
+run who src/nobody.c
+check "who with no answer: exit 1, said with the text" '[ $rc -eq 1 ] && grep -qF "has '"'src/nobody.c'"'" <<<"$out"'
+AGENT_ID=b01 python3 -c 'import time; time.sleep(60)' /x/lock.sh build make thing & bg+=($!); p3=$!
+for i in $(seq 1 50); do grep -q 'thing' "/proc/$p3/cmdline" 2>/dev/null && break; sleep 0.05; done
+cat > "$tmp/status" <<EOS
+17:00:00
+GPU:
+  HOLDS  shared    medium pid 9000301  Bsound: a run on the card
+         its command runs since $h1 (2 min), pid 9000311
+Build slots (lock.sh slots 8): 0 held, 8 free, 3 waiting
+  waits  slot      high   pid 9000302  Bpic kit, both halves
+         waiting since $(date -d '-300 sec' +%T) (5 min), 1st in line
+  yields slot      medium pid $p3  make thing
+         waiting since $(date -d '-200 sec' +%T) (3 min), 2nd in line
+  yields slot      low    pid 9000304  Same: whose
+         waiting since $(date -d '-100 sec' +%T) (1 min), 3rd in line
+EOS
+AGENT_ID=b01 "$B" note open --id t1 --what "a note with an id" --pid $$ > /dev/null
+AGENT_BOARD_HOSTS= run groups
+under() { awk -v a=" $1 " 'f && !/^[* ] {9}(runs|waits)  /{exit} f; index($0, a){f=1}' <<<"$out"; } # ROLE: the jobs under it
+check "groups: the group with its counts, then its leader first, though its row is the second" 'grep -qxF "Engines  (2 agents, 1 at work; 2 jobs running, 2 waiting)" <<<"$out" && sed -n "/^Engines/{n;p}" <<<"$out" | grep -qE "^  LEADER  waits 12m +pictures +#12 a \| b$"'
+check "a job is under the agent whose name its label begins with, with its place in line" 'under pictures | grep -qE "^          waits    5m0[0-9]s    1st in line   Bpic kit, both halves  \[high, build slot\]$" && [ "$(under pictures | wc -l)" = 1 ]'
+check "its running job, red (*), a note with AGENT_ID, and one the lock knows by its process's AGENT_ID alone" 'under sound | grep -qE "^\* +runs +2m[0-9]+s +- +Bsound: a run on the card  \[medium, GPU shared\]$" && under sound | grep -qE "^ +runs .* a note with an id " && under sound | grep -qE "^ +waits +3m2[0-9]s +2nd in line +make thing"'
+check "a name two agents have ties to neither: under nobody's, not guessed" 'sed -n "/^NOBODY/,\$p" <<<"$out" | grep -qF "Same: whose" && [ "$(grep -c "whose" <<<"$out")" = 1 ]'
+check "a group with nobody at work and no job is one line; the bad rows are named here too" 'grep -qxF "Away  (2 agents, quiet 41m)" <<<"$out" && ! grep -q "nothing" <<<"$out" && grep -qF "line 14: 4 cells" <<<"$out"'
+AGENT_BOARD_HOSTS= run groups --all
+check "groups --all: the quiet ones too" 'grep -qE "^  LEADER  quiet 41m +one +nothing$" <<<"$out" && grep -qE "^          gone 14h00m +two +nothing$" <<<"$out"'
+run who --team "$tmp/none.md"
+check "no list of the team: exit 2, said with its path and how to name one" '[ $rc -eq 2 ] && grep -qF "$tmp/none.md: " <<<"$out" && grep -qF -- "--team FILE" <<<"$out"'
+run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
+"$B" note done --id t1 --rc 0 > /dev/null
 rm "$tmp/lock.sh"; run lines
 check "a lock.sh that gives no status: said, the board still shown" '[ $rc -eq 0 ] && grep -q "status gave no answer" <<<"$out"'
 run note started --id x; check "an event that is not queued, open or done is refused with it" '[ $rc -eq 2 ] && grep -qF "started" <<<"$out"'
