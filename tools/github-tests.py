@@ -21,7 +21,8 @@ LOOK seconds (GraphQL, one point). ctil is built there once for the same sources
 KEEP days which it has seen built, so that only a new one waits for a build first.
 
 Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not do it (a part that died: what the others gave
-counts); `watch` 9 when there is no answer."""
+counts), 4 GitHub takes no request now, nothing was started, and the last line is "@@LATER T", when it does again (seconds since
+1970); `watch` 9 when there is no answer. Results that are ready are waited for past such a time."""
 import argparse, base64, contextlib, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket, subprocess, sys
 import tempfile, time
 
@@ -44,14 +45,37 @@ class NoAnswer(Exception):
     """GitHub did not do it: exit 3"""
 
 
+class Later(NoAnswer):
+    """the account's requests are used up until AT: exit 4"""
+    def __init__(self, at):
+        super().__init__('GitHub takes no request of this account until %s' % time.strftime('%H:%M:%S', time.localtime(at)))
+        self.at = at
+
+
+def takes_again():
+    """when GitHub takes a request again, from the headers of its answer. `gh api rate_limit` is not asked: on 2026-12-22 it
+    said 155 of 5,000 while every request was refused with 5,000 used"""
+    r = subprocess.run([GH, 'api', '-i', 'user'], capture_output=True, text=True, timeout=60)
+    h = {k.lower(): v.strip() for k, _, v in (l.partition(':') for l in r.stdout.splitlines()) if v}
+    now = time.time()
+    if h.get('retry-after', '').isdigit():
+        return now + int(h['retry-after'])
+    if h.get('x-ratelimit-remaining') == '0' and h.get('x-ratelimit-reset', '').isdigit():
+        return max(now, int(h['x-ratelimit-reset'])) + 5
+    return now + 60
+
+
 def gh(*args, data=None, timeout=60, tries=3):
-    """gh's stdout; a failure is tried again, then NoAnswer with its words"""
+    """gh's stdout; a failure is tried again, then NoAnswer with its words; Later at once when the requests are used up"""
     for k in range(tries):
         try:
             r = subprocess.run([GH, *args], input=data, capture_output=True, text=True, timeout=timeout)
             if r.returncode == 0:
                 return r.stdout
-            words = (r.stderr or r.stdout).strip()[-300:]
+            words = (r.stderr or r.stdout).strip()
+            if 'rate limit' in words.lower():
+                raise Later(takes_again())
+            words = words[-300:]
         except subprocess.TimeoutExpired:
             words = 'no answer in %d s' % timeout
         if k + 1 < tries:
@@ -218,8 +242,9 @@ def cmd_prepare(a):
 
 
 def cmd_run(a):
-    with contextlib.suppress(FileNotFoundError):
+    with contextlib.suppress(FileNotFoundError):  # the last batch's results are not this one's
         os.unlink(os.path.join(a.out, 'github.xml'))
+    shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
     tree, began = pt.Tree(a.build), time.time()
     sha, tests = tree.commit(), pt.selectable(tree, CPUS)
     lack = [n for n in a.names if n not in tests]
@@ -257,10 +282,15 @@ def cmd_run(a):
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         try:
-            gh('run', 'download', m[1], '--repo', a.repo, '-n', 'results', '-D', tmp, timeout=180)
+            while True:
+                try:
+                    gh('run', 'download', m[1], '--repo', a.repo, '-n', 'results', '-D', tmp, timeout=180)
+                    break
+                except Later as e:  # they ran: their results are worth the wait
+                    print('%s; the results are ready there' % e, flush=True)
+                    time.sleep(max(1, e.at - time.time()))
         except NoAnswer as e:
             raise NoAnswer('%s ended (%s) with no results: %s' % (m[0], conclusion, e))
-        shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
         for f in sorted(os.listdir(tmp)):
             d = json.load(open(os.path.join(tmp, f)))
             print('%s: %d tests on %d CPUs, %s' % (f[:-5], len(d['tests']), d['cpus'], d['cpu']))
@@ -307,6 +337,10 @@ def main(argv):
     except pt.Refused as e:
         print('github-tests: refused: %s' % e, file=sys.stderr)
         return 2
+    except Later as e:
+        print('github-tests: %s' % e, file=sys.stderr, flush=True)
+        print('@@LATER %d' % math.ceil(e.at))
+        return 4
     except (NoAnswer, OSError, ValueError) as e:
         print('github-tests: %s' % e, file=sys.stderr)
         return 3
