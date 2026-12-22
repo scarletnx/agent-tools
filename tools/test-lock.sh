@@ -2374,7 +2374,41 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
         "[ $mhi_rc = 0 ] && [ $hi_rc = 0 ] && [ -e '$T/hi.run2' ] && before m_hi.done hi.run2"
 }
 
-cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
+case_device() { # a device: those that share it run together; one that wants it alone waits for them, lets nobody new in while
+    # it waits, and runs alone; a device of the devices file only, and one that is "alone" is never shared
+    local a b x c rc
+    printf '# comment\nphone shared a fast one\nconsole alone\n' > "$T/devices"
+    LOCK_LABEL="tests a" lk device-shared phone bash -c "$(hold_until a)" & a=$!
+    LOCK_LABEL="tests b" lk device-shared phone bash -c "$(hold_until b)" & b=$!
+    wait_for "[ -e '$T/a' ] && [ -e '$T/b' ]"
+    check "device: two that share it run at once" "seen devices '^phone shared 2 waits 0'"
+    LOCK_PRIORITY=high LOCK_LABEL="a timing" lk device phone bash -c "$(stamp x); $(hold_until x1)" & x=$!
+    wait_for "lk devices phone | grep -q 'exclusive 2 waits 1'"
+    LOCK_LABEL="tests c" lk device-shared phone bash -c "$(stamp c)" & c=$!
+    wait_for "lk devices phone | grep -q 'waits 2'"
+    lk status > "$T/st"
+    check "device: status has its section: the holders, their commands, the waiters in order, a free one" \
+        "grep -qx 'Device phone:' '$T/st' && [ \$(grep -c 'HOLDS  shared    medium pid .* tests [ab]' '$T/st') = 2 ] && grep -A1 'waits  exclusive high   pid .* a timing' '$T/st' | grep -q ', 1st in line' && grep -A1 'waits  shared    medium pid .* tests c' '$T/st' | grep -q ', 2nd in line' && grep -qx 'Device console: free' '$T/st'"
+    go a; sleep 0.3
+    check "device: one that wants it alone waits for every holder" "[ ! -e '$T/x' ] && [ ! -e '$T/c' ]"
+    go b; wait_for "[ -e '$T/x1' ]"
+    check "device: ... then runs alone, before the one that asked later" "[ ! -e '$T/c' ] && lk devices phone | grep -q '^phone exclusive 1 waits 1'"
+    go x1; wait "$a" "$b" "$x" "$c"
+    check "device: the order was shared, alone, shared" "before a.end x && before b.end x && before x1.end c"
+    LOCK_LABEL=long lk device phone bash -c 'trap "echo ended > ended; exit 7" TERM; touch up; while :; do sleep 0.05; done' & x=$!
+    wait_for "[ -e '$T/up' ]"; b=$(echo "$T"/prio/*.device); b=${b##*/}; kill -TERM "${b%%.*}"; wait "$x"; rc=$?
+    check "device: a TERM goes on to the command, whose exit status comes back ($rc)" "[ $rc = 7 ] && [ -e '$T/ended' ] && lk devices phone | grep -q free"
+    lk device-shared console true 2> "$T/err"; rc=$?
+    check "device: one that is for one at a time is not shared (exit $rc)" "[ $rc = 2 ] && grep -q 'one at a time' '$T/err'"
+    lk device fridge true 2> "$T/err"; rc=$?
+    check "device: a name with no line is refused, with those there are (exit $rc)" "[ $rc = 2 ] && grep -q 'fridge.*phone console' '$T/err'"
+    lk devices phone battery low
+    check "device: what was said of one is in its section" "lk status | grep -qx 'Device phone: battery low'"
+    touch -d '3 minutes ago' "$T/device-phone.state"
+    check "device: ... for two minutes" "lk status | grep -qx 'Device phone: free'"
+}
+
+cases="device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
