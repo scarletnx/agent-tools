@@ -388,11 +388,12 @@ def parse_probe(text):
 
 
 def room_of(probe, cap, held=0):
-    """lanes free: the CPUs (at most CAP) less those busy, the smaller of the 1-minute load and the processes
+    """lanes free: the CPUs (CAP when the hosts file gives one: fewer to spare a host, a few more since a run holds its
+    lanes while it still configures on one CPU) less those busy, the smaller of the 1-minute load and the processes
     running now (a run that just ended still weighs on the load), or the lanes other runs' batches hold there (HELD:
     they count before the load shows them), whichever is more"""
     busy = max(0, min(round(probe['load']), int(probe['run'])), int(held))
-    top = min(int(cap), int(probe['ncpu'])) if cap else int(probe['ncpu'])
+    top = int(cap) if cap else int(probe['ncpu'])
     return max(0, top - busy)
 
 

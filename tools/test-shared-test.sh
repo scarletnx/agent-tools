@@ -151,6 +151,9 @@ ok('room: 4 CPUs, 3 busy', st.room_of(pr, 4) == 1)
 ok('room: a cap below the CPUs', st.room_of(st.parse_probe('load 0.06\nrun 0\nncpu 4\n'), 2) == 2)
 ok('room: a run that just ended weighs on the load, not on the processes', st.room_of(
     st.parse_probe('load 7.9\nrun 1\nncpu 8\n'), 8) == 7)
+ok('room: a cap over the CPUs, for runs that hold lanes and still configure', st.room_of(
+    st.parse_probe('load 5\nrun 5\nncpu 8\n'), 10, held=8) == 2)
+ok('room: ... but not once the load is there', st.room_of(st.parse_probe('load 10.2\nrun 11\nncpu 8\n'), 10, held=8) == 0)
 ok('room: full', st.room_of(st.parse_probe('load 8.18\nrun 9\nncpu 8\n'), 8) == 0)
 try:
     st.parse_probe('load 1\n'); ok('a probe with a line missing is an error', False)
