@@ -43,7 +43,8 @@ hosts file's "phone_slots" (numbers above "slots"; default none), which have a l
 A host with "github" (OWNER/NAME of a public repository of workflows) is GitHub's machines: github-tests.py starts one
 workflow for a batch and reads its one result. It takes the tests that a phone can, at a commit that is public, and with
 "min_work" no batch of less work than that many seconds while another host can do it. A test that does not pass there runs
-again on a host of ours; when it passes there, the report has a section with what it said on GitHub, and the exit is 1.
+again on a host of ours, and while GitHub takes no request (the account's are used up) the tests are for the other hosts, or
+wait. When one passes here, the report has a section with what it said on GitHub, and the exit is 1.
 
 Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
@@ -527,6 +528,7 @@ class Host:
         self.ssh = cfg.get('ssh', '')
         self.adb = cfg.get('adb', '')  # an Android phone's serial: its tests run here, their ctil there (phone-tests.py)
         self.github = cfg.get('github', '')  # OWNER/NAME of the public workflows that run them (github-tests.py)
+        self.later = 0.0  # GitHub takes no request before this time
         self.guest = bool(self.adb or self.github)  # a host whose tests are read from this machine's tree
         sub = machine.replace('/', '-')
         for k in ('dir', 'ctil_dir', 'build') if self.adb else ('build',) if self.github else ('repo', 'src', 'build'):
@@ -1309,6 +1311,8 @@ class Run:
             h.empty = False
             with self.slots.hosts_lock():  # the lanes other runs hold there, and this run's share, taken at once
                 lanes, kinds, why = host_room(h, probe, line, *self.slots.held(h.name))
+                if h.later > time.time():
+                    lanes, why = 0, 'GitHub takes no request till ' + time.strftime('%H:%M:%S', time.localtime(h.later))
                 h.full = lanes < 1
                 if lanes >= 1:
                     with self.cond:
@@ -1417,6 +1421,15 @@ class Run:
             del self.inflight[n]
             h.batches += 1
             h.busy += secs
+            later = re.search(r'^@@LATER (\d+)$', text, re.M) if h.github and err is None and code == 4 else None
+            if later:  # nothing was started, and it is nobody's fault: the tests are free for the others, and for it from then on
+                h.later = float(later[1])
+                self.queue.extend(batch)
+                self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
+                self.cond.notify_all()
+                say('%s b%d: GitHub takes no request till %s: %d tests back to the queue' % (
+                    h.name, n, time.strftime('%H:%M:%S', time.localtime(h.later)), len(names)))
+                return
             cut = h.guest and err is None and code == 3
             if cut:  # the phone could not go on: what had finished counts, the rest goes back and may come to it again
                 done = [u for u in batch if all(x in got for x in u.names)]
@@ -1593,6 +1606,11 @@ def report(run, path_txt, path_tsv, sha, started):
             if n not in res:
                 res[n] = ('notrun', '-', 0.0, 0, why)
                 count['notrun'] = count.get('notrun', 0) + 1
+    waiting = [n for u in run.queue for n in u.names if n not in res]
+    if not run.stop:  # every host is gone: what still waited did not run either, and is counted
+        for n in waiting:
+            res[n] = ('notrun', '-', 0.0, 0, 'no host was left to run it')
+            count['notrun'] = count.get('notrun', 0) + 1
     with open(path_tsv, 'w') as f:
         f.write('test\tstatus\thost\tseconds\tbatch\n')
         for n in sorted(res):
@@ -1601,6 +1619,8 @@ def report(run, path_txt, path_tsv, sha, started):
     lines = ['shared-test %s (slot %d): %d tests, %s; %.0f s' % (
         sha[:12], run.slots.k, len(res),
         ', '.join('%d %s' % (count[k], k) for k in sorted(count, key=lambda k: RANK.get(k, 9))), time.time() - started)]
+    if run.stop and waiting:
+        lines.append('  stopped: %d tests more had not begun' % len(waiting))
     for h in run.hosts:
         mine = [r for r in res.values() if r[1] == h.name]
         lines.append('  %-8s %-9s %3d batches, %4d tests, %6.0f s busy, %d not passed' % (

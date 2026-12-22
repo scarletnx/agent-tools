@@ -132,9 +132,13 @@ S
 # the fake gh: a dispatch runs the parts at once; a look says what became of them
 cat > "$T/bin/gh" <<'S'
 #!/usr/bin/env python3
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys, time
 F, a = os.environ['FAKE'], sys.argv[1:]
 open(F + '/gh.log', 'a').write(' '.join(a[:3]) + '\n')
+if os.path.exists(F + '/limit') and a[:2] != ['api', 'graphql']:  # the requests are used up: `api -i` says until when, then they are back
+    if a[:2] == ['api', '-i']:
+        print('HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %d\r\n' % (time.time() + 3)); os.unlink(F + '/limit')
+    sys.exit('HTTP 403: API rate limit exceeded for user ID 1. If you reach out to GitHub Support, ...')
 if a[:2] == ['workflow', 'run']:
     d = json.load(sys.stdin); json.dump(d, open(F + '/sent.json', 'w')); os.makedirs(F + '/results', exist_ok=True)
     for f in os.listdir(F + '/results'): os.unlink(F + '/results/' + f)
@@ -177,6 +181,10 @@ check "run: a part that died: exit 3, the others' results kept" '[ $rc = 3 ] && 
 out=$($GT watch https://github.com/o/r/actions/runs/77 2>&1); rc=$?
 check "watch: the run's end, by looks alone" '[ $rc = 0 ] && [ "$out" = "completed success" ]'
 
+mkdir -p "$T/out/got"; echo old > "$T/out/got/old.github"; : > "$T/gh.log"; touch "$T/limit"; out=$($RUN good 2>&1); rc=$?
+check "run: the account's requests are used up: exit 4 and until when, asked for once, and no older output is left" \
+    '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") =~ ^@@LATER\ [0-9]+$ ]] && [ "$(grep -c "^workflow run" "$T/gh.log")" = 1 ] && [ ! -e "$T/out/got/old.github" ]'
+
 # ---- shared-test.py
 cat > "$T/bin/cmake" <<S
 #!/bin/bash
@@ -195,6 +203,12 @@ check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
 check "shared-test: the output that is not the golden's is kept with the report" 'grep -q "^odd" "$(ls -td "$T"/archive/*/*/ | head -1)got/gh/odd.github"'
 check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
+: > "$T/gh.log"; touch "$T/limit"; out=$($ST HEAD good --hosts gh 2>&1); rc=$?
+check "shared-test: GitHub alone, its requests used up: it waits till they are back, then runs, with no error" \
+    '[ $rc = 0 ] && has "GitHub takes no request till" "$out" && ! has "HOST ERROR" "$out" && [ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ]'
+touch "$T/dies"; sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?
+rm "$T/dies"; sed -i 's/ "most": 1,//' "$T/hosts.json"
+check "shared-test: when no host is left, the tests that no batch had yet are counted too" '[ $rc = 1 ] && has "3 tests, 3 notrun" "$out"'
 sed -i 's/"cap": 4/"cap": 4, "speed": 0.01/' "$T/hosts.json"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
 late() { # the machine here is full until GitHub has been asked
     : > "$T/gh.log"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
