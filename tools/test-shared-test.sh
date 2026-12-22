@@ -99,6 +99,14 @@ ok('pull: ... but not to hosts that had no room at their last look', big in b)
 tiny = [x for x in u if x.names == ['b']][0]
 b = st.pick_batch([tiny, g], 'slow', 1, H, 1800, min_batch=60.0)
 ok('pull: ... never a unit shorter there than --min-batch (40 s at speed 0.25, 10 s on ws)', b == [tiny])
+alone = {'name': 'alone', 'gpu': False, 'speed': 1.0, 'lanes': 40, 'registered': None}
+short = 0
+for k in range(300):
+    many = [st.Unit(['m%d' % i], ['m%d' % i], [], 3.0 + (i * 7919 + k * 104729) % 1000 / 7.0, False, 1) for i in range(60)]
+    many.sort(key=lambda x: -x.weight)  # as the queue is
+    short += len(st.pick_batch(many, 'alone', 40, [alone], 1800)) != len(many)
+ok('pull: a host alone takes the whole queue at once: no last test left by a rounding (%d of 300)' % short, short == 0)
+ok('pull: no more tests than "most" in a batch', len(st.pick_batch(many, 'alone', 40, [{**alone, 'most': 7}], 1800)) == 7)
 b = st.pick_batch([big], 'slow', 1, [slow], 1800)
 ok('pull: ... but takes it when no faster host can run it', b == [big])
 b = st.pick_batch(q, 'ws', 4, H, 1800, kinds=(True,))

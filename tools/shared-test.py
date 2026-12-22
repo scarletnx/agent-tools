@@ -317,11 +317,12 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
         return []
     share = total * speed * room / pool
     budget = min(room * max(first.weight, min_batch), max(share, first.weight, min_batch))
+    # the budget may be the sum of these same weights in another order: its rounding must not leave the last one for a batch of its own
     batch, used, count = [first], first.weight, len(first.names)
     for u in mine:
         if u is first or u.serial != first.serial or leave(u):
             continue
-        if used + u.weight <= budget and count + len(u.names) <= me.get('most', 1e9):
+        if used + u.weight <= budget * (1 + 1e-9) and count + len(u.names) <= me.get('most', 1e9):
             batch.append(u)
             used += u.weight
             count += len(u.names)
