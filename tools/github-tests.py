@@ -100,7 +100,7 @@ def deal(names, weights, wide, jobs):
 def the_list(tree, tests, names, parts, timeout):
     """run-list.py's json for NAMES of TREE"""
     files, out = {}, {}
-    for n in names:
+    for n in sorted(names):  # in the order of their names the list packs best
         c = tests[n]['command']
         f = pt.cmake_arg(c, 'CTIL_OPTS').lstrip('@')
         opts = [w.replace(tree.src, '@S@') for w in (pt.rsp_words(open(f).read()) if f else [])]
@@ -114,7 +114,8 @@ def the_list(tree, tests, names, parts, timeout):
             raise pt.Refused('%s: its golden %s is not in the source tree' % (n, want))
         out[n] = [opts, pt.cmake_arg(c, 'MODE'), ranges(reads), want[len(tree.src) + 1:], pt.cmake_arg(c, 'GOT') or n + '.out',
                   pt.seconds_for(tests[n], timeout, 0.5), pt.wide(tests[n])]
-    return json.dumps({'files': list(files), 'tests': out, 'parts': parts}, separators=(',', ':'))
+    at = {n: i for i, n in enumerate(out)}
+    return json.dumps({'files': list(files), 'tests': out, 'parts': [[at[n] for n in p] for p in parts]}, separators=(',', ':'))
 
 
 def leaks(text, tree):

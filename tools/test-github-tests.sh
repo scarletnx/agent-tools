@@ -59,7 +59,8 @@ cat > "$T/run-list.py" <<'S'
 # SPDX-License-Identifier: GPL-3.0-or-later
 """run-list.py --part K --out FILE [--src DIR] [--ctil BIN]: part K of $LIST, golden tests of the xspe tree DIR (here) with BIN (ctil-bin/ctil).
 
-$LIST is base64 of xz of json: {"files": [path...], "tests": {name: [options, mode, ranges, expected, got, seconds, wide]}, "parts": [[name...]...]}.
+$LIST is base64 of xz of json: {"files": [path...], "tests": {name: [options, mode, ranges, expected, got, seconds, wide]}, "parts": [[N...]...]}, the
+Nth of the tests (or its name).
 Paths are the tree's own; "@S@" in an option is the tree. RANGES are [first, last] of "files": what ctil reads, in order. Each test is what xspe
 registers: `cmake -DCTIL=... -P tests/golden.cmake`, which compares. As many at once as there are CPUs; a WIDE one (a search over ctil's workers)
 first and alone, with a worker for each CPU.
@@ -76,7 +77,8 @@ ap.add_argument('--ctil', default='ctil-bin/ctil')
 a = ap.parse_args()
 src, ctil, n = os.path.abspath(a.src), os.path.abspath(a.ctil), os.cpu_count()
 job = json.loads(lzma.decompress(base64.b64decode(os.environ['LIST'])))
-names = job['parts'][a.part]
+every = list(job['tests'])
+names = [every[i] if isinstance(i, int) else i for i in job['parts'][a.part]]
 BIN = tempfile.mkdtemp(prefix='golden-')
 os.makedirs(os.path.join(BIN, 'tests', 'golden'))
 
