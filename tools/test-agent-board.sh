@@ -250,6 +250,22 @@ run selftest groups b01 100
 check "the selected agent's lines are whole, on lines of the window's 100 columns, with its files and id" 'grep -A1 -E "^ +works +sound +the mixer  \[src/snd/\{mix,dsp\}.lisp,$" <<<"$out" | tail -n 1 | grep -qE "^ {59}src/out\]  id b01$" && grep -qE "^  LEADER .* #12 a \| b$" <<<"$out"'
 run who --team "$tmp/none.md"
 check "no list of the team: exit 2, said with its path and how to name one" '[ $rc -eq 2 ] && grep -qF "$tmp/none.md: " <<<"$out" && grep -qF -- "--team FILE" <<<"$out"'
+cat > "$tmp/status" <<EOS
+17:00:00
+Device f8:
+  HOLDS  shared    medium pid 9000401  Bpic tests, first half
+         its command runs since $h1 (2 min), pid 9000411
+  HOLDS  shared    low    pid 9000402  a run of a stranger
+         its command runs since $(date -d '-65 sec' +%T) (1 min), pid 9000412
+  waits  exclusive high   pid $p3  make thing
+         waiting since $(date -d '-200 sec' +%T) (3 min), 1st in line
+Device m3: free
+Device ps3: not reachable
+Build slots (lock.sh slots 8): 0 held, 8 free, 0 waiting
+EOS
+AGENT_BOARD_HOSTS= run groups
+check "groups: a line for each device lock.sh status names: who holds it and who waits, each with its time; free; not reachable" 'grep -A3 -x Devices <<<"$out" | sed -n 2p | grep -qE "^          f8           held by pictures: Bpic tests, first half \(2m1[0-9]s\), a run of a stranger \(1m0[5-9]s\); 1 waiting: sound: make thing \(3m2[0-9]s\)$" && grep -qxE " +m3 +free" <<<"$out" && grep -qxE " +ps3 +not reachable" <<<"$out"'
+check "its jobs are under their agents too, and the device is what they need" 'under pictures | grep -qE "^ +runs +2m1[0-9]s .* Bpic tests, first half  \[medium, f8\]$" && under sound | grep -qE "waits +3m2[0-9]s +1st in line +make thing  \[high, f8\]$"'
 run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
 "$B" note done --id t1 --rc 0 > /dev/null
 rm "$tmp/lock.sh"; run lines

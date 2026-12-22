@@ -1200,11 +1200,22 @@ typedef struct {
     bool consumed;
 } LockJob;
 
+/* A device of its own line (a phone, a console): "Device NAME: STATE" in lock.sh status, its holders and waiters below */
+typedef struct {
+    char *name;
+    char *state;  /* "free", "not reachable"...; may be empty */
+    size_t *jobs; /* LockJobs.v's, in the order of its line: the first HOLDERS hold it, the others wait */
+    size_t njobs;
+    size_t holders;
+} LockDevice;
+
 typedef struct {
     LockJob *v;
     size_t len;
     size_t cap;
     bool ok;
+    LockDevice *dev;
+    size_t ndev;
 } LockJobs;
 
 static void lock_jobs_free(LockJobs *lj) {
@@ -1215,13 +1226,24 @@ static void lock_jobs_free(LockJobs *lj) {
         free(lj->v[i].agent); free(lj->v[i].place);
     }
     free(lj->v);
+    for (size_t i = 0; i < lj->ndev; i++) { free(lj->dev[i].name); free(lj->dev[i].state); free(lj->dev[i].jobs); }
+    free(lj->dev);
     memset(lj, 0, sizeof(*lj));
 }
 
 static LockJobs lock_jobs_clone(const LockJobs *src) {
     LockJobs dst = {0};
     dst.ok = src->ok;
-    if (!src->ok || src->len == 0) return dst;
+    if (!src->ok) return dst;
+    dst.ndev = src->ndev;
+    dst.dev = xcalloc(src->ndev, sizeof(LockDevice));
+    for (size_t i = 0; i < src->ndev; i++) {
+        const LockDevice *s = &src->dev[i];
+        dst.dev[i] = (LockDevice){.name = xstrdup(s->name), .state = xstrdup(s->state), .njobs = s->njobs,
+                                  .holders = s->holders, .jobs = xmalloc(s->njobs * sizeof(size_t))};
+        if (s->njobs) memcpy(dst.dev[i].jobs, s->jobs, s->njobs * sizeof(size_t));
+    }
+    if (src->len == 0) return dst;
     dst.v = xcalloc(src->len, sizeof(LockJob));
     dst.len = dst.cap = src->len;
     for (size_t i = 0; i < src->len; i++) {
@@ -1427,6 +1449,13 @@ static LockJobs lock_jobs_fetch(double now) {
             memcpy(section, p, sl);
             section[sl] = '\0';
             last_idx = SIZE_MAX;
+            if (!strncmp(section, "Device ", 7)) {
+                const char *st = strchr(p, ':');
+                st = st ? st + 1 : "";
+                while (*st == ' ') st++;
+                lj.dev = xrealloc(lj.dev, (lj.ndev + 1) * sizeof(LockDevice));
+                lj.dev[lj.ndev++] = (LockDevice){.name = xstrdup(section + 7), .state = xstrdup(st)};
+            }
         } else {
             char verb[16], how[64], level[16], label[4096], hms[16], until_hms[16];
             int pid = 0;
@@ -1448,6 +1477,17 @@ static LockJobs lock_jobs_fetch(double now) {
                     if (!*j->agent) { free(j->agent); j->agent = proc_env(pid, "AGENT_ID"); }
                 }
                 const char *need = "build CPUs";
+                if (!strncmp(section, "Device ", 7)) {
+                    LockDevice *d = &lj.dev[lj.ndev - 1];
+                    d->jobs = xrealloc(d->jobs, (d->njobs + 1) * sizeof(size_t));
+                    size_t at = d->njobs++;
+                    if (!strcmp(verb, "HOLDS")) { /* before those that wait, in whatever order they are printed */
+                        memmove(d->jobs + d->holders + 1, d->jobs + d->holders, (at - d->holders) * sizeof(size_t));
+                        at = d->holders++;
+                    }
+                    d->jobs[at] = last_idx;
+                    need = section + 7;
+                }
                 if (!strcmp(section, "GPU"))
                     need = strncmp(how, "exclusive", 9) == 0 ? "GPU alone" : "GPU shared";
                 else if (!strcmp(section, "CPU"))
@@ -2331,6 +2371,7 @@ typedef struct {
     RowList groups[3]; /* 0: running, 1: waiting to run, 2: ran */
     char *note;
     Team team;
+    LockJobs jobs; /* for its devices */
 } BoardData;
 
 static Cell cell_str(const char *s) { return (Cell){.kind = CELL_STR, .str = xstrdup(s ? s : "-")}; }
@@ -2360,6 +2401,7 @@ static void board_data_free(BoardData *bd) {
         free(bd->groups[g].v);
     }
     free(bd->note);
+    lock_jobs_free(&bd->jobs);
     team_free(&bd->team);
     memset(bd, 0, sizeof(*bd));
 }
@@ -2665,7 +2707,7 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
     }
 
     board_runs_free(&board);
-    lock_jobs_free(&jobs);
+    bd.jobs = jobs;
     return bd;
 }
 
@@ -2878,6 +2920,37 @@ static size_t push_jobs(TableLines *tl, const BoardData *bd, int agent, double n
     return n;
 }
 
+/* One line a device: free or whatever lock.sh says of it, who holds it and who waits for it, each since when */
+static void push_devices(TableLines *tl, const BoardData *bd, double now) {
+    const LockJobs *lj = &bd->jobs;
+    if (lj->ndev) tl_push(tl, TAG_HEAD, "Devices");
+    for (size_t i = 0; i < lj->ndev; i++) {
+        const LockDevice *d = &lj->dev[i];
+        StrBuf b; sb_init(&b);
+        sb_printf(&b, "          %-11s  %s", d->name, d->state);
+        for (size_t k = 0; k < d->njobs; k++) {
+            const LockJob *j = &lj->v[d->jobs[k]];
+            if (k == d->holders) sb_printf(&b, "%s%zu waiting: ", k || *d->state ? "; " : "", d->njobs - k);
+            else if (k || *d->state) sb_puts(&b, ", ");
+            if (!k && d->holders) sb_puts(&b, "held by ");
+            char *who = NULL, *what = NULL;
+            agent_of(j->owner, j->label, &who, &what);
+            int a = team_find(&bd->team, j->agent, j->owner, j->label);
+            if (a >= 0) sb_printf(&b, "%s: %s", bd->team.v[a].f[TC_ROLE], what);
+            else sb_puts(&b, j->label);
+            free(who); free(what);
+            if (j->has_since) {
+                char sp[64];
+                span_str(now > j->since ? now - j->since : 0.0, sp, sizeof(sp));
+                sb_printf(&b, " (%s)", sp);
+            }
+        }
+        if (!d->njobs && !*d->state) sb_puts(&b, "nothing said of it");
+        tl_push(tl, d->holders ? TAG_JOB : !d->njobs && !strcmp(d->state, "free") ? TAG_IDLE : TAG_WAIT, b.s);
+        sb_free(&b);
+    }
+}
+
 /* ALL: the idle groups' agents too. The lines of the agent whose id is SEL are whole, on lines of WIDTH columns, with
  * its files and its id. */
 static TableLines build_group_lines(const BoardData *bd, double now, bool all, const char *sel, int width) {
@@ -2890,6 +2963,7 @@ static TableLines build_group_lines(const BoardData *bd, double now, bool all, c
             jobs[(a < 0 ? t->len : (size_t)a) * 2 + (size_t)g]++;
         }
     for (size_t i = 0; i < t->bad.len; i++) tl_push(&tl, TAG_BAD, t->bad.v[i]);
+    push_devices(&tl, bd, now);
 
     for (size_t first = 0; first < t->len; first++) {
         const char *group = t->v[first].f[TC_GROUP];
