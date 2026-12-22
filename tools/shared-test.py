@@ -550,18 +550,25 @@ class Host:
             cleanup = 'rm -f %s %s\n' % (pgfile, shlex.quote(rsock) if rsock else '')
             script = 'ps -o pgid= -p $$ > %s\n%s%s\n%s' % (pgfile, env_crsh, script.rstrip('\n'), cleanup)
         out = open(log, 'ab') if log else subprocess.PIPE
+        let_go = None
         try:
             keep = (SLOT_FD,) if not self.ssh and slot_fd_open() else ()
             p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=out, stderr=subprocess.STDOUT if log else
                                  subprocess.PIPE, pass_fds=keep)
             p.pgfile = pgfile
             self.procs.append(p)
-            data, err = p.communicate(script.encode(), timeout=timeout)
+            if self.ssh:
+                let_go = hold_line(p, tied(script).encode())
+                data, err = p.communicate(timeout=timeout)
+            else:
+                data, err = p.communicate(script.encode(), timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill()
             p.communicate()
             raise HostError('%s: no answer in %d s' % (self.name, timeout))
         finally:
+            if let_go:
+                let_go()
             if log:
                 out.close()
         if self.ssh and p.returncode == 255:
@@ -571,6 +578,66 @@ class Host:
                 words = ' | '.join(lines[-2:]) + ' (%s)' % log
             raise HostError('%s: ssh %s failed: %s' % (self.name, self.ssh, words[-400:] or 'no words'))
         return p.returncode, data or b''
+
+
+# What a run started on another machine ends with the run, however that ended (2026-12-22: a run killed here went on for an
+# hour on two machines, the tree of its slot and their CPUs with it). The ssh's stdin stays open for as long as the run
+# lives, a byte in it every BEAT seconds: the kernel closes it with the last process that has it, after a SIGKILL too.
+# Over there a watch of its own session reads it, and at its end, or after QUIET seconds without a byte (the network, a
+# machine asleep), it ends the command's process group.
+BEAT = 30
+QUIET = float(os.environ.get('SHARED_TEST_QUIET', 600))  # the variable: the gate test's
+WATCH_PY = r'''
+import os, select, signal, sys, time
+group = int(sys.argv[1])
+os.setsid()
+while select.select([3], [], [], float(sys.argv[2]))[0] and os.read(3, 4096):
+    pass
+for sig, rest in ((signal.SIGTERM, 5), (signal.SIGKILL, 0)):
+    try:
+        os.killpg(group, sig)
+    except OSError:
+        break
+    time.sleep(rest)
+'''
+
+
+def tied(body):
+    """BODY, a script for `ssh HOST sh -s`, with that watch beside it. One braced command: the shell has read all of it
+    before the watch reads the same stdin"""
+    return '''{ exec 3<&0
+python3 -c %s "$(ps -o pgid= -p $$ | tr -d ' ')" %g > /dev/null 2>&1 < /dev/null &
+W=$!
+(
+%s
+) 3<&- < /dev/null &
+wait $!; rc=$?
+kill $W 2>/dev/null; exit $rc
+}
+# the end
+''' % (shlex.quote(WATCH_PY), QUIET, body.rstrip('\n'))
+
+
+def hold_line(p, text):
+    """TEXT (bytes) to P's stdin, which then stays open with a byte every BEAT seconds. The function that lets it go"""
+    pipe, p.stdin, over = p.stdin, None, threading.Event()
+
+    def beat():
+        with contextlib.suppress(OSError, ValueError):
+            pipe.write(text)
+            pipe.flush()
+            while not over.wait(BEAT):
+                pipe.write(b'\n')
+                pipe.flush()
+    t = threading.Thread(target=beat, daemon=True)
+    t.start()
+
+    def let_go():
+        over.set()
+        t.join(5)
+        with contextlib.suppress(OSError, ValueError):
+            pipe.close()
+    return let_go
 
 
 ENV = 'LC_ALL=C; export LC_ALL; GIT_TERMINAL_PROMPT=0; GIT_ASKPASS=/bin/false; export GIT_TERMINAL_PROMPT GIT_ASKPASS\n'
@@ -3599,8 +3666,9 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
             lines.append('exit "$RC"')
             rscript = script('\n'.join(lines))
             p = subprocess.Popen(ssh_cmd, stdin=subprocess.PIPE)
+            let_go = hold_line(p, tied(rscript).encode())
             try:
-                p.communicate(rscript.encode(), timeout=a.timeout)
+                p.communicate(timeout=a.timeout)
                 rc = p.returncode
             except subprocess.TimeoutExpired:
                 _kill_remote_pg()
@@ -3613,6 +3681,8 @@ def _cmd_build_exec(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_sr
                 p.kill()
                 p.communicate()
                 raise
+            finally:
+                let_go()
             if srv is not None:
                 say('cache (%s): %s' % (host_name, srv.store.summary()))
     finally:

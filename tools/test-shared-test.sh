@@ -241,12 +241,13 @@ S
 # also gives the workstation room: it has none while $FAKE/wsfull is there)
 cat > "$F/bin/ssh" <<'S'
 #!/bin/bash
-script=$(cat)
+# the script ends at its last line; what follows on stdin is the line that the run holds, which goes on to the shell
+script=; while IFS= read -r l; do script+=$l$'\n'; [ "$l" = "# the end" ] && break; done
 case ${FAKE_SSH_DIES:-} in
   all) echo "ssh: connect to host far port 22: Connection refused" >&2; exit 255 ;;
   run) grep -q run-tests.py <<<"$script" && { rm -f "$FAKE/wsfull"; echo "ssh: Connection reset by far" >&2; exit 255; } ;;
 esac
-printf '%s\n' "$script" | sh -s
+exec setsid sh -s < <(printf '%s' "$script"; exec cat 2> /dev/null)
 S
 chmod +x "$F/bin/"* "$F/lock.sh"
 R=$T/area/xspe; mkdir -p "$R/tools/ci" "$R/tests/golden"
@@ -264,6 +265,7 @@ def main(argv):
     if hold:
         open(os.path.join(os.environ['FAKE'], 'holding'), 'a').write('%s %s\n' % (hold, os.getcwd()))
         t0 = time.time()
+        open(os.path.join(os.environ['FAKE'], 'pid-' + hold), 'w').write(str(os.getpid()))
         while time.time() - t0 < 120 and not any(os.path.exists(os.path.join(os.environ['FAKE'], 'release-' + x))
                                                  for x in (hold, 'all')):
             time.sleep(0.1)
@@ -462,6 +464,18 @@ kill -TERM $pe; wait $pe; re=$?
 out=$(cat "$T/e.out")
 check "SIGTERM stops a run as Ctrl-C does: its report, exit 130" '[ $re = 130 ] && has "stopped: the report has what finished" "$out" && has "report: " "$out"'
 touch "$F/release-p3"
+
+# a run on another machine ends with this side, however that ended
+gone() { local i; for i in $(seq 150); do kill -0 "$1" 2>/dev/null || return 0; sleep 0.1; done; return 1; }
+(FAKE_HOLD=far1 exec python3 -I $TOOLS/shared-test.py HEAD good1 --hosts far) > "$T/f.out" 2>&1 & pf=$!
+wait_for "$F/holding" "far1 " 1; r=$(cat "$F/pid-far1"); up=0; sleep 1; kill -0 "$r" && up=1
+kill -KILL $pf; wait $pf 2>/dev/null
+check "a run killed with KILL: its batch on the other machine ends too" '[ $up = 1 ] && gone "$r"'
+(SHARED_TEST_QUIET=2 FAKE_HOLD=far2 exec python3 -I $TOOLS/shared-test.py HEAD good1 --hosts far) > "$T/f.out" 2>&1 & pf=$!
+wait_for "$F/holding" "far2 " 1; r=$(cat "$F/pid-far2")
+gone "$r"; rc=$?; out=$(cat "$T/f.out")
+check "no byte from this side for QUIET seconds: the batch there ends" '[ $rc = 0 ]'
+kill -KILL $pf 2>/dev/null; wait $pf 2>/dev/null
 
 git -C "$R" worktree add -q --detach "$T/caller" HEAD
 out=$(cd "$T/caller" && $ST HEAD good1 good2 --accept 2>&1) rc=$?
@@ -814,7 +828,8 @@ cat > "$T/fakebin/ssh" <<'EOS'
 #!/bin/sh
 case "$*" in
   *"sh -s"*)
-    body=$(cat)
+    body=; while IFS= read -r l; do body="$body$l
+"; [ "$l" = "# the end" ] && break; done
     case "$body" in
       *"offload_busy"*)
         printf 'os Linux\nncpu 4\nmem_mb 4096\nfree_mb 10000\nload 0.1\nrun 0\nhas_rsync 0\nhas_crsh 0\nhas_ccache 0\noffload_busy 0\n'
