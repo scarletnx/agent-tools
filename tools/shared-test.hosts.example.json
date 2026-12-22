@@ -38,6 +38,9 @@
       "build": "/srv/build-area/build/phone-results",
       "lanes": 6, "screen_lanes": 3, "speed": 0.8, "mem_floor": 1500, "mem_start": 700, "cpu": "-march=armv8-a",
       "fast": "/srv/tools/fast.sh", "device": "phone"
+    },
+    "gh": {
+      "github": "OWNER/xspe-ci", "build": "/srv/build-area/build/github-results", "jobs": 10, "speed": 1.0, "min_work": 60
     }
   }
 }

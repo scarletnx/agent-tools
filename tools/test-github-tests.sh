@@ -1,0 +1,200 @@
+#!/bin/bash
+# Gate test of tools/github-tests.py and of shared-test.py's "github" hosts, with a fake gh whose workflow is the workflow's own script, given by
+# RUN_LIST (a copy of the public repository's run-list.py below when it is unset): what is sent, what is refused (a commit that is not public, this
+# machine's name in the list), ctil built only when it is new, results in the JUnit form, a part that dies, a test that fails there and passes here.
+set -u
+export LC_ALL=C.UTF-8
+TOOLS=$(cd "$(dirname "$0")" && pwd)
+T=$(mktemp -d "${TMPDIR:-/tmp}/github-tests-test.XXXXXX"); trap 'rm -rf "$T"' EXIT
+fails=0
+check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "${out:-}" | tail -15 | sed "s/^/     | /"; fails=$((fails + 1)); fi; }
+has() { grep -qF -- "$1" <<<"$2"; }
+CMAKE=$(command -v cmake)
+export XDG_STATE_HOME=$T/state AGENT_BOARD_FILE=$T/state/board.jsonl CLAUDE_LOCK_DIR=$T/locks FAKE=$T GITHUB_TESTS_GH=$T/bin/gh GITHUB_TESTS_LOOK=0.2
+mkdir -p "$T/bin" "$T/build/tools/ctil" "$T/build/opts" "$T/xspe/tests/golden" "$T/xspe/tools/ci" "$T/xspe/tools/ctil"
+R=$T/xspe
+# the fake xspe: golden.cmake's outline, a ctil that says its files
+cat > "$R/tests/golden.cmake" <<'S'
+string(SUBSTRING "${CTIL_OPTS}" 1 -1 opts)
+execute_process(COMMAND ${CTIL} ${opts} ${INPUT} OUTPUT_VARIABLE out ERROR_VARIABLE out RESULT_VARIABLE rc)
+string(REPLACE "${SRC}" "<src>" text "${out}")
+file(READ "${EXPECTED}" want)
+if(NOT text STREQUAL want)
+    file(WRITE "${BIN}/tests/golden/${GOT}.got" "${text}")
+    message(FATAL_ERROR "output differs")
+endif()
+S
+for t in good odd wrong; do echo "$t" > "$R/tests/$t.lisp"; echo "<src>/tests/$t.lisp" > "$R/tests/golden/$t.out"; done
+echo other > "$R/tests/golden/wrong.out"; echo 'src/core/a.lisp' > "$R/tools/ctil/CMakeLists.txt"
+# ctil says "odd" otherwise where ODD is set: a machine there that differs from this one
+printf '#!/bin/bash\ngrep -q home "$1" && echo opts; for f in "${@:2}"; do echo "$f"; [ -z "${ODD:-}" ] || [[ $f != *odd* ]] || echo odd; done\n' > "$T/ctil"; chmod +x "$T/ctil"; cp "$T/ctil" "$T/build/tools/ctil/ctil"
+gitc() { git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
+cat > "$R/tools/ci/run-tests.py" <<'S'
+import os, sys, types
+class Refused(Exception): pass
+at = types.SimpleNamespace(GATE_FIXTURES=set())
+if __name__ == '__main__':
+    b = sys.argv[sys.argv.index('--build') + 1]; os.makedirs(b + '/Testing/run-tests', exist_ok=True)
+    names = [x for x in sys.argv[1:] if not x.startswith('-') and x != b and not x.isdigit()]
+    open(b + '/Testing/run-tests/pc.xml', 'w').write('<testsuite>%s</testsuite>' % ''.join(
+        '<testcase name="%s" time="1" status="run"/>' % n if n != 'wrong' else
+        '<testcase name="wrong" time="1" status="fail"><failure message="Failed"/></testcase>' for n in names))
+S
+gitc init -q; gitc add -A; gitc commit -qm one; SHA=$(gitc rev-parse HEAD)
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_SEARCH_CACHE:PATH=/pc/search\n' "$R" > "$T/build/CMakeCache.txt"
+printf -- '--set "search-cache=/pc/search"\n--set "cal=%s/tests/good.lisp"\n' "$R" > "$T/build/opts/a.rsp"
+python3 - "$T" "$R" "$CMAKE" <<'E'
+import json, sys
+T, R, cmake = sys.argv[1:]
+def t(name, **p):
+    return {'name': name, 'properties': [{'name': k, 'value': v} for k, v in p.items()], 'command': [cmake, '-DCTIL=%s/build/tools/ctil/ctil' % T,
+        '-DCTIL_OPTS=@%s/build/opts/a.rsp' % T, '-DMODE=--eval', '-DINPUT=%s/tests/%s.lisp' % (R, name), '-DEXPECTED=%s/tests/golden/%s.out' % (R, name),
+        '-DGOT=%s.out' % name, '-DSRC=' + R, '-DBIN=%s/build' % T, '-P', R + '/tests/golden.cmake']}
+json.dump({'tests': [t('good'), t('odd'), t('wrong'), {'name': 'pc', 'command': ['/bin/true'], 'properties': []}]}, open(T + '/build/tests.json', 'w'))
+E
+printf '#!/bin/sh\ncat "$2/tests.json"\n' > "$T/bin/ctest"
+cat > "$T/run-list.py" <<'S'
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""run-list.py --part K --out FILE [--src DIR] [--ctil BIN]: part K of $LIST, golden tests of the xspe tree DIR (here) with BIN (ctil-bin/ctil).
+
+$LIST is base64 of xz of json: {"files": [path...], "tests": {name: [options, mode, ranges, expected, got, seconds, wide]}, "parts": [[name...]...]}.
+Paths are the tree's own; "@S@" in an option is the tree. RANGES are [first, last] of "files": what ctil reads, in order. Each test is what xspe
+registers: `cmake -DCTIL=... -P tests/golden.cmake`, which compares. As many at once as there are CPUs; a WIDE one (a search over ctil's workers)
+first and alone, with a worker for each CPU.
+
+FILE: {"cpu": model, "cpus": N, "tests": {name: [pass|fail|timeout, seconds, words, output]}}; words and output (what ctil said, when it is not
+the golden's) only for a test that did not pass. Exit 0 when every test ran, whatever became of it: the caller judges."""
+import argparse, base64, concurrent.futures, difflib, json, lzma, os, subprocess, sys, tempfile, time
+
+ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+ap.add_argument('--part', type=int, required=True)
+ap.add_argument('--out', required=True)
+ap.add_argument('--src', default=os.getcwd())
+ap.add_argument('--ctil', default='ctil-bin/ctil')
+a = ap.parse_args()
+src, ctil, n = os.path.abspath(a.src), os.path.abspath(a.ctil), os.cpu_count()
+job = json.loads(lzma.decompress(base64.b64decode(os.environ['LIST'])))
+names = job['parts'][a.part]
+BIN = tempfile.mkdtemp(prefix='golden-')
+os.makedirs(os.path.join(BIN, 'tests', 'golden'))
+
+
+def one(name):
+    opts, mode, ranges, expected, got, seconds, wide = job['tests'][name]
+    out, skip = [], False
+    for w in opts:
+        out.append(str(n) if skip and wide else w.replace('@S@', src))  # any other test's own count is part of what it tests
+        skip = w == '--workers'
+    rsp = os.path.join(BIN, name + '.opts')
+    with open(rsp, 'w') as f:
+        f.writelines('"%s"\n' % w.replace('"', '"\'"\'"') for w in out)
+    files = [os.path.join(src, job['files'][i]) for x, y in ranges for i in range(x, y + 1)]
+    want = os.path.join(src, expected)
+    cmd = ['cmake', '-DCTIL=' + ctil, '-DRUN_CACHE=OFF', '-DCTIL_OPTS=@' + rsp, '-DMODE=' + mode, '-DINPUT=' + ';'.join(files),
+           '-DEXPECTED=' + want, '-DGOT=' + got, '-DACCEPT=OFF', '-DSRC=' + src, '-DBIN=' + BIN, '-P', os.path.join(src, 'tests/golden.cmake')]
+    t = time.time()
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, errors='replace', timeout=seconds, cwd=BIN)
+    except subprocess.TimeoutExpired:
+        return name, ['timeout', time.time() - t, 'past %d s' % seconds, '']
+    if r.returncode == 0:
+        return name, ['pass', time.time() - t, '', '']
+    said = os.path.join(BIN, 'tests', 'golden', got + '.got')
+    said = open(said, errors='replace').read() if os.path.isfile(said) else ''
+    gold = open(want, errors='replace').read() if os.path.isfile(want) else ''
+    diff = ''.join(list(difflib.unified_diff(gold.splitlines(True), said.splitlines(True), 'golden', 'github', n=0))[:60]) if said else ''
+    return name, ['fail', time.time() - t, diff + (r.stdout + r.stderr)[-3000:], said[:400000]]
+
+
+res = {}
+wide = [x for x in names if job['tests'][x][6]]
+for lanes, group in ((1, wide), (n, [x for x in names if x not in wide])):
+    with concurrent.futures.ThreadPoolExecutor(lanes) as ex:
+        for name, r in ex.map(one, group):
+            res[name] = r
+            print('%-7s %8.2f s  %s' % (r[0], r[1], name), flush=True)
+            if r[0] != 'pass':
+                print('\n'.join('    ' + l for l in r[2].splitlines()[:30]), flush=True)
+cpu = next((l.split(':', 1)[1].strip() for l in open('/proc/cpuinfo') if l.startswith('model name')), '?')
+json.dump({'cpu': cpu, 'cpus': n, 'tests': res}, open(a.out, 'w'))
+bad = [x for x in res if res[x][0] != 'pass']
+line = 'part %d: %d tests, %d pass, %d not%s; %s' % (a.part, len(res), len(res) - len(bad), len(bad), (': ' + ' '.join(bad)) if bad else '', cpu)
+print(line)
+if os.environ.get('GITHUB_STEP_SUMMARY'):
+    open(os.environ['GITHUB_STEP_SUMMARY'], 'a').write(line + '\n')
+sys.exit(0)
+S
+[ -z "${RUN_LIST:-}" ] || cp "$RUN_LIST" "$T/run-list.py"
+# the fake gh: a dispatch runs the parts at once; a look says what became of them
+cat > "$T/bin/gh" <<'S'
+#!/usr/bin/env python3
+import json, os, re, shutil, subprocess, sys
+F, a = os.environ['FAKE'], sys.argv[1:]
+open(F + '/gh.log', 'a').write(' '.join(a[:3]) + '\n')
+if a[:2] == ['workflow', 'run']:
+    d = json.load(sys.stdin); json.dump(d, open(F + '/sent.json', 'w')); os.makedirs(F + '/results', exist_ok=True)
+    for f in os.listdir(F + '/results'): os.unlink(F + '/results/' + f)
+    for k in json.loads(d['parts']):
+        if os.path.exists(F + '/dies') and k == 0: continue
+        subprocess.run([sys.executable, F + '/run-list.py', '--part', str(k), '--out', '%s/results/result-%d.json' % (F, k), '--src', F + '/xspe', '--ctil', F + '/ctil'],
+                       env=dict(os.environ, LIST=d['list'], ODD='1'), stdout=subprocess.DEVNULL, check=True)
+    print('https://github.com/o/r/actions/runs/77')
+elif a[:2] == ['api', 'graphql']:
+    q = ' '.join(a)
+    if 'object(oid' in q: print(json.dumps({'data': {'repository': {'object': None if os.path.exists(F + '/private') else {'oid': 'x'}}}}))
+    else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
+                                                                'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}}}}))
+elif a[:2] == ['run', 'download']: shutil.copytree(F + '/results', a[a.index('-D') + 1], dirs_exist_ok=True)
+S
+chmod +x "$T/bin/"*; export PATH=$T/bin:$PATH
+GT="python3 -I $TOOLS/github-tests.py"; RUN="$GT run --build $T/build --repo o/r --out $T/out"
+out=$($GT prepare --build $T/build --repo o/r 2>&1); rc=$?
+check "prepare: a public commit, the tests that are ctil on the tree's files" '[ $rc = 0 ] && [ "$(sed "1,/@@NAMES/d" <<<"$out" | tr "\n" " ")" = "good odd wrong " ]'
+touch "$T/private"; out=$($GT prepare --build $T/build --repo o/r 2>&1); rc=$?; out2=$($RUN good 2>&1); rm "$T/private"
+check "a commit that is not public is refused, with a word; nothing is sent" '[ $rc = 2 ] && has "push it first" "$out" && has "push it first" "$out2" && [ ! -e "$T/sent.json" ]'
+out=$($RUN good wrong 2>&1); rc=$?
+check "run: one passes, one fails: exit 1" '[ $rc = 1 ] && has "1 passed, 1 did not: wrong" "$out"'
+check "run: the JUnit file has the difference, got/ the output" 'has "+&lt;src&gt;/tests/wrong.lisp" "$(cat "$T/out/github.xml")" && [ -s "$T/out/got/wrong.github" ]'
+check "run: a new ctil is built there first" 'grep -q "\"ctil\": \"build\"" "$T/sent.json"'
+python3 - "$T" "$SHA" <<'E'
+import base64, json, lzma, sys
+d = json.load(open(sys.argv[1] + '/sent.json')); t = lzma.decompress(base64.b64decode(d['list'])).decode()
+assert d['sha'] == sys.argv[2] and '@S@/tests/good.lisp' in t and sys.argv[1] not in json.dumps(d) + t and 'search' not in t, t
+E
+rc=$?; check "run: what is sent has the commit whole, no folder of this machine, no cache" '[ $rc = 0 ]'
+out=$($RUN good 2>&1); rc=$?
+check "run: the same ctil is not built again" '[ $rc = 0 ] && has "ctil kept there" "$out" && grep -q "\"ctil\": \"kept\"" "$T/sent.json"'
+check "run: one request to start, one for the results" '[ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ] && [ "$(grep -c "^run download" "$T/gh.log")" = 2 ] && ! grep -q "^run view\|^run list" "$T/gh.log"'
+rm "$T/sent.json"; printf -- '--set "who=%s"\n' "$(id -un)-secret" > "$T/build/opts/a.rsp"; out=$($RUN good 2>&1); rc=$?
+printf -- '--set "search-cache=/pc/search"\n' > "$T/build/opts/a.rsp"
+check "run: a list with this machine's user in it is refused, and not sent" '[ $rc = 2 ] && has "names this machine" "$out" && [ ! -e "$T/sent.json" ]'
+touch "$T/dies"; out=$(echo '{"good": 900, "wrong": 1}' > "$T/w.json"; $RUN --weights "$T/w.json" good wrong 2>&1); rc=$?; rm "$T/dies"
+check "run: a part that died: exit 3, the others' results kept" '[ $rc = 3 ] && has "1 of 2 tests have no result" "$out" && has "\"wrong\"" "$(cat "$T/out/github.xml")"'
+out=$($GT watch https://github.com/o/r/actions/runs/77 2>&1); rc=$?
+check "watch: the run's end, by looks alone" '[ $rc = 0 ] && [ "$out" = "completed success" ]'
+
+# ---- shared-test.py
+cat > "$T/bin/cmake" <<S
+#!/bin/bash
+case "\$*" in *-B*) echo "-- Build files have been written" ;; *) exec $CMAKE "\$@" ;; esac
+S
+printf '#!/bin/sh\ncase $1 in line) echo "cpu free | builds 1/10 | gpu free" ;; build) shift; exec "$@" ;; esac\n' > "$T/lock.sh"; chmod +x "$T/bin/cmake" "$T/lock.sh"
+sed -i "s#^CMAKE_HOME.*#CMAKE_HOME_DIRECTORY:INTERNAL=$T/st-src#" "$T/build/CMakeCache.txt"; sed -i "s#$R#$T/st-src#g" "$T/build/tests.json"
+echo "0.00 0.00 0.00 1/100 1" > "$T/loadavg"
+echo "{\"archive\": \"$T/archive\", \"cost_data\": [], \"slots\": 1, \"hosts\": {
+ \"ws\": {\"repo\": \"$R\", \"src\": \"$T/st-src\", \"build\": \"$T/build\", \"cap\": 4, \"lock\": \"$T/lock.sh\"},
+ \"gh\": {\"github\": \"o/r\", \"jobs\": 2, \"build\": \"$T/gh-out\", \"speed\": 1.0}}}" > "$T/hosts.json"
+ST="env SHARED_TEST_HOSTS=$T/hosts.json SHARED_TEST_LOADAVG=$T/loadavg python3 -I $TOOLS/shared-test.py"
+tsv() { cat "$(ls -td "$T"/archive/*/*/ | head -1)report.tsv"; }
+out=$($ST HEAD good --hosts gh 2>&1); rc=$?
+check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf "good\tpass\tgh")" "$(tsv)"'
+out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
+check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
+sed -i 's/"cap": 4/"cap": 4, "speed": 0.01/' "$T/hosts.json"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
+( until [ -e "$T/sent2" ]; do grep -q . "$T/archive"/*/*/logs/gh-b1.log 2>/dev/null && touch "$T/sent2"; sleep 0.1; done; echo "0.00 0.00 0.00 1/100 1" > "$T/loadavg" ) &
+out=$($ST HEAD odd wrong good 2>&1); rc=$?; wait
+check "shared-test: what fails on GitHub runs again here; one that passes here is said, with its output there, exit 1" '[ $rc = 1 ] && has "did not pass on GitHub and pass here (1)" "$out" && has "+odd" "$out" && has "$(printf "odd\tpass\tws")" "$(tsv)" && has "$(printf "wrong\tfail\tws")" "$(tsv)"'
+sed -i 's/"jobs": 2,/"jobs": 2, "min_work": 500,/' "$T/hosts.json"; : > "$T/gh.log"; out=$($ST HEAD good 2>&1); rc=$?
+check "shared-test: min_work: little work stays here while there is room" '[ $rc = 0 ] && ! grep -q "^workflow run" "$T/gh.log" && has "$(printf "good\tpass\tws")" "$(tsv)"'
+echo; [ $fails = 0 ] && echo "test-github-tests: all passed" || { echo "test-github-tests: $fails FAILED"; exit 1; }

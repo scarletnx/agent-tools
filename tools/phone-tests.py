@@ -154,8 +154,9 @@ def phone_args(test, src, there, search='', lanes=1):
     words, out, skip = rsp_words(open(f).read()) if f else [], [], False
     for w in words:
         if skip:
-            # one lane, one process: the output is the same with any count (docs/ctil.md)
-            w, skip = str(lanes) if wide(test) else '1', False
+            # a wide test's is the build's count of CPUs, and its output the same with any (docs/ctil.md); another test's own
+            # count, two to four, is part of what it tests (core_worker says it)
+            w, skip = str(lanes) if wide(test) else w, False
         elif w == '--workers':
             skip = True
         elif w == 'search-cache=' + search:

@@ -1,0 +1,315 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""github-tests.py: xspe's evaluator tests on GitHub's machines, through a public repository of workflows.
+
+  github-tests.py probe   --jobs N                                    the room there, as shared-test.py's load probe
+  github-tests.py prepare --build B --repo R                          is B's commit public? Then the tests it can take
+  github-tests.py run     --build B --repo R --out DIR [--jobs N] [--timeout S] [--weights F] NAME...
+  github-tests.py watch   URL                                         waits for a run: "completed success", exit 0, 1 or 9
+
+What can go there is what a phone can run (phone-tests.py's rule, read from each test's own command): golden.cmake over the
+tree's ctil on the tree's own files, nothing generated, no kit, no GPU. A machine there has CPUS CPUs and a model that
+varies, so nothing timed goes there. `run` deals the tests out to parts of about PART seconds of work, N at most, starts R's
+workflow tests.yml once with the whole list, and reads the one file it gives back. R's run-list.py runs each test as xspe
+registers it, the comparison too. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's.
+
+R is public, and so is its log: a commit that github.com does not have is refused (push it first), and so is a list with
+this machine's name, its user or a folder of it in it. Nothing else of this machine is sent.
+
+GitHub counts requests, 5,000 an hour of each kind: a run costs one to start and two for its results (REST), and a look each
+LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by GitHub; this side remembers for
+KEEP days which it has seen built, so that only a new one waits for a build first.
+
+Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not do it (a part that died: what the others gave
+counts); `watch` 9 when there is no answer."""
+import argparse, base64, contextlib, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket, subprocess, sys
+import tempfile, time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+spec = importlib.util.spec_from_file_location('phone_tests', os.path.join(HERE, 'phone-tests.py'))
+sys.dont_write_bytecode = True
+pt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pt)
+
+GH = os.environ.get('GITHUB_TESTS_GH') or os.path.join(HERE, 'gh.sh')
+XSPE = 'scarletnx/xspe'
+CPUS = 4        # of a machine there
+PART = 240      # seconds of work, at this machine's speed, that a part gets before there is another
+LOOK = float(os.environ.get('GITHUB_TESTS_LOOK', 30))  # seconds between two looks; the variable: the gate test's
+KEEP = 6        # days: GitHub drops a cache that nobody used for seven
+LIMIT = 65000   # letters of a workflow's inputs, all together
+
+
+class NoAnswer(Exception):
+    """GitHub did not do it: exit 3"""
+
+
+def gh(*args, data=None, timeout=60, tries=3):
+    """gh's stdout; a failure is tried again, then NoAnswer with its words"""
+    for k in range(tries):
+        try:
+            r = subprocess.run([GH, *args], input=data, capture_output=True, text=True, timeout=timeout)
+            if r.returncode == 0:
+                return r.stdout
+            words = (r.stderr or r.stdout).strip()[-300:]
+        except subprocess.TimeoutExpired:
+            words = 'no answer in %d s' % timeout
+        if k + 1 < tries:
+            time.sleep(min(LOOK, 5 * (k + 1)))
+    raise NoAnswer('gh %s: %s' % (' '.join(args[:3]), words))
+
+
+def graphql(query, **values):
+    args = [x for k, v in values.items() for x in ('-f', '%s=%s' % (k, v))]
+    return json.loads(gh('api', 'graphql', '-f', 'query=' + query, *args))['data']
+
+
+def public(sha):
+    """does github.com have the commit SHA of xspe? One that is only here is refused: another machine cannot fetch it"""
+    owner, name = XSPE.split('/')
+    d = graphql('query($o:String!,$n:String!,$s:GitObjectID!){repository(owner:$o,name:$n){object(oid:$s){oid}}}', o=owner, n=name, s=sha)
+    if not (d.get('repository') or {}).get('object'):
+        raise pt.Refused('%s is not on github.com/%s: push it first' % (sha[:12], XSPE))
+
+
+# ---------------------------------------------------------------- the list
+
+def ranges(numbers):
+    out = []
+    for i in numbers:
+        if out and out[-1][1] + 1 == i:
+            out[-1][1] = i
+        else:
+            out.append([i, i])
+    return out
+
+
+def deal(names, weights, wide, jobs):
+    """NAMES in at most JOBS parts, about PART seconds of work each: the heaviest first, each to the part with the least. A
+    WIDE one has a machine to itself while it runs: it counts for all its CPUs"""
+    cost = {n: weights.get(n, 10.0) * (CPUS if n in wide else 1) for n in names}
+    k = max(1, min(jobs, len(names), math.ceil(sum(cost.values()) / PART)))
+    parts, load = [[] for _ in range(k)], [0.0] * k
+    for n in sorted(names, key=lambda n: (-cost[n], n)):
+        i = load.index(min(load))
+        parts[i].append(n)
+        load[i] += cost[n]
+    return [p for p in parts if p]
+
+
+def the_list(tree, tests, names, parts, timeout):
+    """run-list.py's json for NAMES of TREE"""
+    files, out = {}, {}
+    for n in names:
+        c = tests[n]['command']
+        f = pt.cmake_arg(c, 'CTIL_OPTS').lstrip('@')
+        opts = [w.replace(tree.src, '@S@') for w in (pt.rsp_words(open(f).read()) if f else [])]
+        # its searches are kept nowhere there: the option goes, with the --set before it
+        while any(w.startswith('search-cache=') for w in opts):
+            i = next(i for i, w in enumerate(opts) if w.startswith('search-cache='))
+            del opts[i - 1:i + 1]
+        reads = [files.setdefault(p[len(tree.src) + 1:], len(files)) for p in pt.cmake_arg(c, 'INPUT').split(';')]
+        want = pt.cmake_arg(c, 'EXPECTED')
+        if not want.startswith(tree.src + '/'):
+            raise pt.Refused('%s: its golden %s is not in the source tree' % (n, want))
+        out[n] = [opts, pt.cmake_arg(c, 'MODE'), ranges(reads), want[len(tree.src) + 1:], pt.cmake_arg(c, 'GOT') or n + '.out',
+                  pt.seconds_for(tests[n], timeout, 0.5), pt.wide(tests[n])]
+    return json.dumps({'files': list(files), 'tests': out, 'parts': parts}, separators=(',', ':'))
+
+
+def leaks(text, tree):
+    """the words of this machine that TEXT has: its user, its name, its folders"""
+    own = {os.path.expanduser('~'), '/home/', getpass.getuser(), socket.gethostname(), tree.src, tree.build}
+    return sorted(w for w in own if len(w) > 2 and w.lower() in text.lower())
+
+
+def packed(text):
+    return base64.b64encode(lzma.compress(text.encode(), preset=9 | lzma.PRESET_EXTREME)).decode()
+
+
+# ---------------------------------------------------------------- which ctil GitHub has
+
+def ctil_key(src):
+    """what SRC's ctil is made from, as one word: the folders of its C and of its build, and each source that those CMake files
+    name. Only this side's memory of what was built goes by it; the workflow has a key of its own, from the same files"""
+    git = lambda *x: subprocess.run(['git', '-C', src, *x], capture_output=True, text=True).stdout
+    named = sorted(set(re.findall(r'src/[A-Za-z0-9_/.-]+\.(?:lisp|c|h)', git(
+        'grep', '-h', 'src/', 'HEAD', '--', 'tools/ctil/CMakeLists.txt', 'tools/ctil/host.cmake', 'cmake/*.cmake', 'cmake/*.lisp'))))
+    return hashlib.sha256(git('ls-tree', '-r', 'HEAD', '--', 'tools/btil', 'tools/ctil', 'cmake', 'CMakeLists.txt',
+                              'cpmfile.json', *named).encode()).hexdigest()[:32]
+
+
+def memory():
+    state = os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state')
+    return os.path.join(state, 'github-tests', 'ctil.json')
+
+
+def built(repo, key, now=None):
+    """has GitHub had REPO's ctil KEY within KEEP days? With NOW, it has it now"""
+    path, d = memory(), {}
+    with contextlib.suppress(OSError, ValueError):
+        d = json.load(open(path))
+    if now:
+        d = {k: t for k, t in d.items() if now - t < KEEP * 86400}
+        d['%s %s' % (repo, key)] = now
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open('%s.%d' % (path, os.getpid()), 'w') as f:
+            json.dump(d, f)
+        os.replace('%s.%d' % (path, os.getpid()), path)
+    return time.time() - d.get('%s %s' % (repo, key), 0) < KEEP * 86400
+
+
+# ---------------------------------------------------------------- a run there
+
+def look(url):
+    """(status, conclusion, {job: (status, conclusion)}) of the run at URL"""
+    d = graphql('query($u:URI!){resource(url:$u){... on WorkflowRun{checkSuite{status conclusion '
+                'checkRuns(first:40){nodes{name status conclusion}}}}}}', u=url)
+    s = (d.get('resource') or {}).get('checkSuite')
+    if not s:
+        raise NoAnswer('GitHub knows no run at %s' % url)
+    return s['status'].lower(), (s['conclusion'] or '').lower(), {
+        n['name']: (n['status'].lower(), (n['conclusion'] or '').lower()) for n in s['checkRuns']['nodes']}
+
+
+def wait(url, limit, said=lambda jobs: None):
+    """the conclusion of the run at URL, looked at each LOOK seconds; NoAnswer after LIMIT seconds or ten looks without one"""
+    end, lost = time.time() + limit, 0
+    while time.time() < end:
+        time.sleep(LOOK)
+        try:
+            status, conclusion, jobs = look(url)
+            lost = 0
+        except (NoAnswer, ValueError, KeyError) as e:
+            lost += 1
+            if lost >= 10:
+                raise NoAnswer('ten looks without an answer; last: %s' % e)
+            continue
+        said(jobs)
+        if status == 'completed':
+            return conclusion
+    raise NoAnswer('%s is not through after %d s' % (url, limit))
+
+
+def cmd_watch(a):
+    try:
+        c = wait(a.url, a.limit)
+    except NoAnswer as e:
+        print('github-tests: %s' % e, file=sys.stderr)
+        return 9
+    print('completed %s' % c)
+    return 0 if c == 'success' else 1
+
+
+def cmd_probe(a):
+    print('load 0\nrun 0\nncpu %d' % (a.jobs * CPUS))
+    return 0
+
+
+def cmd_prepare(a):
+    tree = pt.Tree(a.build)
+    public(tree.commit())
+    names = sorted(pt.selectable(tree, CPUS))
+    print('github: %s is public, %d tests' % (tree.commit()[:10], len(names)))
+    print('@@NAMES')
+    print('\n'.join(names))
+    return 0
+
+
+def cmd_run(a):
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(os.path.join(a.out, 'github.xml'))
+    tree, began = pt.Tree(a.build), time.time()
+    sha, tests = tree.commit(), pt.selectable(tree, CPUS)
+    lack = [n for n in a.names if n not in tests]
+    if lack:
+        raise pt.Refused('%s cannot go there, or the tree has no such test' % lack[0])
+    public(sha)
+    weights = json.load(open(a.weights)) if a.weights else {}
+    parts = deal(a.names, weights, {n for n in a.names if pt.wide(tests[n])}, a.jobs)
+    text = the_list(tree, tests, a.names, parts, a.timeout)
+    own = leaks(text, tree)
+    if own:
+        raise pt.Refused('the list names this machine (%s), and the repository is public: nothing sent' % ', '.join(own))
+    word, key = packed(text), ctil_key(tree.src)
+    if len(word) > LIMIT:
+        raise pt.Refused('the list of %d tests is %d letters packed, over the %d that a workflow takes: fewer at once' % (
+            len(a.names), len(word), LIMIT))
+    kept = built(a.repo, key)
+    said = gh('workflow', 'run', 'tests.yml', '--repo', a.repo, '--json', tries=1, data=json.dumps({
+        'sha': sha, 'list': word, 'parts': json.dumps(list(range(len(parts)))), 'ctil': 'kept' if kept else 'build',
+        'tag': 'shared-test, %d tests' % len(a.names)}))
+    m = re.search(r'https://github\.com/\S+/actions/runs/(\d+)', said)
+    if not m:
+        raise NoAnswer('gh started a run and did not say which: %s' % said.strip()[-200:])
+    print('github: %d tests in %d parts, ctil %s: %s' % (len(a.names), len(parts), 'kept there' if kept else 'to be built', m[0]), flush=True)
+    last = ['']
+
+    def progress(jobs):
+        done = [n for n, (s, _) in jobs.items() if n.startswith('part') and s == 'completed']
+        line = '%d of %d parts done%s' % (len(done), len(parts), '; '.join([''] + ['%s: %s' % (n, c) for n, (s, c) in jobs.items()
+                                                                               if s == 'completed' and c not in ('success', 'skipped')]))
+        if line != last[0]:
+            print('%4.0f s  %s' % (time.time() - began, line), flush=True)
+            last[0] = line
+    conclusion = wait(m[0], a.timeout + 1800, progress)
+    results = {}
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            gh('run', 'download', m[1], '--repo', a.repo, '-n', 'results', '-D', tmp, timeout=180)
+        except NoAnswer as e:
+            raise NoAnswer('%s ended (%s) with no results: %s' % (m[0], conclusion, e))
+        shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
+        for f in sorted(os.listdir(tmp)):
+            d = json.load(open(os.path.join(tmp, f)))
+            print('%s: %d tests on %d CPUs, %s' % (f[:-5], len(d['tests']), d['cpus'], d['cpu']))
+            for n, (st, secs, words, output) in d['tests'].items():
+                if n not in tests or st not in ('pass', 'fail', 'timeout'):
+                    raise NoAnswer('%s: a result that is none: %s %s' % (f, n, st))
+                results[n] = (st, secs, words)
+                if output:
+                    os.makedirs(os.path.join(a.out, 'got'), exist_ok=True)
+                    with open(os.path.join(a.out, 'got', n + '.github'), 'w') as g:
+                        g.write(output)
+    os.makedirs(a.out, exist_ok=True)
+    with open(os.path.join(a.out, 'github.xml'), 'w') as f:
+        f.write(pt.junit(results))
+    if results:
+        built(a.repo, key, time.time())
+    gone = [n for n in a.names if n not in results]
+    bad = sorted(n for n, r in results.items() if r[0] != 'pass')
+    print('%d passed, %d did not%s; %.0f s from the request' % (
+        len(results) - len(bad), len(bad), ': ' + ' '.join(bad) if bad else '', time.time() - began))
+    if gone:
+        raise NoAnswer('%d of %d tests have no result (%s): %s' % (len(gone), len(a.names), conclusion, m[0]))
+    return 1 if bad else 0
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog='github-tests.py', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest='cmd', required=True)
+
+    def add(name, *opts):
+        p = sub.add_parser(name)
+        for o, kw in opts:
+            p.add_argument(o, **kw)
+    build, jobs = ('--build', dict(required=True)), ('--jobs', dict(type=int, default=10))
+    repo = ('--repo', dict(required=True, help='the public repository of the workflows, OWNER/NAME'))
+    add('probe', jobs)
+    add('prepare', build, repo)
+    add('run', build, repo, jobs, ('--out', dict(required=True)), ('--timeout', dict(type=int, default=1800)),
+        ('--weights', dict(default='', help='a json of past seconds: {test: seconds}')), ('names', dict(nargs='+')))
+    add('watch', ('url', dict()), ('--limit', dict(type=int, default=3600)))
+    a = ap.parse_args(argv)
+    try:
+        return {'probe': cmd_probe, 'prepare': cmd_prepare, 'run': cmd_run, 'watch': cmd_watch}[a.cmd](a)
+    except pt.Refused as e:
+        print('github-tests: refused: %s' % e, file=sys.stderr)
+        return 2
+    except (NoAnswer, OSError, ValueError) as e:
+        print('github-tests: %s' % e, file=sys.stderr)
+        return 3
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
