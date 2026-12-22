@@ -58,7 +58,7 @@ cp "$FAKE/ctil.sh" "$out"; chmod +x "$out"; echo "$out" >> "$FAKE/cc.log"
 S
 cat > "$T/bin/ctest" <<'S'
 #!/bin/sh
-cat "$FAKE/tests.json"
+cat "$2/tests.json"
 S
 chmod +x "$T/bin/"* "$T/pbin/"*
 
@@ -107,7 +107,7 @@ tests = [t('good'), t('wrong'), t('exit3'), t('sleep', TIMEOUT=2.0), t('hold'),
          t('gen', inp=R + '/tests/good.lisp;%s/build/gen/plans.lisp' % T), t('xcc', ctil=T + '/build/tools/xcc/xcc'),
          t('emit', mode='--emit x.c'), t('serial', RUN_SERIAL=True), t('wide', PROCESSORS=12), t('outside', opts='outside'),
          {'name': 'pc', 'command': ['/bin/true'], 'properties': []}]
-json.dump({'tests': tests}, open(T + '/tests.json', 'w'))
+json.dump({'tests': tests}, open(T + '/build/tests.json', 'w'))
 E
 export PATH=$T/bin:$PATH
 PT="python3 -I $TOOLS/phone-tests.py"; CT="--ctil-dir $T/ctils --cc $T/bin/cc"; W="--serial s1 --build $T/build --dir $T/phone/farm $CT"
@@ -207,7 +207,7 @@ if __name__ == '__main__':
 S
 gitc add -A; gitc commit -qm three
 sed -i "s#^CMAKE_HOME.*#CMAKE_HOME_DIRECTORY:INTERNAL=$T/st-src#" "$T/build/CMakeCache.txt"
-sed -i "s#$R/#$T/st-src/#g; s#SRC=$R#SRC=$T/st-src#g" "$T/tests.json" "$T/build/build.ninja"
+sed -i "s#$R/#$T/st-src/#g; s#SRC=$R#SRC=$T/st-src#g" "$T/build/tests.json" "$T/build/build.ninja"
 echo "0.00 0.00 0.00 1/100 1" > "$T/loadavg"
 cat > "$T/hosts.json" <<J
 {"archive": "$T/archive", "cost_data": [], "slots": 1, "hosts": {
@@ -228,6 +228,19 @@ rm -rf "$T/archive"; out=$($ST HEAD pc good exit3 2>&1) rc=$?
 check "shared-test: this machine and the phone together: all pass" '[ $rc = 0 ] && has "3 pass" "$out" && has "$(printf "pc\tpass\tws")" "$(cat "$T"/archive/*/*/report.tsv)"'
 battery true 100 460; out=$($ST HEAD pc good 2>&1) rc=$?; battery true 100 300
 check "shared-test: a hot phone gets nothing, the other host takes all" '[ $rc = 0 ] && has "phone: no room" "$out" && has "2 pass" "$out"'
+# every slot of the PC's held
+exec 8>>"$T/archive/.lock"; flock 8; cp "$T/hosts.json" "$T/hosts.kept"
+out=$($ST HEAD good --hosts phone --no-wait 2>&1) rc=$?
+check "shared-test: every slot taken: a run on a phone alone waits too, with no phone_slots" '[ $rc = 2 ] && has "all 1 slots are taken" "$out"'
+sed -i 's/"slots": 1,/"slots": 1, "phone_slots": [7],/' "$T/hosts.json"; cp -r "$T/build" "$T/build-s7"
+sed -i "s#$T/st-src#$T/st-src-s7#g; s#$T/build/#$T/build-s7/#g; s#=$T/build\"#=$T/build-s7\"#g" "$T"/build-s7/{tests.json,build.ninja,CMakeCache.txt}
+out=$($ST HEAD good --hosts phone --no-wait 2>&1) rc=$?
+check "shared-test: ... and takes one of phone_slots when there is one" '[ $rc = 0 ] && has "slot 7 of the phones" "$out" && has "1 pass" "$out"'
+out=$($ST HEAD good --hosts ws,phone --no-wait 2>&1) rc=$?
+check "shared-test: ... a run with a PC in it does not" '[ $rc = 2 ] && has "all 1 slots are taken" "$out"'
+sed -i 's/\[7\]/[1]/' "$T/hosts.json"; out=$($ST HEAD good --hosts phone 2>&1) rc=$?
+check "shared-test: a phone slot that is one of the others' is refused" '[ $rc = 2 ] && has "slot numbers above" "$out"'
+exec 8>&-; cp "$T/hosts.kept" "$T/hosts.json"
 sed -i 's/"adb": "s1"/"adb": "gone"/' "$T/hosts.json"; out=$($ST HEAD pc good 2>&1) rc=$?
 check "shared-test: a phone that is not connected is said and left out, exit 0" '[ $rc = 0 ] && has "phone: left out, phone-tests: the phone gone is not connected" "$out"'
 out=$($ST HEAD good --hosts ws,phone 2>&1) rc=$?

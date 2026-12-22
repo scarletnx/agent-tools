@@ -146,7 +146,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
   the run ends), `ctil_dir` (the phones' `ctil`s and kept searches, here), `build` (the folder of its results, here),
   `lanes`, `screen_lanes` (while its screen is on), `mem_floor`, `mem_start`, `cpu` (a `-mcpu=` flag) and `speed`. A
-  phone that is not connected is said and left out, unless `--hosts` names it. Subcommands:
+  phone that is not connected is said and left out, unless `--hosts` names it. A run on phones alone asks this machine
+  for a configure and a `ctil` only, so it waits for no slot of the others when the hosts file has `phone_slots`, a list
+  of slot numbers above `slots` with a line of their own. Subcommands:
   - `shared-test.py build [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--machine M] [--target T...] [--ctest-regex RE] [--cmd 'SH'] [--prebuilt-ctil BIN] [--sync-search | --no-sync-search] [--sync-ctil] [--no-cache]`
     offloads builds/tests/ctil runs to a remote host under a per-host exclusive lock (`flock`/`fcntl.flock`) with safe RAM/disk caps (`popola`: `-j3`, `XSPE_CTIL_WORKERS=2`, `CCACHE_REMOTE_ONLY=1`; `devola`: `-j6`, `XSPE_CTIL_WORKERS=4`, `zero`: `-j2`, `nice 19`, `taskset -c 0-1`), uncompressed source sync (a `tar` stream of what differs in content, which takes the time it arrives; hashes kept in `<src>.hashes` on the other machine), and an automatic ephemeral uncompressed LAN cache tunnel (`ccache 4.x` CRSH v1 binary Unix socket + HTTP/1.1 keep-alive `/search` & `/ctil` sync with disk-free guard).
   - `shared-test.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH] [--ccache-dir DIR] [--ctil-dir DIR]... [--search-dir DIR]`
