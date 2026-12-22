@@ -92,7 +92,7 @@
 # and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
 # CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
 # LOCK_URGENT_RUNNABLE_MAX (a whole number, default 2 x LOCK_RUNNABLE_MAX) takes that limit's place for an urgent request
-# that has been first in the slots' line for LOCK_URGENT_AFTER (minutes, default 5, 0 off): work that never asks for a
+# that has been first in the slots' line for LOCK_URGENT_AFTER (minutes, default 2, 0 off): work that never asks for a
 # slot can keep the CPUs busy for hours, and a slot stood free beside it (2026-12-22, an urgent build waited 73 min).
 # LOCK_IO_MAX (a whole percent from 0 to 100, default 60; 0 off): no build starts, urgent ones included, while the io
 # pressure's some avg10 is over it (processes in disk wait leave the CPUs looking free, and a build more makes a choked
@@ -866,7 +866,7 @@ gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK
         slots_auto || return 2
         rmax=$(((ncpu * 3 + 1) / 2)) rmax_how="1.5 x $ncpu CPUs"
     fi
-    minutes LOCK_URGENT_AFTER 5 || return 2
+    minutes LOCK_URGENT_AFTER 2 || return 2
     uafter=$us uafter_min=$mins
     umax=${LOCK_URGENT_RUNNABLE_MAX-$((2 * rmax))}
     if ! [[ $umax =~ ^(0|[1-9][0-9]{0,5})$ ]] || [ "$umax" -lt "$rmax" ]; then
