@@ -2817,6 +2817,15 @@ _SYNC_DELETE_PY = (
 )
 
 
+def output_of(p, timeout=None):
+    """P's (stdout, stderr) once its stdin, which the caller wrote to, is closed. Popen.communicate of Python 3.12
+    flushes that stdin again and fails on a closed one ("flush of closed file"): it is not shown any"""
+    with contextlib.suppress(BrokenPipeError):
+        p.stdin.close()
+    p.stdin = None
+    return p.communicate(timeout=timeout)
+
+
 def sync_source(src_dir, ssh_target, remote_src):
     """copy SRC_DIR to REMOTE_SRC, leaving out SYNC_EXCLUDES: what differs in content, executable bit or link target
     is sent (an uncompressed tar stream) and takes the time it arrives, what is gone here is removed there, and what
@@ -2855,10 +2864,9 @@ def sync_source(src_dir, ssh_target, remote_src):
             with tarfile.open(fileobj=p.stdin, mode='w|') as tf:
                 for rel in to_send:
                     tf.add(os.path.join(src_dir, rel), arcname=rel, recursive=False)
-            p.stdin.close()
         except BrokenPipeError:
             pass
-        _, err = p.communicate()
+        _, err = output_of(p)
         if p.returncode != 0:
             raise HostError('tar sync to %s failed (%d): %s' % (ssh_target, p.returncode,
                                                                  err.decode(errors='replace')[-300:]))
@@ -3181,8 +3189,7 @@ def cmd_poco_ctil(argv):
         with tarfile.open(fileobj=p.stdin, mode='w|') as tf:
             for rel in _list_source_files(src_abs):
                 tf.add(os.path.join(src_abs, rel), arcname=rel, recursive=False)
-        p.stdin.close()
-        _, err = p.communicate(timeout=180)
+        _, err = output_of(p, timeout=180)
         if p.returncode != 0:
             raise HostError('adb tar sync failed: %s' % err.decode(errors='replace')[-200:])
 
