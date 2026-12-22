@@ -196,7 +196,8 @@ case "\$*" in
   *) exec $CMAKE "\$@" ;;
 esac
 S
-printf '#!/bin/sh\ncase $1 in line) echo "cpu free | builds 1/10 | gpu free" ;; build) echo "$*" >> "$FAKE/locked"; shift; exec "$@" ;; esac\n' > "$T/lock.sh"; : > "$T/locked"
+export REAL_LOCK=$TOOLS/lock.sh; mkdir -p "$T/locks"; echo 'phone shared' > "$T/locks/devices"
+printf '#!/bin/sh\ncase $1 in line) echo "cpu free | builds 1/10 | gpu free" ;; build) echo "$*" >> "$FAKE/locked"; shift; exec "$@" ;; device*) echo "$*" >> "$FAKE/devs"; exec bash "$REAL_LOCK" "$@" ;; esac\n' > "$T/lock.sh"; : > "$T/locked"
 chmod +x "$T/bin/cmake" "$T/lock.sh"
 cat > "$R/tools/ci/run-tests.py" <<'S'
 import os, sys, time, types
@@ -261,6 +262,15 @@ check "shared-test: ... a run with a PC in it does not" '[ $rc = 2 ] && has "all
 sed -i 's/\[7\]/[1]/' "$T/hosts.json"; out=$($ST HEAD good --hosts phone 2>&1) rc=$?
 check "shared-test: a phone slot that is one of the others' is refused" '[ $rc = 2 ] && has "slot numbers above" "$out"'
 exec 8>&-; cp "$T/hosts.kept" "$T/hosts.json"
+sed -i 's/"lanes": 2,/"lanes": 2, "device": "phone",/' "$T/hosts.json"; : > "$T/devs"
+out=$($ST HEAD good --hosts phone 2>&1) rc=$?
+check "shared-test: with a device's name the phone is taken shared for the copy, the batch and the clean-up" '[ $rc = 0 ] && [ "$(grep -c "^device-shared phone " "$T/devs")" = 3 ] && has "1 pass" "$out"'
+bash "$REAL_LOCK" device phone bash -c "touch '$T/alone'; until [ -e '$T/alone.go' ]; do sleep 0.05; done; date +%s%N > '$T/alone.end'" & a=$!
+wait_file "$T/alone"; out=$($PT probe --serial s1 --lanes 4 --mem-floor 1 --mem-start 1 --device phone --lock "$T/lock.sh")
+check "probe: no lanes while somebody has the phone alone" 'has "ncpu 0" "$out" && has "alone" "$out"'
+: > "$T/workers"; $ST HEAD good --hosts phone > "$T/alone.log" 2>&1 & p=$!
+sleep 4; n=$(ls "$T/phone" | grep -c farm); touch "$T/alone.go"; wait $a; wait $p; rc=$?
+check "shared-test: ... and nothing is copied or run there until that one ends" '[ $rc = 0 ] && [ "$n" = 0 ] && [ "$(cut -d" " -f2 "$T/workers" | sort -n | head -1)" -gt "$(cat "$T/alone.end")" ]'
 sed -i 's/"adb": "s1"/"adb": "gone"/' "$T/hosts.json"; out=$($ST HEAD pc good 2>&1) rc=$?
 check "shared-test: a phone that is not connected is said and left out, exit 0" '[ $rc = 0 ] && has "phone: left out, phone-tests: the phone gone is not connected" "$out"'
 out=$($ST HEAD good --hosts ws,phone 2>&1) rc=$?

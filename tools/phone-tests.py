@@ -386,13 +386,27 @@ def lanes_now(state, lanes, screen_lanes, floor=MEM_FLOOR, start=MEM_START):
 
 
 def cmd_probe(a):
-    ph = Phone(a.serial, a.dir)
+    def say(*text):  # what lock.sh knows of the device, or says of it
+        return subprocess.run([a.lock, 'devices', a.device, *text], capture_output=True, text=True).stdout.split() \
+            if a.device else []
+    try:
+        ph = Phone(a.serial, a.dir)
+    except PhoneError:
+        say('not reachable')
+        raise
+    if say()[1:2] == ['exclusive']:
+        if a.dir:
+            ph.sh('[ -e %s/lease ] && touch %s/lease' % (ph.there, ph.there), check=False)
+        print('load 0\nrun 0\nncpu 0\nphone: 0 lanes (somebody has it alone, or waits for that: lock.sh status)')
+        return 0
     # a run's folder there, if any, hears that this machine still is
     out = ph.sh(('[ -e %s/lease ] && touch %s/lease\n' % (ph.there, ph.there) if a.dir else '') + STATE.replace('@MEM@', str(a.mem_floor)) + r'''
 echo "why $why"; echo "mem $mem"; echo "battery $level"; echo "heat $heat"; echo "charging $charging"
 if dumpsys power | grep -q 'mWakefulness=Awake'; then echo "screen on"; else echo "screen off"; fi
 ''').decode(errors='replace')
     st = parse_state(out)
+    if st.get('why', '').strip():
+        say(st['why'].strip())
     n, why = lanes_now(st, a.lanes, min(a.lanes, a.screen_lanes), a.mem_floor, a.mem_start)
     # shared-test.py's probe: the lanes are the CPUs, and what else runs on the phone is in them already
     print('load 0\nrun 0\nncpu %d' % n)
@@ -698,12 +712,16 @@ def cmd_run(a):
                     if rc == 137 and secs >= limit:
                         results[n] = ('timeout', secs, 'ctil on the phone ran past %d s' % limit)
                     elif rc == 137:
+                        # the phone's watch says why in `stop` before it ends a batch, whose test may come first
+                        ended = ph.sh('cat %s/stop 2>/dev/null' % batch, check=False).decode(errors='replace').strip()
+                        if ended:
+                            break
                         raise PhoneError('ctil of %s was killed on the phone after %d s (its memory?)' % (n, secs))
                     else:
                         ok, text = verdict(tests[n], here, os.path.join(a.out, 'got'), n, rc, back(got[d + '.out']), back(got[d + '.err']))
                         results[n] = ('pass' if ok else 'fail', secs, text)
                     print('%-7s %8.2f s  %s' % (results[n][0], secs, n), flush=True)
-            ended = said or ('the lanes ended early' if over and not done and len(results) < len(ids) else '')
+            ended = ended or said or ('the lanes ended early' if over and not done and len(results) < len(ids) else '')
         kept = pull_cache(ph, a, key)
         if kept:
             print('%d kept searches brought back' % kept)
@@ -747,7 +765,9 @@ def main(argv):
     add('list', build, lanes[0])
     add('ctil', build, *ctil, ('--make', dict(default='', metavar='LOCK', help='tools/lock.sh: build under it')),
         ('--fast', dict(default='', metavar='CMD', help='try `CMD -t SECONDS -n NAME ...` before LOCK; 75: out of time')))
-    add('probe', serial, ('--dir', dict(default='', help="the phone's folder, kept by this look")), *lanes, ('--screen-lanes', dict(type=int, default=1, help='while the screen is on')))
+    add('probe', serial, ('--dir', dict(default='', help="the phone's folder, kept by this look")), *lanes,
+        ('--device', dict(default='', help="lock.sh's name of the phone: no lanes while somebody has it alone")),
+        ('--lock', dict(default='lock.sh', help='tools/lock.sh, with --device')), ('--screen-lanes', dict(type=int, default=1, help='while the screen is on')))
     add('prepare', serial, build, there, *ctil, *lanes)
     add('run', serial, build, there, *ctil, *lanes,
         ('--most-lanes', dict(type=int, default=0, help="the phone's lanes when all are free: what `prepare` was given")),
