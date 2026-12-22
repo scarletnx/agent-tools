@@ -2097,7 +2097,7 @@ case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a
     check "gate: LOCK_ADMIT_GAP=-1 is refused, its value said (exit $rc): $out" \
         "[ $rc = 2 ] && grep -qF \"LOCK_ADMIT_GAP='-1' is not whole seconds\" <<< \"\$out\""
     check "gate: status says how many run and the line" \
-        "seen status '^  CPU gate: 21 processes running, a build starts while they and its LOCK_CPUS stay within 6 \\(LOCK_RUNNABLE_MAX=6\\)'"
+        "seen status '^  CPU gate: 20 running; a build starts while they and its LOCK_CPUS stay within 6 \\(LOCK_RUNNABLE_MAX=6\\)'"
     LOCK_LABEL="the gated build" lk build sh -c "$(stamp g1)" &
     wait_for "in_line 'the gated build'"
     sleep 2
@@ -2120,6 +2120,24 @@ case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a
     wait
     check "gate: near the line, two builds start LOCK_ADMIT_GAP (3 s) apart" \
         "[ -s '$T/n1' ] && [ -s '$T/n2' ] && awk -v a=\"\$(cat '$T/n1')\" -v b=\"\$(cat '$T/n2')\" 'BEGIN { d = b - a; if (d < 0) d = -d; exit !(d >= 2.9) }'"
+    # the threads in state R by nice, ps's own left out: 4 + 10 x 0.328 + 10 x 0.014 = 7.4, and its 1 within 9
+    { printf 'R 0 work\nRl 0 work\nR+ 0 work\nR< -5 kwork\nR 0 ps\n'; for i in 1 2 3 4 5 6 7 8 9 10; do printf 'RN 5 fast\nRNl 19 low\nS 0 idle\nD 0 disk\n'; done; } > "$T/threads"
+    export LOCK_PROC_THREADS=$T/threads LOCK_RUNNABLE_MAX=9
+    check "gate: status counts the threads in state R, and says what the niced ones count for" \
+        "seen status '^  CPU gate: 24 running, 20 of them niced \(they count as 7[.]4 in all\); a build starts while they and its LOCK_CPUS stay within 9 '"
+    out=$(lk build echo ran 2>&1)
+    check "gate: threads niced above the build count for what they take from it: it starts ($out)" "[ \"\$out\" = ran ]"
+    LOCK_NICE=19 LOCK_LABEL="a niced build" lk build sh -c "$(stamp ni)" &
+    wait_for "in_line 'a niced build'"
+    sleep 4
+    check "gate: for a build at nice 19 they count in full: it waits" "[ ! -e '$T/ni' ]"
+    printf 'R 0 work\n' > "$T/threads"
+    wait_for "[ -e '$T/ni' ]"; wait
+    unset LOCK_PROC_THREADS
+    LOCK_PROC_STAT= lk status > "$T/st"
+    check "gate: with no file of the test's, ps gives the count, and the look is kept for the others: $(cat "$T/running" 2> /dev/null)" \
+        "grep -qE '^  CPU gate: [0-9]+ running' '$T/st' && grep -qE '^[0-9]{16} looked( -?[0-9]+:[0-9]+)*$' '$T/running'"
+    export LOCK_RUNNABLE_MAX=6
     # an urgent request first in line for LOCK_URGENT_AFTER has twice the limit: 8 running, its 1, 12 for it and 6 for others
     printf 'procs_running 9\n' > "$T/stat"
     check "gate: status says the urgent request's own limit" \

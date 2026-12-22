@@ -98,10 +98,15 @@
 # a written count away. Any other value, in either, stops the call. A request inside one that holds a slot (a lock.sh
 # build its command runs) takes none
 # LOCK_RUNNABLE_MAX (a whole number, default 1.5 x the CPUs; 0 off), LOCK_CPUS (the request's own processes, a whole
-# number from 1, default 1) and LOCK_ADMIT_GAP (seconds, default 10): a build takes a free slot only while the processes
-# the kernel has running (procs_running, the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
+# number from 1, default 1) and LOCK_ADMIT_GAP (seconds, default 10): a build takes a free slot only while the threads
+# that run (the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
 # and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
-# CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
+# CPUs stay full without 5 builds' worth of processes on them. A look is ps's list of the threads in state R, kept in the
+# lock folder's running for GATE_LOOK_US, so all who wait share one. A thread niced above the build counts for what it
+# takes from it, 1.25 ^ -(the levels between): 0.33 at 5 more, 0.11 at 10 (measured: 0.327 and 0.108). procs_running is
+# no such count: since Linux 6.12 it holds sleepers that the scheduler has yet to take off its queue (2026-12-22: 30
+# against 21 in state R). LOCK_PROC_THREADS reads a file of "STATE NICE NAME" lines in place of ps;
+# LOCK_PROC_STAT, a file in place of /proc/stat, makes its procs_running the look.
 # LOCK_URGENT_RUNNABLE_MAX (a whole number, default 2 x LOCK_RUNNABLE_MAX) takes that limit's place for an urgent request
 # that has been first in the slots' line for LOCK_URGENT_AFTER (minutes, default 2, 0 off): work that never asks for a
 # slot can keep the CPUs busy for hours, and a slot stood free beside it (2026-12-22, an urgent build waited 73 min).
@@ -197,11 +202,12 @@ CPU=$LOCKDIR/cpu.lock GPU=$LOCKDIR/gpu.lock BUILDL=$LOCKDIR/build.lock WHO=$LOCK
 DEVICES=$LOCKDIR/devices # "NAME shared|alone [words for people]" a line, # comments: what each allows
 SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPTS=$LOCKDIR/preemptions
 LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
+GATE_LOOK_US=2000000 # how long one look of the CPU gate serves everybody; ps takes 0.1 s of a CPU
 PSTAT=${LOCK_PROC_STAT:-/proc/stat} ADMITTED=$LOCKDIR/admitted # the gate test gives a stat file of its own
 PRESSURE=${LOCK_PROC_PRESSURE:-/proc/pressure} STALLED=$LOCKDIR/stall # the stall watch's: the PSI folder, the last stop
 PSI_IO=${LOCK_PROC_IO:-/proc/pressure/io} # the io gate's; the gate test gives a file of its own
 LEVELS="urgent, high, medium, low"
-gsamp=() gate_said= # the CPU gate's last looks, and whether an unreadable PSTAT was said
+gsamp=() gate_said= glast= rat= rby= rall= rniced= rten= # the CPU gate's last looks, and whether an unreadable PSTAT was said
 iosaid= iov= # whether an unreadable PSI_IO was said, and the io pressure at the last look
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
 [ -e "$CPU" ] || : > "$CPU"
@@ -930,16 +936,49 @@ io_room() { # is the disk free enough to start more: off (LOCK_IO_MAX=0), unread
     [ "$iomax" != 0 ] && io_look || return 0
     LC_ALL=C awk -v v="$iov" -v m="$iomax" 'BEGIN { exit !(v + 0 <= m + 0) }'
 }
-gate_look() { # the processes the kernel has running now, less this look's own, into gsamp (the last 5 looks); 1 when
-    # PSTAT gives none (said once)
+running_look() { # the threads in state R by nice, "NICE:COUNT ..." in rby, and when they were looked at in rat; 1 when
+    # ps gives nothing. A look younger than GATE_LOOK_US is taken from the lock folder, with no lock: two that look at
+    # once write the same thing
+    local now=${EPOCHREALTIME/[.,]/}
+    if [ -z "${LOCK_PROC_THREADS:-}" ] && read -r rat rby 2> /dev/null < "$LOCKDIR/running" &&
+        [[ $rat =~ ^[0-9]+$ ]] && [ "$rat" -le "$now" ] && [ $((now - rat)) -lt "$GATE_LOOK_US" ]; then return 0; fi
+    rat=$now
+    # ps runs while it looks, and is not of the machine's work
+    rby=$({ if [ -n "${LOCK_PROC_THREADS:-}" ]; then cat "$LOCK_PROC_THREADS"; else ps -eLo stat=,ni=,comm=; fi; } 2> /dev/null |
+        awk '{ all++ } $1 ~ /^R/ && $3 != "ps" { n[$2 ~ /^-?[0-9]+$/ ? $2 : 0]++ }
+            END { if (!all) exit; printf "looked"; for (k in n) printf " %s:%d", k, n[k] }')
+    [ -n "$rby" ] || return 1
+    [ -n "${LOCK_PROC_THREADS:-}" ] || { printf '%s %s\n' "$rat" "$rby" > "$LOCKDIR/running.$$" && mv -f "$LOCKDIR/running.$$" "$LOCKDIR/running"; }
+}
+gate_count() { # what runs now, for a build at LOCK_NICE: in rall the threads, in rniced those niced above it, in rten the
+    # tenths they count for; 1 when neither ps nor PSTAT gives them (said once)
     local run
+    if [ -z "${LOCK_PROC_STAT:-}" ] || [ -n "${LOCK_PROC_THREADS:-}" ]; then
+        if running_look; then
+            read -r rall rniced rten <<< "$(LC_ALL=C awk -v by="$rby" -v m="${LOCK_NICE-0}" 'BEGIN {
+                k = split(by, a, " ")
+                for (i = 2; i <= k; i++) { split(a[i], x, ":"); d = x[1] - m; all += x[2]
+                    if (d > 0) { niced += x[2]; sum += x[2] / 1.25 ^ d } else sum += x[2] }
+                printf "%d %d %.0f", all, niced, sum * 10 }')"
+            return 0
+        fi
+        [ -n "$gate_said" ] || echo "lock.sh: ps gives no threads: the CPU gate counts by procs_running, which is higher" >&2
+        gate_said=1
+    fi
     run=$(awk '$1 == "procs_running" { print $2; exit }' "$PSTAT" 2> /dev/null)
     if ! [[ $run =~ ^[0-9]+$ ]]; then
-        [ -n "$gate_said" ] || echo "lock.sh: $PSTAT gives no procs_running ('$run'): the CPU gate lets builds start on the slots alone" >&2
-        gate_said=1; return 1
+        [ "$gate_said" = 2 ] || echo "lock.sh: $PSTAT gives no procs_running ('$run'): the CPU gate lets builds start on the slots alone" >&2
+        gate_said=2; return 1
     fi
-    [ "$run" -gt 0 ] && run=$((run - 1))
-    gsamp+=("$run")
+    [ "$run" -gt 0 ] && run=$((run - 1)) # less this look's own
+    rall=$run rniced=0 rten=$((run * 10))
+}
+gate_look() { # what runs now, in tenths, into gsamp (the last 5 looks, each of them once); 1 when nothing gives it
+    rat=
+    gate_count || return 1
+    [ -z "$rat" ] || [ "$rat" != "$glast" ] || return 0 # the look it has already
+    glast=$rat
+    gsamp+=("$rten")
     [ "${#gsamp[@]}" -le 5 ] || gsamp=("${gsamp[@]:1}")
 }
 first_in_line() { # since when this request has had nobody before it in the slots' line, in first_at
@@ -954,9 +993,9 @@ cpu_room() { # may a build start now for the CPUs (LOCK_RUNNABLE_MAX): the mean 
     if [ "$mine" = 4 ] && [ "$uafter" -gt 0 ] && [ -n "$first_at" ] &&
         [ $((${EPOCHREALTIME/[.,]/} - first_at)) -ge "$uafter" ]; then rmax=$umax; fi
     for n in "${gsamp[@]}"; do sum=$((sum + n)); done
-    mean=$(((sum + ${#gsamp[@]} / 2) / ${#gsamp[@]}))
-    [ $((mean + width)) -le "$rmax" ] || return 1
-    [ $((2 * (mean + width))) -gt "$rmax" ] || return 0 # well under: no wait
+    mean=$(((sum + ${#gsamp[@]} / 2) / ${#gsamp[@]})) # tenths
+    [ $((mean + 10 * width)) -le $((10 * rmax)) ] || return 1
+    [ $((2 * (mean + 10 * width))) -gt $((10 * rmax)) ] || return 0 # well under: no wait
     [ "${#gsamp[@]}" -ge 3 ] || return 1
     read -r last rest 2> /dev/null < "$ADMITTED" || return 0
     now=${EPOCHREALTIME/[.,]/}
@@ -2049,11 +2088,12 @@ show_io_gate() { # the io gate's line, beside the CPU gate's
 show_gate() { # one line under the slots: the CPU gate, the processes running now and when the last build started
     local run last rest now ago=
     if [ "$rmax" = 0 ]; then echo "  CPU gate: off (LOCK_RUNNABLE_MAX=0): builds start on the slots alone"; return 0; fi
-    run=$(awk '$1 == "procs_running" { print $2; exit }' "$PSTAT" 2> /dev/null)
     if read -r last rest 2> /dev/null < "$ADMITTED"; then
         now=${EPOCHREALTIME/[.,]/}; ago="; the last build started $(((now - last) / 1000000)) s ago"
     fi
-    echo "  CPU gate: ${run:-?} processes running, a build starts while they and its LOCK_CPUS stay within $rmax ($rmax_how)$ago"
+    if gate_count 2> /dev/null; then run="$rall running"; else run="? running"; fi
+    [ "${rniced:-0}" = 0 ] || run="$run, $rniced of them niced (they count as $((rten / 10)).$((rten % 10)) in all)"
+    echo "  CPU gate: $run; a build starts while they and its LOCK_CPUS stay within $rmax ($rmax_how)$ago"
     [ "$uafter" = 0 ] || echo "            an urgent one that has been first in line for $uafter_min min (LOCK_URGENT_AFTER) starts within $umax (LOCK_URGENT_RUNNABLE_MAX)"
 }
 show_preempt() { # the preemptions of the last hour, from their log, and the rule in effect for this shell
