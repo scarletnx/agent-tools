@@ -14,12 +14,13 @@ export LC_ALL=C
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
     LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT \
     LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE \
+    LOCK_IO_MAX LOCK_PROC_IO \
     LOCK_MEASURE_REQUEUE_AFTER LOCK_MEASURE_REQUEUE_QUEUE LOCK_MEASURE_REQUEUE_UTIL LOCK_MEASURE_CPU_BUSY
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
 # preemption but in their own cases
 export LOCK_NCPU=4 LOCK_ELASTIC_IDLE=999999 LOCK_PREEMPT_AFTER=0 LOCK_MEASURE_REQUEUE_AFTER=0
 # The CPU gate and the stall watch only in their own cases: the machine's running processes are not the cases'
-export LOCK_RUNNABLE_MAX=0 LOCK_STALL_WINDOW=0
+export LOCK_RUNNABLE_MAX=0 LOCK_STALL_WINDOW=0 LOCK_IO_MAX=0
 # The cases but split's run with no CPUs split (both lists empty): builds take the CPU lock shared, as before the split
 export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
 # The disk floor only in its own case: the machine's free space is not the cases'
@@ -2031,6 +2032,43 @@ case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a
         "grep -qF \"gives no procs_running ('')\" <<< \"\$out\" && grep -qx ran <<< \"\$out\""
 }
 
+case_io_gate() { # the io gate (a choked disk, 46 processes in disk wait, ten builds started at once): no build starts
+    # while the io pressure's some avg10 is over LOCK_IO_MAX; measure waits for it too
+    local out rc
+    psi() { printf 'some avg10=%s avg60=0.00 avg300=0.00 total=1\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=1\n' "$1" > "$T/io"; }
+    psi 98.30
+    export LOCK_PROC_IO=$T/io LOCK_IO_MAX=60
+    out=$(LOCK_IO_MAX=101 lk build true 2>&1); rc=$?
+    check "io gate: LOCK_IO_MAX=101 is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_IO_MAX='101' is not a whole percent\" <<< \"\$out\""
+    check "io gate: status says it is shut, and why" \
+        "seen status '^  io gate: SHUT: some avg10 98.30 is over LOCK_IO_MAX=60'"
+    LOCK_LABEL="the io build" lk build sh -c "$(stamp i1)" &
+    LOCK_PRIORITY=urgent LOCK_LABEL="coordinator-build urgent io" lk build sh -c "$(stamp u1)" &
+    wait_for "in_line 'the io build'"
+    sleep 3
+    check "io gate: 98.30 over 60: no build starts, urgent or not" "[ ! -e '$T/i1' ] && [ ! -e '$T/u1' ]"
+    psi 60.00
+    wait_for "[ -e '$T/i1' ] && [ -e '$T/u1' ]"
+    check "io gate: at 60.00, not over it, they start" "[ -e '$T/i1' ] && [ -e '$T/u1' ]"
+    wait
+    psi 75.00
+    LOAD_MAX=1000 LOCK_LABEL="the io measure" lk measure sh -c "$(stamp m1)" &
+    sleep 3
+    check "io gate: a measurement waits for it" "[ ! -e '$T/m1' ]"
+    psi 1.00
+    wait_for "[ -e '$T/m1' ]"
+    check "io gate: and runs once it falls" "[ -e '$T/m1' ]"
+    wait
+    psi 99.00
+    out=$(LOCK_IO_MAX=0 lk build echo ran 2>&1)
+    check "io gate: LOCK_IO_MAX=0 turns it off ($out)" "[ \"\$out\" = ran ]"
+    echo nothing > "$T/io"
+    out=$(lk build echo ran 2>&1)
+    check "io gate: a file with no figure is said once, and the build runs ($out)" \
+        "[ \$(grep -cF 'gives no io pressure' <<< \"\$out\") = 1 ] && grep -qx ran <<< \"\$out\""
+}
+
 case_stage() { # LOCK_STAGE=final (DraVee, 2026-12-08): the last check before Ready ranks urgent while it waits, ahead of a
     # high build that asked first, status tags it "(final)", it sends no holder back past LOCK_PREEMPT_AFTER (a
     # speed-up would), and any other value is refused with it
@@ -2342,7 +2380,7 @@ cases="nosplit before wait_free share gpu_basic yield disk misc leftover fd supe
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age option gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age option gate io_gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)

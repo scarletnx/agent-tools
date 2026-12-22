@@ -10,6 +10,7 @@ export XDG_STATE_HOME="$T/state"
 export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
 printf 'procs_running 1\n' > "$T/idle-stat"
 export LOCK_PROC_STAT="$T/idle-stat"
+export LOCK_IO_MAX=0 # the machine's disk is not the cases'
 trap 'kill $(jobs -p) 2>/dev/null; sleep 0.2; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -20; fail=1; fi; }
