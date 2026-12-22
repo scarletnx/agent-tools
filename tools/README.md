@@ -187,7 +187,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   hosts file (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,
   `slots`, `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
   `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
-  `speed`, `nice`, `pin`, `gpu` and `lock`; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
+  `speed`, `nice`, `pin`, `gpu`, `mem_gb` and `lock`; `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
+  and neither a test whose command names the kit nor `build --target kit` goes to a machine with less than twice that; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
   skipped, 1 one did not, 2 refused, 3 all passed but a host failed. A host with `adb` (an Android phone's own number, its
   `ro.serialno`, which stays when its address changes, or a name `adb devices` shows) in the place of `ssh` runs through `phone-tests.py` (below): its tests are read from this machine's tree and only their
   `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
