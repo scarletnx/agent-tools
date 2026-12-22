@@ -124,7 +124,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   say it in their output. A request that asked for urgent and has no slot for `LOCK_PREEMPT_AFTER` minutes (5; 0 off)
   sends one back whatever its level and however long it ran; one that is urgent by `speedup` alone keeps to the limits
   above. A game and a measurement take no part in
-  this. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  this. A TERM or HUP to the `lock.sh` of a build ends the build's command and all it started, and only then is the slot
+  free (a KILL leaves no time for that). `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from

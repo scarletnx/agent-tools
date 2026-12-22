@@ -2119,6 +2119,33 @@ case_preempt_limits() { # a request that is urgent by speedup alone sends no hig
     touch "$T/b.go" "$T/h.go"; wait
 }
 
+case_build_kill() { # a TERM or HUP to a build's lock.sh alone ends its command and what that started, and the slot is free
+    # only once they are gone (2026-12-22: a ctest ran on under no label, and held the slot)
+    local sig tp rc c k
+    export LOCK_BUILD_SLOTS=1
+    for sig in TERM HUP; do
+        rm -f "$T"/k.*
+        # the command and its child take 1 s to end
+        timeout 60 bash "$L" build sh -c "trap 'sleep 1; date +%s.%N > $T/k.end; exit 0' TERM; sleep 61 & echo \$! > '$T/k.kid'; echo \$\$ > '$T/k.cmd'; while :; do sleep 0.1; done" 2> "$T/k.err" & tp=$!
+        wait_for "[ -s '$T/k.cmd' ] && [ -s '$T/k.kid' ]"; c=$(cat "$T/k.cmd") k=$(cat "$T/k.kid")
+        lk build sh -c "$(stamp k.next)" &
+        pkill -"$sig" -P "$tp"; wait "$tp"; rc=$?
+        check "build $sig: with its lock.sh (exit $rc) its command and that one's child are gone, said: $(cat "$T/k.err")" \
+            "[ $rc -gt 128 ] && ! kill -0 $c 2> /dev/null && ! kill -0 $k 2> /dev/null && grep -qF 'lock.sh: stopped: its command (pid $c) and all it started end with it' '$T/k.err'"
+        wait
+        check "build $sig: the next build got the slot only after the command had ended" "before k.end k.next"
+        kill "$c" "$k" 2> /dev/null
+    done
+    # one that waits for its lock yet starts nothing afterwards
+    LOAD_MAX=1000 lk measure sh -c "$(hold_until m)" &
+    wait_for "[ -e '$T/m' ]"
+    timeout 60 bash "$L" build sh -c "$(stamp never)" 2> /dev/null & tp=$!
+    wait_for "[ \$(inkernel cpu waits READ) = 1 ]"
+    pkill -TERM -P "$tp"; wait "$tp"
+    go m; wait; sleep 1
+    check "build TERM: one that waited for its lock starts nothing once it is free" "[ ! -e '$T/never' ]"
+}
+
 case_gate() { # the CPU gate (DraVee, 2026-12-08, 64 processes on 12 threads): a build takes a free slot only while
     # the running processes (the mean of its looks) and its LOCK_CPUS stay within LOCK_RUNNABLE_MAX; near it, past half,
     # LOCK_ADMIT_GAP after the last start; off at 0; a bad value refused, named
@@ -2600,7 +2627,7 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits option gate io_gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 R=$(mktemp -d)
