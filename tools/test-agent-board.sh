@@ -188,6 +188,7 @@ check "waiting measure with dead/ephemeral pid gets Since, For, and Left (patien
 mkdir -p "$tmp/sessions/p/s/subagents"
 seen() { touch -d "$2" "$tmp/sessions/p/s/subagents/agent-$1.jsonl"; } # ID WHEN: its session log last grew then
 seen b01 now; seen b02 '-12 min'; seen c01 '-41 min'; seen c02 '-14 hours'; seen d01 now; seen d02 now
+touch -d '-7 min' "$tmp/sessions/p/s.jsonl"; mkdir -p "$tmp/sessions/p/a-other/subagents"; touch "$tmp/sessions/p/a-other.jsonl"
 cat > "$tmp/team.md" <<'EOS'
 # Who is who
 | Other | Table |
@@ -204,6 +205,7 @@ cat > "$tmp/team.md" <<'EOS'
 | | two | d02 | reads | | Same |
 | | short | e01 | x |
 | | no id | (started 14:05) | x | y | |
+| **Coordinator** | LEADER | main | all of it | | |
 EOS
 export AGENT_BOARD_TEAM=$tmp/team.md AGENT_BOARD_SESSIONS=$tmp/sessions
 ids() { "$B" who "$@" 2>/dev/null | grep -oE '^[bcde]0[0-9]' | tr '\n' ' '; }
@@ -213,6 +215,8 @@ check "who: a log that grew now: works; 14 h ago: gone" 'grep -qE "^b01 +Engines
 check "a row that does not parse is named with its line and why, not left out in silence" 'grep -qF "team.md line 14: 4 cells, the header has 6" <<<"$out" && grep -qF "team.md line 15: its id '"'(started 14:05)'"' is not one word" <<<"$out"'
 got="$(ids src/snd/dsp.lisp)/$(ids src/gfx/a/b.lisp)/$(ids src/core/vu.lisp)/$(ids dsp.lisp)/$(ids src/out)/$(ids eNGines)/$(ids '#12')"
 check "who FILE: a{b,c}, a folder above it, a name in any folder; a name with no folder; else any text: $got" '[ "$got" = "b01 /b02 /b02 /b01 /b01 /b01 b02 /b02 " ]'
+run who
+check "who: the id main is the session of the others, its log beside their folder, not another session's newer one" 'grep -qE "^main +Coordinator +quiet 7m +LEADER: all of it$" <<<"$out"'
 run who src/nobody.c
 check "who with no answer: exit 1, said with the text" '[ $rc -eq 1 ] && grep -qF "has '"'src/nobody.c'"'" <<<"$out"'
 AGENT_ID=b01 python3 -c 'import time; time.sleep(60)' /x/lock.sh build make thing & bg+=($!); p3=$!
@@ -242,6 +246,8 @@ AGENT_BOARD_HOSTS= run groups --all
 check "groups --all: the quiet ones too" 'grep -qE "^  LEADER  quiet 41m +one +nothing$" <<<"$out" && grep -qE "^          gone 14h00m +two +nothing$" <<<"$out"'
 AGENT_BOARD_HOSTS= run lines
 check "lines: a job whose label names no agent says the role of the agent it is tied to" 'grep -qE " high +9000302 +this PC +pictures +build slot +- +Bpic kit, both halves$" <<<"$out" && grep -qE " low +9000304 +this PC +an agent \(no name\) " <<<"$out"'
+run selftest groups b01 100
+check "the selected agent's lines are whole, on lines of the window's 100 columns, with its files and id" 'grep -A1 -E "^ +works +sound +the mixer  \[src/snd/\{mix,dsp\}.lisp,$" <<<"$out" | tail -n 1 | grep -qE "^ {59}src/out\]  id b01$" && grep -qE "^  LEADER .* #12 a \| b$" <<<"$out"'
 run who --team "$tmp/none.md"
 check "no list of the team: exit 2, said with its path and how to name one" '[ $rc -eq 2 ] && grep -qF "$tmp/none.md: " <<<"$out" && grep -qF -- "--team FILE" <<<"$out"'
 run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
@@ -255,6 +261,11 @@ out=$(env -u DISPLAY -u WAYLAND_DISPLAY "$B" show 2>&1); rc=$?
 check "show with no display is refused, no window" '[ $rc -eq 2 ] && grep -q "show needs a display" <<<"$out"'
 out=$("$B" selftest icon 2>&1); rc=$?
 if ldd "$B" 2>/dev/null | grep -q libX11; then
+    for g in 1280 0x40 wide; do
+        out=$(env -u WAYLAND_DISPLAY DISPLAY=:none "$B" show groups --geometry $g 2>&1); rc=$?
+        check "--geometry $g is refused with it, before any display is opened" '[ $rc -eq 2 ] && grep -qF "not '"'\$g'"'" <<<"$out"'
+    done
+    out=$("$B" selftest icon 2>&1); rc=$?
     check "with Xlib the window's icon is the 64x64 Aogo Wimsy, mostly opaque: $out" '[ $rc -eq 0 ] && [[ $out =~ ^64x64,\ ([0-9]+)\ opaque\ pixels$ ]] && [ "${BASH_REMATCH[1]}" -gt 500 ]'
 else
     check "built without Xlib (NO_X11): no icon, said: $out" '[ $rc -eq 0 ] && [ "$out" = none ]'
