@@ -34,7 +34,10 @@ refused.
 What stops a batch, with its reason said and exit 3 (its tests are then nobody's result): the battery at BATTERY_HOT or
 over, or under BATTERY_LOW and not charging; less than MEM_FLOOR of memory left; or no word from this machine for LEASE
 seconds. A process on the phone looks at these for as long as P is there, so a lost connection or a killed run ends the
-tests there too and removes P: `run` and `probe --dir P` are such a word. `touch P/stop` on the phone ends a batch after the tests that run (exit 3).
+tests there too and removes P: `run` and `probe --dir P` are such a word. (adb's own restart on the phone ends all that
+adb started, that process too: P then stays until the run's `clean`.) `touch P/stop` on the phone ends a batch after the tests that run (exit 3).
+
+A batch that ends early has a result, in the JUnit file, for each test that had finished.
 
 Exit 0 when every NAME passed, 1 when one failed or timed out, 2 refused, 3 the phone could not do it."""
 import argparse, concurrent.futures, contextlib, difflib, hashlib, io, json, os, re, shlex, shutil, signal, subprocess, sys, tarfile, tempfile
@@ -298,8 +301,13 @@ class Phone:
         if there and (not self.there.startswith(ROOT) or len(self.there) <= len(ROOT) or
                       not re.match(r'^[A-Za-z0-9._/-]+$', self.there) or '..' in self.there):
             raise Refused('--dir %s: the phone\'s folder is one under %s' % (there, ROOT))
+        self.given = serial
+        self.find()
+
+    def find(self):
+        """the phone at the address it has now: a phone named by its own number is found again after that changed"""
         adb = os.environ.get('PHONE_TESTS_ADB', 'adb')
-        self.serial = transport(adb, serial)
+        self.serial = transport(adb, self.given)
         self.adb = [adb, '-s', self.serial]
 
     def sh(self, script, data=None, timeout=60, check=True):
@@ -604,6 +612,8 @@ def seconds_for(test, timeout, speed):
 
 
 def cmd_run(a):
+    with contextlib.suppress(FileNotFoundError):  # the last batch's results are not this one's
+        os.unlink(os.path.join(a.out, 'phone.xml'))
     tree = Tree(a.build)
     ph = Phone(a.serial, a.dir)
     sha, tests = tree.commit(), selectable(tree, max(a.lanes, a.most_lanes))
@@ -659,6 +669,8 @@ def cmd_run(a):
                     raise PhoneError('no answer for %d s: %s' % (LEASE, e))
                 if ':' in ph.serial:
                     subprocess.run([ph.adb[0], 'connect', ph.serial], capture_output=True, timeout=30)
+                with contextlib.suppress(PhoneError):
+                    ph.find()
                 continue
             lost = None
             if done:
@@ -689,9 +701,9 @@ def cmd_run(a):
                 ph.sh(ENDS_SH.replace('@DIR@', ph.there) + 'touch %s/stop; ends; rm -rf %s' % (batch, batch), check=False)
             except PhoneError as e:
                 print('phone-tests: %s; its own watch ends the batch in %d s' % (e, LEASE), file=sys.stderr)
-    os.makedirs(a.out, exist_ok=True)
-    with open(os.path.join(a.out, 'phone.xml'), 'w') as f:
-        f.write(junit(results))
+        os.makedirs(a.out, exist_ok=True)  # a batch cut short too: what finished has its result
+        with open(os.path.join(a.out, 'phone.xml'), 'w') as f:
+            f.write(junit(results))
     if ended:
         raise PhoneError('%s stopped after %d of %d tests: %s' % (ph.serial, len(results), len(ids), ended))
     bad = sorted(n for n, r in results.items() if r[0] != 'pass')

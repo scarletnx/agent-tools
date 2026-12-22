@@ -200,7 +200,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   brought back after each batch and sent again to the next. A process on the phone ends the batch (exit 3, the reason
   said) at 45 C of the battery, under 40 % when it is not charging, or under `--mem-floor` MiB of memory, and removes the
   folder after two minutes without a word from this machine; a folder that the tool did not make is refused. `touch DIR/stop` there ends a batch
-  after the tests that run. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
+  after the tests that run. A batch that ends early keeps the results of the tests that had finished, and `shared-test.py`
+  runs the rest again. A phone whose address changes is found again by its own number. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
   `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
 
 ## Profiling charts

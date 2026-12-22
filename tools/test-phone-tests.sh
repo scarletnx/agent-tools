@@ -19,9 +19,9 @@ CMAKE=$(command -v cmake)
 # the fake phone: adb runs the script here; dumpsys says $T/battery
 cat > "$T/bin/adb" <<'S'
 #!/bin/bash
-[ "$1" = -s ] && { serial=$2; shift 2; }
+[ "$1" = -s ] && { serial=$2; shift 2; [ "$serial" = "$(cat "$FAKE/serial")" ] || { echo "adb: device '$serial' not found" >&2; exit 1; }; }
 case $1 in
-  devices) printf 'List of devices attached\n1.2.3.4:999\tunauthorized\ns1\tdevice\n' ;;
+  devices) printf 'List of devices attached\n1.2.3.4:999\tunauthorized\n%s\tdevice\n' "$(cat "$FAKE/serial")" ;;
   shell) shift; [ "$1" = -T ] && shift; [ "$*" = "getprop ro.serialno" ] && { echo own-number; exit; }; exec env PATH="$FAKE/pbin:$PATH" sh -c "$*" ;;
   push) cp "$2" "$3" ;;
   connect) ;;
@@ -33,7 +33,7 @@ cat > "$T/pbin/dumpsys" <<'S'
 case $1 in battery) cat "$FAKE/battery" ;; power) echo "  mWakefulness=$(cat "$FAKE/screen")" ;; esac
 S
 battery() { printf '  AC powered: %s\n  USB powered: false\n  level: %s\n  temperature: %s\n' "$1" "$2" "$3" > "$T/battery"; }
-battery true 100 300; echo Dozing > "$T/screen"
+battery true 100 300; echo Dozing > "$T/screen"; echo s1 > "$T/serial"
 # the "ctil" the fake NDK links: it says its files, keeps a search, and does what a file's first word asks
 cat > "$T/ctil.sh" <<'S'
 #!/bin/bash
@@ -170,6 +170,10 @@ check "the stop file: the test that runs ends, no other starts, exit 3" '[ $rc =
 echo 25 > "$T/holds"; rm -f "$T/held"; $RUN sleep hold --lanes 2 > /dev/null 2>&1 & p=$!
 wait_file "$T/held"; kill $p; wait $p
 check "SIGTERM: the batch ends on the phone too" '! pgrep -f "$T/phone/farm/ctil" >/dev/null && [ ! -e "$T/phone/farm/batch" ]'
+echo 8 > "$T/holds"; rm -f "$T/held"; $PT run --serial own-number --build $T/build --dir $T/phone/farm $CT --out $T/out --mem-floor 1 --mem-start 1 hold > "$T/moved.log" 2>&1 & p=$!
+wait_file "$T/held"; echo s2 > "$T/serial"; wait $p; rc=$?; echo s1 > "$T/serial"
+check "a phone whose address changes during a batch is found again by its own number" '[ $rc = 0 ] && has "1 passed" "$(cat "$T/moved.log")"'
+echo 25 > "$T/holds"
 sed 's/^LEASE = .*/LEASE = 3/' "$TOOLS/phone-tests.py" > "$T/pt.py"; rm -f "$T/held"
 python3 -I "$T/pt.py" run $W --out "$T/out" --mem-floor 1 --mem-start 1 hold > /dev/null 2>&1 & p=$!
 wait_file "$T/held"; kill -KILL $p; wait $p 2>/dev/null; for i in $(seq 200); do [ -e "$T/phone/farm" ] || break; sleep 0.1; done
@@ -230,6 +234,10 @@ out=$($ST HEAD pc --hosts phone 2>&1) rc=$?
 check "shared-test: a test the phone cannot run is not given to it" 'has "not registered there: pc" "$out" && [ $rc = 1 ]'
 rm -rf "$T/archive"; out=$($ST HEAD pc good exit3 2>&1) rc=$?
 check "shared-test: this machine and the phone together: all pass" '[ $rc = 0 ] && has "3 pass" "$out" && has "$(printf "pc\tpass\tws")" "$(cat "$T"/archive/*/*/report.tsv)"'
+echo 12 > "$T/holds"; rm -f "$T/held"; $ST HEAD exit3 hold --hosts phone > "$T/cut.log" 2>&1 & p=$!
+wait_file "$T/held"; sleep 4; battery true 100 460; for i in $(seq 200); do grep -q "cut short" "$T/cut.log" && break; sleep 0.1; done; battery true 100 300; wait $p; rc=$?
+out=$(cat "$T/cut.log"); tsv=$(cat "$(ls -td "$T"/archive/*/*/ | head -1)report.tsv")
+check "shared-test: a batch cut short keeps what had finished, and the rest runs again, on the phone too" '[ $rc = 3 ] && has "cut short, 1 of its tests had finished" "$out" && has "$(printf "exit3\tpass\tphone")" "$tsv" && has "$(printf "hold\tpass\tphone")" "$tsv"'
 battery true 100 460; out=$($ST HEAD pc good 2>&1) rc=$?; battery true 100 300
 check "shared-test: a hot phone gets nothing, the other host takes all" '[ $rc = 0 ] && has "phone: no room" "$out" && has "2 pass" "$out"'
 # every slot of the PC's held
