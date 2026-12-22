@@ -70,7 +70,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
     (`agent-board who src/rec/gen.lisp`). Exit 1 when nobody has it, 2 with no team file. The state is not what the agent
     says: its session log (`agent-ID.jsonl` under `AGENT_BOARD_SESSIONS`, else `sessions` beside the board file, else
     `$CLAUDE_CONFIG_DIR/projects`) grew in the last 5 min (`works`), or how long ago (`quiet 41m`, `gone 14h00m` past
-    12 h, `-` with no log).
+    12 h, `-` with no log). A log does not grow while its agent waits in one long command, so `waits 6m` over a job in
+    the line is an agent that waits for that job, not an idle one; idle is `quiet`.
   - `groups`, and in the window `show groups` or the key `a`: each group with its counts, its leader first, each agent with
     its state and work, and under it its running and waiting jobs with their place in the lock's line (`waits` in place of
     `quiet` for one with a job). A job is the agent's whose id is its `AGENT_ID` (in the environment of `lock.sh`, `note`
