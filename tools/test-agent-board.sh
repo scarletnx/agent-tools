@@ -240,6 +240,8 @@ check "a name two agents have ties to neither: under nobody's, not guessed" 'sed
 check "a group with nobody at work and no job is one line; the bad rows are named here too" 'grep -qxF "Away  (2 agents, quiet 41m)" <<<"$out" && ! grep -q "nothing" <<<"$out" && grep -qF "line 14: 4 cells" <<<"$out"'
 AGENT_BOARD_HOSTS= run groups --all
 check "groups --all: the quiet ones too" 'grep -qE "^  LEADER  quiet 41m +one +nothing$" <<<"$out" && grep -qE "^          gone 14h00m +two +nothing$" <<<"$out"'
+AGENT_BOARD_HOSTS= run lines
+check "lines: a job whose label names no agent says the role of the agent it is tied to" 'grep -qE " high +9000302 +this PC +pictures +build slot +- +Bpic kit, both halves$" <<<"$out" && grep -qE " low +9000304 +this PC +an agent \(no name\) " <<<"$out"'
 run who --team "$tmp/none.md"
 check "no list of the team: exit 2, said with its path and how to name one" '[ $rc -eq 2 ] && grep -qF "$tmp/none.md: " <<<"$out" && grep -qF -- "--team FILE" <<<"$out"'
 run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
