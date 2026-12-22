@@ -233,24 +233,37 @@ def ctil_path(a, tree):
     return cc, jobs, key, os.path.join(a.ctil_dir, 'ctil-' + key)
 
 
+def locked(a, seconds, name, cmd):
+    """CMD's exit status, run in --fast's lane when there is one (`FAST -t SECONDS -n NAME CMD`: 75 says that it ran out of
+    them), else, and then, as a build of --make's lock: a phone waits for a ctil, and behind whole kits it stood idle"""
+    env = dict(os.environ, LOCK_LABEL=os.environ.get('LOCK_LABEL', 'phone-tests') + ': ctil')
+    if a.fast:
+        rc = subprocess.run([a.fast, '-t', str(seconds), '-n', name] + cmd, env=env).returncode
+        if rc != 75:
+            return rc
+        print('phone-tests: %s took more than %d s: in the build line' % (name, seconds), flush=True)
+    return subprocess.run([a.make, 'build'] + cmd, env=env).returncode
+
+
 def cmd_ctil(a):
     """the phone's ctil in --ctil-dir, made when it is not there yet; its path on the last line. With --make LOCK, B's
     own ctil is built first when it is not up to date, and each of the two builds goes through `LOCK build`"""
     tree = Tree(a.build)
     if a.make:
-        cmd, label = ['cmake', '--build', tree.build, '--target', 'ctil'], os.environ.get('LOCK_LABEL', 'phone-tests')
-        env = dict(os.environ, LOCK_LABEL=label + ': ctil')
+        cmd = ['cmake', '--build', tree.build, '--target', 'ctil']
         # is it up to date? With build.ninja by its whole path ninja does not take it for a target of its own: else its
         # dry run ends at "Re-running CMake", which the globs of xspe's files ask for each time
         dry = subprocess.run([tree.ninja, '-C', tree.build, '-f', os.path.join(tree.build, 'build.ninja'), '-n', 'ctil'],
                              capture_output=True, text=True)
         if 'no work to do' not in dry.stdout:
-            r = subprocess.run([a.make, 'build'] + cmd, env=env)
-            if r.returncode != 0:
-                raise PhoneError('building ctil in %s exited %d' % (tree.build, r.returncode))
-        if not os.path.isfile(ctil_path(a, tree)[3]):
-            return subprocess.run([a.make, 'build', sys.executable, os.path.realpath(__file__), 'ctil', '--build', a.build,
-                                   '--ctil-dir', a.ctil_dir, '--cpu=' + a.cpu, '--cc', a.cc], env=env).returncode
+            rc = locked(a, 300, 'the ctil of %s' % tree.commit()[:10], cmd)  # 100 s with warm caches, 200 with a new search in it
+            if rc != 0:
+                raise PhoneError('building ctil in %s exited %d' % (tree.build, rc))
+        key, path = ctil_path(a, tree)[2:]
+        if not os.path.isfile(path):
+            return locked(a, 90, 'the ctil %s for a phone' % key, [  # 14 to 30 s
+                sys.executable, os.path.realpath(__file__), 'ctil', '--build', a.build, '--ctil-dir', a.ctil_dir,
+                '--cpu=' + a.cpu, '--cc', a.cc])
     cc, jobs, key, path = ctil_path(a, tree)
     if os.path.isfile(path):
         print(path)
@@ -795,7 +808,8 @@ def main(argv):
     add('hold', serial, ('--minutes', dict(type=int, default=30)), ('why', dict(nargs='+', help='said to who waits')))
     add('release', serial)
     add('list', build, lanes[0])
-    add('ctil', build, *ctil, ('--make', dict(default='', metavar='LOCK', help='tools/lock.sh: build under it')))
+    add('ctil', build, *ctil, ('--make', dict(default='', metavar='LOCK', help='tools/lock.sh: build under it')),
+        ('--fast', dict(default='', metavar='CMD', help='try `CMD -t SECONDS -n NAME ...` before LOCK; 75: out of time')))
     add('probe', serial, ('--dir', dict(default='', help="the phone's folder, kept by this look")), *lanes, ('--screen-lanes', dict(type=int, default=1, help='while the screen is on')))
     add('prepare', serial, build, there, *ctil, *lanes)
     add('run', serial, build, there, *ctil, *lanes,

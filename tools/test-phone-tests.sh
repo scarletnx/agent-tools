@@ -202,7 +202,7 @@ case "\$*" in
   *) exec $CMAKE "\$@" ;;
 esac
 S
-printf '#!/bin/sh\ncase $1 in line) echo "cpu free | builds 1/10 | gpu free" ;; build) shift; exec "$@" ;; esac\n' > "$T/lock.sh"
+printf '#!/bin/sh\ncase $1 in line) echo "cpu free | builds 1/10 | gpu free" ;; build) echo "$*" >> "$FAKE/locked"; shift; exec "$@" ;; esac\n' > "$T/lock.sh"; : > "$T/locked"
 chmod +x "$T/bin/cmake" "$T/lock.sh"
 cat > "$R/tools/ci/run-tests.py" <<'S'
 import os, sys, time, types
@@ -211,7 +211,7 @@ at = types.SimpleNamespace(GATE_FIXTURES=set())
 if __name__ == '__main__':
     b = sys.argv[sys.argv.index('--build') + 1]; os.makedirs(b + '/Testing/run-tests', exist_ok=True)
     if 'pc' in sys.argv:
-        time.sleep(3)  # long enough for the phone's look
+        time.sleep(8)  # long enough for the phone's look
     names = [x for x in sys.argv[1:] if not x.startswith('-') and x != b and not x.isdigit()]
     open(b + '/Testing/run-tests/pc.xml', 'w').write('<testsuite>%s</testsuite>' % ''.join(
         '<testcase name="%s" time="1" status="run"/>' % n for n in names))
@@ -235,9 +235,17 @@ check "shared-test: a phone alone runs what it can, a failure is its failure" '[
 check "shared-test: the phone's folder is gone when the run ends" '[ ! -e "$T/phone/farm" ]'
 check "shared-test: a ctil that is up to date is not built, nor waits for the lock" '[ ! -e "$T/built" ] && grep -qF -- "-f $T/build/build.ninja -n ctil" "$T/ninja.log"'
 echo "[1/2] Linking C executable tools/ctil/ctil" > "$T/ninja.says"; $ST HEAD good --hosts phone > /dev/null 2>&1; echo "ninja: no work to do." > "$T/ninja.says"
-check "shared-test: one that is not is built first" '[ "$(wc -l < "$T/built")" = 1 ]'
+check "shared-test: one that is not is built first" '[ "$(wc -l < "$T/built")" = 1 ]'; : > "$T/locked"
+printf '#!/bin/sh\necho "$*" >> "$FAKE/fast.log"; [ -e "$FAKE/slow" ] && exit 75; shift 4; exec "$@"\n' > "$T/fast.sh"; chmod +x "$T/fast.sh"
+sed "s#\"lanes\": 2,#\"lanes\": 2, \"fast\": \"$T/fast.sh\",#" "$T/hosts.json" > "$T/hosts-fast.json"; echo "[1/2] Linking" > "$T/ninja.says"; : > "$T/built"
+$ST HEAD good --hosts phone --hosts-file "$T/hosts-fast.json" > /dev/null 2>&1; rc=$?
+check "shared-test: the phone's ctil goes through the fast lane, not the build line" '[ $rc = 0 ] && grep -q -- "-t 300 -n the ctil of" "$T/fast.log" && [ "$(wc -l < "$T/built")" = 1 ] && ! grep -q build "$T/locked"'
+touch "$T/slow"; $ST HEAD good --hosts phone --hosts-file "$T/hosts-fast.json" > /dev/null 2>&1; rc=$?; rm "$T/slow"; echo "ninja: no work to do." > "$T/ninja.says"
+check "shared-test: ... and through the build line when its time runs out" '[ $rc = 0 ] && grep -q "build cmake --build" "$T/locked"'
+out=$($ST HEAD pc good --hosts ws,phone 2>&1; $ST HEAD pc --hosts ws,phone 2>&1) rc=$?
+check "shared-test: a phone that can run none of the tests is left out, before anything is built for it" '[ $rc = 0 ] && has "phone: it can run none of these tests" "$out"'
 out=$($ST HEAD pc --hosts phone 2>&1) rc=$?
-check "shared-test: a test the phone cannot run is not given to it" 'has "not registered there: pc" "$out" && [ $rc = 1 ]'
+check "shared-test: a test the phone cannot run is not given to it" 'has "1 notrun" "$out" && has "not registered there: pc" "$(cat "$(ls -td "$T"/archive/*/*/ | head -1)report.txt")" && [ $rc = 1 ]'
 rm -rf "$T/archive"; out=$($ST HEAD pc good exit3 2>&1) rc=$?
 check "shared-test: this machine and the phone together: all pass" '[ $rc = 0 ] && has "3 pass" "$out" && has "$(printf "pc\tpass\tws")" "$(cat "$T"/archive/*/*/report.tsv)"'
 echo 12 > "$T/holds"; rm -f "$T/held"; $ST HEAD exit3 hold --hosts phone > "$T/cut.log" 2>&1 & p=$!
