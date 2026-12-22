@@ -655,7 +655,7 @@ oneline() { # [MAX]: collapse CR/LF/tabs and repeated spaces into one trimmed li
 register() { # CAN COMMAND...: the label and level of this request, for status and the others, and in P/PID.can what of
     # pause and rerun it honours (CAN, a comma list, "none" for nothing), which a lock.sh from before them never writes;
     # removed when it ends
-    trap 'rm -f "$WHO/$$" "$P/$$" "$P/$$.device" "$P/$$.device.tmp" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.aged" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
+    trap '[ -z "$going" ] || end_run; rm -f "$WHO/$$" "$P/$$" "$P/$$.device" "$P/$$.device.tmp" "$P/$$.cpu" "$P/$$.cpu.tmp" "$P/$$.gpu" "$P/$$.gpu.tmp" "$P/$$.slot" "$P/$$.slot.tmp" "$P/$$.bwait" "$P/$$.watch" "$P/$$.watch.tmp" "$P/$$.run" "$P/$$.run.tmp" "$P/$$.can" "$P/$$.lvl.tmp" "$P/$$.speedup" "$P/$$.pause" "$P/$$.rerun" "$P/$$.rerun.tmp" "$P/$$.requeues" "$P/$$.why" "$P/$$.why.tmp" "$P/$$.aged" "$P/$$.jobs" "$P/$$.jobs.tmp" "$P/$$.jobcap" "$P/$$.jobcap.tmp"' EXIT
     local can=$1; shift
     started $$; since0=$since level0=$level asked0=${EPOCHREALTIME/[.,]/}
     inner=$(outer_of $$)
@@ -1744,6 +1744,18 @@ wait_for_measure_claim() { # after a measure-triggered requeue, hold back (with 
     mwait_pid= mwait_since=
 }
 
+end_run() { # this lock.sh ends while its build's flock runs: a TERM or HUP to it alone, which bash obeys at once. What the
+    # build runs ends too, and first: its flock holds the slot until then. Else it ran on with no label and kept the slot
+    # (2026-12-22, a ctest after a kill of its lock.sh). Only a KILL leaves no time for this
+    local p
+    trap '' TERM INT HUP
+    if cmd_of $$; then
+        echo "lock.sh: stopped: its command (pid $jc) and all it started end with it" >&2
+        stop_tree "$jc" || echo "lock.sh: pids $left outlived a KILL" >&2
+    fi
+    # and a flock that waits for its lock yet, or whose command has not said that it runs
+    for p in $(ps -o pid= -o comm= --ppid $$ | awk '$2 == "flock" { print $1 }'); do stop_tree "$p"; done
+}
 build_go() { # CMD...: the build's lock and its command, the lock asked for a second at a time, so that a pause finds the
     # request out of the kernel's queue: 0 once the command ran, its exit status in brc; 1 when this request is paused
     # first (its slot still held: the caller gives it back). That the command ran is its run mark, which _cmd and _lane
@@ -1761,7 +1773,9 @@ build_go() { # CMD...: the build's lock and its command, the lock asked for a se
             if [ -n "$wpid" ] && kill -0 "$wpid" 2>/dev/null; then flock -w 1 -s "$CPU" true || continue; fi
         fi
         rm -f "$P/$$.run"
+        going=1
         LOCK_RUN_FOR=$$ LOCK_SLOT_FD=$slotfd flock -o -w 1 -s "$f" "$BASH" "$0" "$sub" "$@"; brc=$?
+        going=
         if [ -e "$P/$$.run" ]; then rm -f "$P/$$.run"; return 0; fi
         [ "$brc" = 1 ] && continue
         echo "lock.sh: flock -o -w 1 -s $f ended with exit $brc before the build's command ran" >&2
@@ -2836,7 +2850,7 @@ CPUK=$(key "$CPU") || exit 2
 GPUK=$(key "$GPU") || exit 2
 BUILDK=$(key "$BUILDL") || exit 2
 MC= BC=
-slotfd= slot= slot_at= first_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
+going= slotfd= slot= slot_at= first_at= smarked= wm_said= nslots=3 nsrc=default watch_on= inner= level0= lvchg= marked= brc= requeues=0 mwait_pid= mwait_since=
 stage_final= infra= shareable= age=0 age_min= uage=0 rage=0 rrun=0 asked0= lwhy= nopre= ylast=0
 notes=() ncpu= pwait= preempt=0 preempt_min=0 eidle=60 jenv=() swin=0 sfor=15 swpid=
 case $mode in build|hold|gpu|gpu-shared|measure|gpu-measure|status|watch|_lane) cpu_split || exit 2 ;; esac
