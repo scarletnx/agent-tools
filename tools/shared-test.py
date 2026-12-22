@@ -39,8 +39,13 @@ Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot 
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
 for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A run takes
 the first free slot (one whose checkout here is at SHA first), held with a flock on ARCHIVE/.lock (slot 1) or
-ARCHIVE/.lock-K. When every slot is taken it waits in line (ARCHIVE/.queue/, first come first served) and says who
-holds each slot and since when; --no-wait refuses instead. A host's cap is shared by the slots: the lanes each run's
+ARCHIVE/.lock-K. When every slot is taken it waits in line (ARCHIVE/.queue/) and says who
+holds each slot and since when; --no-wait refuses instead. The line takes the run with the least estimated work first:
+the past times of its tests (--default-weight for one never timed; -R counts the timed tests it matches; --range is
+taken as 600 s), plus 600 s of build where no slot's checkout here is at the commit. A run that waited 20 minutes is
+passed by none that waited less. A run whose hosts all have no room for it, so that it holds no lanes for 2 minutes
+(the hosts file's "yield_after", seconds), gives its slot to the line and takes the next one that frees, before
+everybody else. A host's cap is shared by the slots: the lanes each run's
 batches hold on it are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes
 the other runs hold there, whichever is more. On a host, the slots fetch into its clone one at a time.
 
@@ -83,6 +88,10 @@ MAX_TRIES = 3      # a unit sent back this many times is reported not run
 HOST_STRIKES = 2   # a host whose batches fail this many times is dropped
 SLOT_POLL = 2      # seconds between two looks at the slots while waiting for one
 SLOT_SAY = 300     # a run waiting for a slot says so again after this many seconds without news
+LINE_AGE = 1200    # a run that waited this long in line is passed by none that waited less
+BUILD_COST = 600   # seconds of work a build counts for in the line, where no slot's checkout is at the commit
+RANGE_COST = 600   # ... and the tests of a --range, not known before the run has a slot
+YIELD_AFTER = 120  # seconds with no batch taken anywhere before a run gives its slot to the line ("yield_after")
 FAILED = ('fail', 'timeout', 'notrun', 'missing')
 
 
@@ -423,6 +432,30 @@ def lock_room(line):
     return builds, gpu
 
 
+def line_place(d, name, now):
+    """where ticket NAME (its info D) stands in line, the lowest first: a run that gave its slot away; then those that
+    waited LINE_AGE, the oldest first; then the one with the least work (D's "est", seconds; unknown, as a ticket of an
+    older shared-test: last), then the oldest"""
+    came = d.get('came') or int(name.split('-')[0]) / 1e9
+    if d.get('head'):
+        return (0, 0, came, name)
+    if now - came >= LINE_AGE:
+        return (1, 0, came, name)
+    return (2, d.get('est', float('inf')), came, name)
+
+
+def estimate(names, regex, weights, default_weight, built):
+    """the seconds of work a run asks for, before it has a slot: NAMES' past times (None: a --range, or REGEX's timed
+    matches), and a build unless BUILT"""
+    if names is None and regex is not None:
+        try:
+            names = [n for n in weights if re.search(regex, n)] or ['']
+        except re.error:
+            names = ['']
+    work = RANGE_COST if names is None else sum(weights.get(n, default_weight) for n in names)
+    return work + (0 if built else BUILD_COST)
+
+
 def resolve_names(lines):
     """test names from a file's lines: one a line, blank lines and # comments left out"""
     return [l.strip() for l in lines if l.strip() and not l.strip().startswith('#')]
@@ -457,6 +490,7 @@ class Host:
         self.registered = None
         self.ncpu = 0
         self.full = False  # no room at its last look
+        self.empty = False  # no batch at its last look
         self.strikes = 0
         self.batches = 0
         self.busy = 0.0
@@ -809,10 +843,10 @@ class Slots:
         return '; '.join('slot %d: %s' % (k, describe(self.read(k), now)) for k in range(1, self.n + 1))
 
     def ahead(self, qdir, mine):
-        """the live tickets before MINE (every live one when MINE is None)"""
-        live = []
+        """the live tickets before MINE (every live one when MINE is None), in the order of line_place"""
+        live, now = {}, time.time()
         for name in sorted(os.listdir(qdir)):
-            if name.startswith('.') or (mine is not None and name >= os.path.basename(mine)):
+            if name.startswith('.'):
                 continue
             path = os.path.join(qdir, name)
             try:
@@ -822,13 +856,44 @@ class Slots:
             try:
                 fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
-                live.append(name)
+                try:
+                    d = json.load(f)
+                except ValueError:
+                    d = {}
+                live[name] = line_place(d, name, now)
             else:
                 with contextlib.suppress(OSError):
                     os.unlink(path)
             finally:
                 f.close()
-        return live
+        if mine is None:
+            return sorted(live, key=live.get)
+        me = os.path.basename(mine)
+        return [n for n in sorted(live, key=live.get) if me in live and live[n] < live[me]]
+
+    def release(self):
+        """let the slot go: the lock of it, this run's info"""
+        with self.mu:
+            with contextlib.suppress(OSError):
+                os.unlink(self.info_path(self.k))
+            fcntl.flock(self.fd, fcntl.LOCK_UN)
+            self.fd.close()
+            os.close(SLOT_FD)
+            self.k, self.fd = 0, None
+
+    def waiting(self):
+        qdir = os.path.join(self.archive, '.queue')
+        return bool(os.path.isdir(qdir) and self.ahead(qdir, None))
+
+    def give(self, order):
+        """give this run's slot to the next in line and take one again, at the head of the line. The slot taken"""
+        k, info = self.k, self.info
+        self.release()
+        while self.waiting() and self.try_take(k):  # until another run has it, or nobody waits any more
+            self.release()
+            time.sleep(SLOT_POLL)
+        info = {key: v for key, v in info.items() if key not in ('slot', 'since', 'hosts')}
+        return self.take(order, True, dict(info, head=True))
 
     def take(self, order, wait, info):
         """take a free slot of ORDER (slot numbers, the preferred first) for the run INFO says; with WAIT, wait in
@@ -845,6 +910,7 @@ class Slots:
                     for k in order:
                         if self.try_take(k):
                             self.info = dict(info, slot=k, since=time.time())
+                            self.info.pop('head', None)
                             self.write()
                             if ticket:
                                 say('slot %d taken after %d s in line' % (k, time.time() - t0))
@@ -917,13 +983,16 @@ class Run:
         self.nbatch = 0
         self.stop = False
         self.ready = threading.Event()
+        self.give = False       # its host loops end so that the slot goes to the line
+        self.stalled = None     # since when no host has had a batch of it
+        self.yield_after = YIELD_AFTER
 
     def live(self):
         return [h for h in self.hosts if h.state != 'dead']
 
     def finished(self):
         """with the lock held: nothing waits, or what waits no live host can run and nothing runs"""
-        if self.stop:
+        if self.stop or self.give:
             return True
         if self.inflight:
             return False
@@ -965,6 +1034,7 @@ class Run:
                 self.drop(h, str(e))
                 return
             batch = []
+            h.empty = False
             with self.slots.hosts_lock():  # the lanes other runs hold there, and this run's share, taken at once
                 lanes, kinds, why = host_room(h, probe, line, *self.slots.held(h.name))
                 h.full = lanes < 1
@@ -986,16 +1056,30 @@ class Run:
                     say('%s: %s' % (h.name, note))
                 said = note.split(' (')[0]
                 with self.cond:
+                    h.empty = True
+                    if self.stall_over():
+                        self.give = True
                     if self.finished():
                         self.cond.notify_all()
                         return
-                    self.cond.wait(POLL)
+                    self.cond.wait(min(POLL, self.yield_after))
                 continue
             said = ''
+            self.stalled = None
             try:
                 self.run_batch(h, n, batch, lanes)
             finally:
                 self.slots.hold(h.name, 0)
+
+    def stall_over(self):
+        """with the lock held: has the run held no lanes for yield_after seconds, every host's last look giving it
+        nothing, while another run waits for a slot? Not with --no-wait, which could not take one again"""
+        live = self.live()
+        if self.a.no_wait or self.inflight or not self.queue or any(h.state != 'ready' or not h.empty for h in live):
+            self.stalled = None
+            return False
+        self.stalled = self.stalled or time.time()
+        return time.time() - self.stalled >= self.yield_after and self.slots.waiting()
 
     def drop(self, h, why):
         with self.cond:
@@ -1366,6 +1450,12 @@ def main(argv):
                                text=True)
             return o.returncode == 0 and o.stdout.strip() == sha
         order = sorted(range(1, slots.n + 1), key=lambda k: (not at_sha(k), k))
+        listed = sorted(set(a.names)) or None
+        if a.file and os.path.isfile(a.file):
+            listed = sorted(set(resolve_names(open(a.file).read().splitlines())))
+        past = past_weights(cfg, {x: float(allh[x].get('speed', 1.0)) for x in allh})
+        info['came'] = time.time()
+        info['est'] = estimate(listed, a.regex, past, a.default_weight, any(map(at_sha, order)))
         k = slots.take(order, not a.no_wait, info)
         ws.use_slot(k)
         for h in hosts:
@@ -1395,6 +1485,7 @@ def main(argv):
 
         run = Run(a, hosts, [], sha, outdir, slots, accept)
         run.logdir = logdir
+        run.yield_after = float(cfg.get('yield_after', YIELD_AFTER))
         if a.lan_cache and not a.dry_run and any(h.ssh for h in hosts):
             cdirs = default_cache_dirs(cfg)
             lan_srv = CacheServer(
@@ -1522,9 +1613,27 @@ def main(argv):
             t.start()
             threads.append(t)
         try:
-            while any(x.is_alive() for x in threads):
-                for x in threads:
-                    x.join(timeout=1)
+            while True:
+                while any(x.is_alive() for x in threads):
+                    for x in threads:
+                        x.join(timeout=1)
+                if not run.give:
+                    break
+                say('no batch on any host for %d s and others wait: slot %d goes to the line, this run takes the next '
+                    'that frees' % (time.time() - run.stalled, slots.k))
+                k = slots.give(order)
+                run.give, run.stalled, threads = False, None, []
+                for h in hosts:
+                    h.use_slot(k)
+                    if h.state != 'dead':
+                        h.state, h.registered, h.empty = 'preparing', None, False
+                say('slot %d of %d: %s, %s' % (k, slots.n, ws.src, ws.build))
+                with slots.mu:
+                    slots.info['outdir'] = outdir
+                    slots.write()
+                for h in hosts:
+                    threads.append(threading.Thread(target=run.host_loop, args=(h,), daemon=True))
+                    threads[-1].start()
         except KeyboardInterrupt:
             run.stop = True
             stop_all(hosts)
@@ -2611,15 +2720,20 @@ def sync_source(src_dir, ssh_target, remote_src):
     is the same is not touched"""
     src_dir = os.path.abspath(src_dir)
     root = remote_src.rstrip('/')
+    # the marker says a whole copy was sent here: without it, what is there may be older than objects made from it
+    # (an earlier shared-test kept the files' times), so every file is sent, once
+    mark = root + '.sent'
     scan_main = (SYNC_SCAN_PY + '\nos.makedirs(sys.argv[1], exist_ok=True)\n'
-                 'json.dump(scan_source(sys.argv[1], %r, sys.argv[1] + ".hashes"), sys.stdout)\n' % (SYNC_EXCLUDES,))
+                 'root = sys.argv[1]\n'
+                 'json.dump([os.path.exists(root + ".sent"), scan_source(root, %r, root + ".hashes")], sys.stdout)\n'
+                 % (SYNC_EXCLUDES,))
     r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target, 'python3 - %s' % shlex.quote(root)],
                        input=scan_main, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise HostError('remote manifest on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
-    there = json.loads(r.stdout)
+    sent_before, there = json.loads(r.stdout)
     here = scan_source(src_dir, SYNC_EXCLUDES)
-    to_send = sorted(rel for rel, ent in here.items() if there.get(rel) != ent)
+    to_send = sorted(rel for rel, ent in here.items() if not sent_before or there.get(rel) != ent)
     to_del = sorted(set(there) - set(here))
 
     # first, so that a file can take the place of a folder that is gone and the other way round
@@ -2645,6 +2759,11 @@ def sync_source(src_dir, ssh_target, remote_src):
         if p.returncode != 0:
             raise HostError('tar sync to %s failed (%d): %s' % (ssh_target, p.returncode,
                                                                  err.decode(errors='replace')[-300:]))
+    if not sent_before:
+        r = subprocess.run(['ssh', *SSH_FAST_OPTS, ssh_target, 'touch %s' % shlex.quote(mark)],
+                           capture_output=True, text=True, timeout=60)
+        if r.returncode != 0:
+            raise HostError('marking the copy on %s failed: %s' % (ssh_target, r.stderr.strip()[-200:]))
     return {'sent': len(to_send), 'deleted': len(to_del)}
 
 
