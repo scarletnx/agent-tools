@@ -12,6 +12,8 @@ T=$(mktemp -d)
 export XDG_STATE_HOME="$T/state"
 export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
 export CLAUDE_LOCK_DIR="$T/locks"
+# two cases read what shared-test.py notes on the board, and a fresh checkout has no board program yet
+[ -x "$TOOLS/agent-board" ] || make -C "$TOOLS" agent-board > /dev/null || exit 1
 # a batch the test holds (FAKE_HOLD) is let go at the end, whatever happened
 trap 'touch "$T/fake/release-all" 2>/dev/null; kill $(jobs -p) 2>/dev/null; sleep 0.3; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
