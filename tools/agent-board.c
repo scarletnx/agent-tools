@@ -9,6 +9,7 @@
  *   agent-board lines
  *   agent-board who [TEXT] [--team FILE]
  *   agent-board groups [--all] [--team FILE]
+ *   agent-board prs [--team FILE]
  *   agent-board show [groups] [--team FILE] [--geometry WxH+X+Y]
  */
 #define _XOPEN_SOURCE 700 /* POSIX.1-2008, and realpath */
@@ -31,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -62,6 +64,7 @@
 #define TRIM_BYTES      (1 << 20)
 #define HERE_HOST       "this PC"
 #define NO_NAME         "an agent (no name)"
+#define PRS_EVERY_S     300 /* GitHub is asked for the pull requests' states at most this often, by all together */
 #define WORKS_S         300 /* an agent whose session log grew this lately works */
 
 static const char *USAGE =
@@ -73,6 +76,7 @@ static const char *USAGE =
     "    agent-board lines\n"
     "    agent-board who [TEXT] [--team FILE]       the team's agents, or those with TEXT (a file: who has it)\n"
     "    agent-board groups [--all] [--team FILE]   each group, its agents, their running and waiting jobs\n"
+    "    agent-board prs [--team FILE]              asks GitHub for the rows' pull requests, if that is due\n"
     "    agent-board show [groups] [--team FILE] [--geometry WxH+X+Y]\n"
     "                                               the window, on the jobs or on the groups (key a changes)\n";
 
@@ -263,6 +267,8 @@ typedef struct {
     char *ssh;
     char *team;     /* the Markdown file whose table says who is who */
     char *sessions; /* the folder of the agents' session logs */
+    char *gh;
+    StrList repos;  /* OWNER/NAME of the pull requests the team's rows name; the first is that of a bare #N */
     StrList agents;
     StrList hosts;
 } Config;
@@ -286,6 +292,40 @@ static char *exe_dir(void) {
     if (slash == buf) return xstrdup("/");
     *slash = '\0';
     return xstrdup(buf);
+}
+
+static char *read_whole_file(const char *path, size_t *out_len) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return NULL;
+    size_t cap = 4096, len = 0;
+    char *buf = xmalloc(cap);
+    for (;;) {
+        if (len + 1024 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
+        ssize_t n = read(fd, buf + len, cap - len - 1);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf); close(fd); return NULL;
+        }
+        if (n == 0) break;
+        len += (size_t)n;
+    }
+    close(fd);
+    buf[len] = '\0';
+    if (out_len) *out_len = len;
+    return buf;
+}
+
+static void split_words(const char *p, StrList *out) {
+    while (*p) {
+        while (*p && isspace((unsigned char)*p)) p++;
+        if (!*p) break;
+        const char *q = p;
+        while (*q && !isspace((unsigned char)*q)) q++;
+        char *item = xstrndup(p, (size_t)(q - p));
+        sl_push(out, item);
+        free(item);
+        p = q;
+    }
 }
 
 static void mkdir_p(const char *dir) {
@@ -364,6 +404,26 @@ static void cfg_init(void) {
         }
     }
     g_cfg.sessions = ses.s;
+
+    const char *egh = getenv("AGENT_BOARD_GH");
+    if (egh && *egh) g_cfg.gh = xstrdup(egh);
+    else {
+        char *dir = exe_dir();
+        StrBuf b; sb_init(&b);
+        sb_printf(&b, "%s/gh.sh", dir);
+        free(dir);
+        g_cfg.gh = b.s;
+    }
+    const char *er = getenv("AGENT_BOARD_REPOS");
+    char *rfile = NULL;
+    if (!er) {
+        StrBuf b; sb_init(&b);
+        sb_printf(&b, "%s/repos", bdir);
+        rfile = read_whole_file(b.s, NULL);
+        sb_free(&b);
+    }
+    split_words(er ? er : rfile ? rfile : "", &g_cfg.repos);
+    free(rfile);
     free(bdir);
 
     const char *es = getenv("AGENT_BOARD_SSH");
@@ -386,18 +446,7 @@ static void cfg_init(void) {
     }
 
     const char *eh = getenv("AGENT_BOARD_HOSTS");
-    const char *hosts_src = eh ? eh : "devola popola zero";
-    p = hosts_src;
-    while (*p) {
-        while (*p && isspace((unsigned char)*p)) p++;
-        if (!*p) break;
-        const char *q = p;
-        while (*q && !isspace((unsigned char)*q)) q++;
-        char *item = xstrndup(p, (size_t)(q - p));
-        sl_push(&g_cfg.hosts, item);
-        free(item);
-        p = q;
-    }
+    split_words(eh ? eh : "devola popola zero", &g_cfg.hosts);
 }
 
 /* ---- Minimal JSONL parser and writer ---- */
@@ -817,27 +866,6 @@ static bool proc_alive(int pid) {
     if (pid <= 0) return false;
     if (kill(pid, 0) == 0) return true;
     return errno == EPERM;
-}
-
-static char *read_whole_file(const char *path, size_t *out_len) {
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return NULL;
-    size_t cap = 4096, len = 0;
-    char *buf = xmalloc(cap);
-    for (;;) {
-        if (len + 1024 >= cap) { cap *= 2; buf = xrealloc(buf, cap); }
-        ssize_t n = read(fd, buf + len, cap - len - 1);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            free(buf); close(fd); return NULL;
-        }
-        if (n == 0) break;
-        len += (size_t)n;
-    }
-    close(fd);
-    buf[len] = '\0';
-    if (out_len) *out_len = len;
-    return buf;
 }
 
 static double boot_time_sec(void) {
@@ -2347,6 +2375,228 @@ static int cmd_who(int argc, char **argv) {
     return n ? 0 : listed ? 1 : 2;
 }
 
+/* ---- The states of the pull requests that the team's rows name ---- */
+
+typedef struct {
+    size_t repo; /* of g_cfg.repos */
+    long num;
+    char state[24]; /* "draft", "ready, red"...; "?" when GitHub knows no such number */
+} Pr;
+
+typedef struct {
+    Pr *v;
+    size_t len;
+    size_t cap;
+    double asked; /* when GitHub was asked last; 0: never */
+    bool ok;      /* it answered */
+} Prs;
+
+static void prs_free(Prs *ps) { free(ps->v); memset(ps, 0, sizeof(*ps)); }
+
+static Pr *prs_find(const Prs *ps, size_t repo, long num) {
+    for (size_t i = 0; i < ps->len; i++) if (ps->v[i].repo == repo && ps->v[i].num == num) return &ps->v[i];
+    return NULL;
+}
+
+static void prs_add(Prs *ps, size_t repo, long num, const char *state) {
+    if (prs_find(ps, repo, num)) return;
+    if (ps->len == ps->cap) {
+        ps->cap = ps->cap ? ps->cap * 2 : 32;
+        ps->v = xrealloc(ps->v, ps->cap * sizeof(Pr));
+    }
+    Pr *r = &ps->v[ps->len++];
+    *r = (Pr){.repo = repo, .num = num};
+    snprintf(r->state, sizeof(r->state), "%s", state);
+}
+
+/* The next #N of TEXT from *POS on, which goes past it. A repository's name in the text holds for the numbers after it,
+ * so REPO goes from call to call. */
+static bool next_pr(const char *text, size_t *pos, size_t *repo, long *num) {
+    for (size_t i = *pos; text[i]; i++) {
+        bool at_word = !i || (!is_word_ch((unsigned char)text[i - 1]) && text[i - 1] != '-');
+        for (size_t r = 0; at_word && r < g_cfg.repos.len; r++) {
+            const char *slash = strrchr(g_cfg.repos.v[r], '/'), *name = slash ? slash + 1 : g_cfg.repos.v[r];
+            size_t n = strlen(name);
+            if (!strncmp(text + i, name, n) && !is_word_ch((unsigned char)text[i + n]) && text[i + n] != '-') *repo = r;
+        }
+        if (text[i] != '#' || !at_word || !isdigit((unsigned char)text[i + 1])) continue;
+        char *end = NULL;
+        long v = strtol(text + i + 1, &end, 10);
+        if (v <= 0 || v > 9999999 || is_word_ch((unsigned char)*end)) continue;
+        *num = v;
+        *pos = (size_t)(end - text);
+        return true;
+    }
+    return false;
+}
+
+/* The numbers of the agents' rows, with no state yet */
+static Prs prs_of_team(const Team *t) {
+    Prs ps = {0};
+    if (!g_cfg.repos.len) return ps;
+    static const TeamCol cols[2] = {TC_ON, TC_WHERE};
+    for (size_t i = 0; i < t->len; i++)
+        for (int c = 0; c < 2; c++) {
+            size_t pos = 0, repo = 0;
+            long num = 0;
+            while (next_pr(t->v[i].f[cols[c]], &pos, &repo, &num)) prs_add(&ps, repo, num, "?");
+        }
+    return ps;
+}
+
+static char *prs_path(const char *name) {
+    char *dir = dirname_dup(g_cfg.board);
+    StrBuf b; sb_init(&b);
+    sb_printf(&b, "%s/%s", dir, name);
+    free(dir);
+    return b.s;
+}
+
+/* The last answer, kept beside the board for every window and command: "asked T ok|failed", then "OWNER/NAME N STATE" */
+static Prs prs_load(void) {
+    Prs ps = {0};
+    if (!g_cfg.repos.len) return ps;
+    char *path = prs_path("prs");
+    FILE *f = fopen(path, "r");
+    free(path);
+    if (!f) return ps;
+    char line[512], word[16] = "", repo[256];
+    if (fgets(line, sizeof(line), f) && sscanf(line, "asked %lf %15s", &ps.asked, word) == 2) ps.ok = !strcmp(word, "ok");
+    while (ps.ok && fgets(line, sizeof(line), f)) {
+        long num = 0;
+        int at = 0;
+        if (sscanf(line, "%255s %ld %n", repo, &num, &at) != 2 || !at) continue;
+        line[strcspn(line, "\n")] = '\0';
+        for (size_t r = 0; r < g_cfg.repos.len; r++) if (!strcmp(g_cfg.repos.v[r], repo)) prs_add(&ps, r, num, line + at);
+    }
+    fclose(f);
+    return ps;
+}
+
+/* The answer of one number, "n12":{...} within "r0":{...}, as GitHub's compact JSON has it */
+static void pr_state(const char *obj, size_t len, char *out, size_t sz) {
+    char *o = xstrndup(obj, len);
+    bool open = strstr(o, "\"state\":\"OPEN\"") != NULL;
+    const char *roll = strstr(o, "\"statusCheckRollup\":{");
+    bool red = roll && (strstr(roll, "\"FAILURE\"") || strstr(roll, "\"ERROR\""));
+    if (strstr(o, "\"__typename\":\"Issue\"")) snprintf(out, sz, open ? "issue" : "issue, closed");
+    else if (strstr(o, "\"state\":\"MERGED\"")) snprintf(out, sz, "merged");
+    else if (strstr(o, "\"state\":\"CLOSED\"")) snprintf(out, sz, "closed");
+    else if (open) snprintf(out, sz, "%s%s", strstr(o, "\"isDraft\":true") ? "draft" : "ready", red ? ", red" : "");
+    else snprintf(out, sz, "?");
+    free(o);
+}
+
+/* Asks GitHub for the states of WANT, all in one question, unless it was asked in the last PRS_EVERY_S by anybody or is
+ * being asked now. No answer leaves no state behind: an old one never stands for a new one. */
+static void prs_refresh(Prs *want) {
+    char *lock = prs_path("prs.lock");
+    int fd = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    free(lock);
+    if (fd < 0) return;
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) { close(fd); return; }
+    Prs last = prs_load();
+    double asked = last.asked, now = now_sec();
+    prs_free(&last);
+    if (now - asked < PRS_EVERY_S && now >= asked) { close(fd); return; }
+
+    StrBuf q; sb_init(&q);
+    sb_puts(&q, "query={");
+    for (size_t r = 0; r < g_cfg.repos.len; r++) {
+        const char *full = g_cfg.repos.v[r], *slash = strchr(full, '/');
+        bool any = false;
+        for (size_t i = 0; slash && i < want->len; i++) {
+            if (want->v[i].repo != r) continue;
+            if (!any) sb_printf(&q, "r%zu:repository(owner:\"%.*s\",name:\"%s\"){", r, (int)(slash - full), full, slash + 1);
+            any = true;
+            sb_printf(&q, "n%ld:issueOrPullRequest(number:%ld){...P} ", want->v[i].num, want->v[i].num);
+        }
+        if (any) sb_puts(&q, "}");
+    }
+    sb_puts(&q, "}fragment P on IssueOrPullRequest{__typename ...on PullRequest{state isDraft commits(last:1){nodes{commit{"
+                "statusCheckRollup{state}}}}} ...on Issue{state}}");
+    char *argv[] = {g_cfg.gh, "api", "graphql", "-f", q.s, NULL};
+    char *out = want->len ? run_capture(argv, 60, NULL) : NULL; /* a number GitHub does not know makes gh fail, with the others' answer */
+    sb_free(&q);
+    bool ok = !want->len || (out && !strncmp(out, "{\"data\":{\"r", 11));
+
+    StrBuf b; sb_init(&b);
+    sb_printf(&b, "asked %.3f %s\n", now_sec(), ok ? "ok" : "failed"); /* not rounded up: a time to come is no answer */
+    for (size_t i = 0; ok && i < want->len; i++) {
+        Pr *w = &want->v[i];
+        char key[40];
+        snprintf(key, sizeof(key), "\"r%zu\":{", w->repo);
+        const char *from = strstr(out, key);
+        snprintf(key, sizeof(key), "\"n%ld\":{", w->num);
+        const char *o = from ? strstr(from, key) : NULL, *next_repo = from ? strstr(from + 1, "},\"r") : NULL;
+        if (o && (!next_repo || o < next_repo)) {
+            o += strlen(key) - 1;
+            const char *e = o;
+            int depth = 0;
+            do { if (*e == '{') depth++; else if (*e == '}') depth--; } while (*e++ && depth);
+            pr_state(o, (size_t)(e - o), w->state, sizeof(w->state));
+        }
+        sb_printf(&b, "%s %ld %s\n", g_cfg.repos.v[w->repo], w->num, w->state);
+    }
+    free(out);
+    char *path = prs_path("prs"), *tmp = prs_path("prs.new");
+    FILE *f = fopen(tmp, "w");
+    if (f) {
+        bool wrote = fputs(b.s, f) >= 0;
+        if (fclose(f) == 0 && wrote) rename(tmp, path);
+    }
+    sb_free(&b);
+    free(tmp); free(path);
+    close(fd);
+}
+
+/* "agent-board prs" in a process of its own, when LAST is due: gh takes seconds on a busy machine, and nothing waits for
+ * it. Its answer is a new file beside the board, which the window's reloader sees. */
+static void prs_ask(const Prs *last, double now) {
+    static double tried = 0.0;
+    if (!g_cfg.repos.len || (now - last->asked < PRS_EVERY_S && now >= last->asked) || now - tried < 60.0) return;
+    tried = now;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) { /* not our child: nobody has to wait for it */
+            setsid();
+            int devnull = open("/dev/null", O_RDWR);
+            if (devnull >= 0) for (int i = 0; i < 3; i++) dup2(devnull, i);
+            execl("/proc/self/exe", "agent-board", "prs", "--team", g_cfg.team, (char *)NULL);
+        }
+        _exit(0);
+    }
+    if (pid > 0) while (waitpid(pid, NULL, 0) < 0 && errno == EINTR) {}
+}
+
+static int cmd_prs(void) {
+    Team t = team_load();
+    Prs want = prs_of_team(&t);
+    prs_refresh(&want);
+    prs_free(&want);
+    team_free(&t);
+    return 0;
+}
+
+/* An answer older than two rounds is none: nobody asks any more */
+static bool prs_known(const Prs *ps, double now) { return ps->ok && now - ps->asked < 2 * PRS_EVERY_S + 60; }
+
+/* TEXT with its state after each #N: "#12[draft]"; TEXT as it is while no state is known */
+static char *with_states(const char *text, const Prs *ps, double now) {
+    if (!g_cfg.repos.len || !prs_known(ps, now)) return xstrdup(text);
+    StrBuf b; sb_init(&b);
+    size_t pos = 0, from = 0, repo = 0;
+    long num = 0;
+    while (next_pr(text, &pos, &repo, &num)) {
+        const Pr *r = prs_find(ps, repo, num);
+        sb_putn(&b, text + from, pos - from);
+        sb_printf(&b, "[%s]", r ? r->state : "?");
+        from = pos;
+    }
+    sb_puts(&b, text + from);
+    return b.s;
+}
+
 /* ---- Rows and live table rendering ---- */
 
 typedef enum { CELL_STR, CELL_AT, CELL_FOR, CELL_LEFT } CellKind;
@@ -2379,6 +2629,7 @@ typedef struct {
     char *note;
     Team team;
     LockJobs jobs; /* for its devices */
+    Prs prs;
 } BoardData;
 
 static Cell cell_str(const char *s) { return (Cell){.kind = CELL_STR, .str = xstrdup(s ? s : "-")}; }
@@ -2409,6 +2660,7 @@ static void board_data_free(BoardData *bd) {
     }
     free(bd->note);
     lock_jobs_free(&bd->jobs);
+    prs_free(&bd->prs);
     team_free(&bd->team);
     memset(bd, 0, sizeof(*bd));
 }
@@ -2442,6 +2694,7 @@ static BoardData build_rows(double now, QueueCache *cache, BoardCache *bcache, c
     BoardData bd = {0};
     LockJobs jobs = queue_get(cache, now);
     bd.team = team_load();
+    bd.prs = prs_load();
 
     StrBuf notes;
     sb_init(&notes);
@@ -2971,6 +3224,16 @@ static TableLines build_group_lines(const BoardData *bd, double now, bool all, c
         }
     for (size_t i = 0; i < t->bad.len; i++) tl_push(&tl, TAG_BAD, t->bad.v[i]);
     push_devices(&tl, bd, now);
+    if (g_cfg.repos.len && t->len) {
+        char line[128], sp[64];
+        span_str(now > bd->prs.asked ? now - bd->prs.asked : 0.0, sp, sizeof(sp));
+        bool known = prs_known(&bd->prs, now);
+        if (known) snprintf(line, sizeof(line), "Pull requests: their states are %s old", sp);
+        else if (bd->prs.asked <= 0.0) snprintf(line, sizeof(line), "Pull requests: state unknown, GitHub is being asked now");
+        else snprintf(line, sizeof(line), "Pull requests: state unknown, %s %s ago",
+                      bd->prs.ok ? "GitHub was last asked" : "GitHub gave no answer", sp);
+        tl_push(&tl, known ? TAG_IDLE : TAG_WAIT, line);
+    }
 
     for (size_t first = 0; first < t->len; first++) {
         const char *group = t->v[first].f[TC_GROUP];
@@ -3013,14 +3276,16 @@ static TableLines build_group_lines(const BoardData *bd, double now, bool all, c
                 sb_append_fit_pad(&b, st, 11);
                 sb_puts(&b, "  ");
                 sb_append_fit_pad(&b, a->f[TC_ROLE], 34);
-                sb_printf(&b, "  %s", a->f[TC_ON]);
+                char *on = with_states(a->f[TC_ON], &bd->prs, now), *where = with_states(a->f[TC_WHERE], &bd->prs, now);
+                sb_printf(&b, "  %s", on);
                 bool idle = !strncmp(st, "quiet", 5) || !strncmp(st, "gone", 4);
                 bool is_sel = !strcmp(a->f[TC_ID], sel);
-                if (is_sel && *a->f[TC_WHERE]) sb_printf(&b, "  [%s]", a->f[TC_WHERE]);
+                if (is_sel && *where) sb_printf(&b, "  [%s]", where);
                 if (is_sel) sb_printf(&b, "  id %s", a->f[TC_ID]);
                 push_lines(&tl, is_sel ? TAG_SELECTED : idle ? TAG_IDLE : a->lead ? TAG_LEAD : TAG_ROW, a->f[TC_ID], b.s,
                            AGENT_TEXT_AT, is_sel ? width : 0);
                 sb_free(&b);
+                free(on); free(where);
                 push_jobs(&tl, bd, (int)i, now, is_sel ? width : 0);
             }
         }
@@ -3365,6 +3630,7 @@ static void *show_reloader_thread(void *arg) {
         if (stop) { poll_set_free(&ps); break; }
 
         BoardData bd = build_rows(now_sec(), &qcache, &bcache, &ps);
+        prs_ask(&bd.prs, now_sec());
         poll_set_free(&ps);
 
         pthread_mutex_lock(&sh->mu);
@@ -4447,7 +4713,7 @@ int main(int argc, char **argv) {
         poll_set_free(&ps);
         return 0;
     }
-    if (!strcmp(argv[1], "who") || !strcmp(argv[1], "groups") || !strcmp(argv[1], "show")) {
+    if (!strcmp(argv[1], "who") || !strcmp(argv[1], "groups") || !strcmp(argv[1], "show") || !strcmp(argv[1], "prs")) {
         int n = 0;
         char **rest = argv + 2;
         const char *geometry = NULL;
@@ -4463,6 +4729,10 @@ int main(int argc, char **argv) {
             g_cfg.team = xstrdup(argv[i]);
         }
         if (!strcmp(argv[1], "who")) return cmd_who(n, rest);
+        if (!strcmp(argv[1], "prs")) {
+            if (n) die(2, "prs takes --team FILE or nothing, not '%s'", rest[0]);
+            return cmd_prs();
+        }
         const char *word = !strcmp(argv[1], "show") ? "groups" : "--all";
         if (n > 1 || (n && strcmp(rest[0], word)))
             die(2, "%s takes %s or nothing, not '%s'", argv[1], word, rest[n > 1 ? 1 : 0]);
@@ -4470,6 +4740,7 @@ int main(int argc, char **argv) {
         double t = now_sec();
         PollSet ps = poll_all();
         BoardData bd = build_rows(t, NULL, NULL, &ps);
+        prs_ask(&bd.prs, t);
         TableLines tl = build_group_lines(&bd, t, n == 1, "", 0);
         for (size_t i = 0; i < tl.len; i++) puts(tl.v[i].text);
         if (bd.note && *bd.note) puts(bd.note);
@@ -4482,6 +4753,6 @@ int main(int argc, char **argv) {
     if (!strcmp(argv[1], "selftest")) {
         return cmd_selftest(argc - 2, argv + 2);
     }
-    die(2, "'%s' is not note, run, lines, who, groups or show", argv[1]);
+    die(2, "'%s' is not note, run, lines, who, groups, prs or show", argv[1]);
     return 2;
 }

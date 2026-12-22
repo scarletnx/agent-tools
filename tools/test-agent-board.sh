@@ -3,8 +3,8 @@
 # a table with its header row), from a board file, a lock.sh status and an ssh of the test's own. No window opens.
 set -u
 # a caller's own variables go, out of this process too: the board reads a holder's from /proc, and one holder is $$
-[ -z "${BOARD_OWNER+x}${BOARD_NEEDS+x}${LOCK_WHO+x}${AGENT_ID+x}${AGENT_BOARD_AGENTS+x}" ] ||
-    exec env -u BOARD_OWNER -u BOARD_NEEDS -u LOCK_WHO -u AGENT_ID -u AGENT_BOARD_AGENTS bash "$0" "$@"
+[ -z "${BOARD_OWNER+x}${BOARD_NEEDS+x}${LOCK_WHO+x}${AGENT_ID+x}${AGENT_BOARD_AGENTS+x}${AGENT_BOARD_REPOS+x}" ] ||
+    exec env -u BOARD_OWNER -u BOARD_NEEDS -u LOCK_WHO -u AGENT_ID -u AGENT_BOARD_AGENTS -u AGENT_BOARD_REPOS bash "$0" "$@"
 HERE=$(cd "$(dirname "$0")" && pwd)
 B=${AGENT_BOARD_BIN:-$HERE/agent-board}
 if [ ! -x "$B" ] && [ -f "$HERE/Makefile" ]; then
@@ -273,6 +273,33 @@ EOS
 AGENT_BOARD_HOSTS= run groups
 check "groups: a line for each device lock.sh status names: who holds it and who waits, each with its time; a state and a holder together; free; not reachable" 'grep -A3 -x Devices <<<"$out" | sed -n 2p | grep -qE "^          f8           held by pictures: Bpic tests, first half \(2m1[0-9]s\), a run of a stranger \(1m0[5-9]s\); 1 waiting: sound: make thing \(3m2[0-9]s\)$" && grep -qxE " +m3 +free" <<<"$out" && grep -qxE " +m4 +battery low, held by the last run" <<<"$out" && grep -qxE " +ps3 +not reachable" <<<"$out"'
 check "its jobs are under their agents too, and the device is what they need" 'under pictures | grep -qE "^ +runs +2m1[0-9]s .* Bpic tests, first half  \[medium, f8\]$" && under sound | grep -qE "waits +3m2[0-9]s +1st in line +make thing  \[high, f8\]$"'
+run groups
+check "groups: with no repository named nothing is asked and nothing said of pull requests" '! grep -q "Pull requests" <<<"$out" && [ ! -e "$tmp/prs" ]'
+# the states of the pull requests that the rows name: one question to a gh of the test's own, for both repositories
+cat > "$tmp/gh.sh" <<'EOS'
+echo "$*" >> "$(dirname "$0")/asked"
+[ -e "$(dirname "$0")/gh-down" ] && { echo "error connecting" >&2; exit 1; }
+printf '%s' '{"data":{"r0":{"n12":{"__typename":"PullRequest","state":"OPEN","isDraft":true,"commits":{"nodes":[{"commit":{"statusCheckRollup":null}}]}},"n13":{"__typename":"PullRequest","state":"MERGED","isDraft":false,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}},"n14":{"__typename":"Issue","state":"OPEN"},"n999":null},"r1":{"n12":{"__typename":"PullRequest","state":"OPEN","isDraft":false,"commits":{"nodes":[{"commit":{"statusCheckRollup":{"state":"FAILURE"}}}]}}}},"errors":[{"type":"NOT_FOUND"}]}'
+exit 1
+EOS
+chmod +x "$tmp/gh.sh"
+printf '| Group | Role | Id | Works on | Branches, files |\n|---|---|---|---|---|\n| G | LEADER | b01 | #12 a, #13 b (#14), #999, tools #12 c, x#12 | |\n' > "$tmp/prteam.md"
+export AGENT_BOARD_GH=$tmp/gh.sh AGENT_BOARD_REPOS="own/main own/tools"
+asked() { for i in $(seq 1 100); do grep -q "^asked" "$tmp/prs" 2>/dev/null && return; sleep 0.05; done; } # its answer is there
+AGENT_BOARD_HOSTS= run groups --team "$tmp/prteam.md"
+check "pull requests: the first call waits for no answer, and says the states are unknown" 'grep -qxF "Pull requests: state unknown, GitHub is being asked now" <<<"$out" && grep -qF "#12 a, #13 b" <<<"$out"'
+asked; AGENT_BOARD_HOSTS= run groups --team "$tmp/prteam.md"
+check "each number has its state: draft, merged, an issue, one GitHub does not know, another repository's by its name, red; x#12 is none" 'grep -qF "#12[draft] a, #13[merged] b (#14[issue]), #999[?], tools #12[ready, red] c, x#12" <<<"$out"'
+check "the age of the answer is said" 'grep -qE "^Pull requests: their states are [0-9]+s old$" <<<"$out"'
+AGENT_BOARD_HOSTS= run groups --team "$tmp/prteam.md"; "$B" prs --team "$tmp/prteam.md"
+check "one question for all, and no second one within five minutes" '[ "$(wc -l < "$tmp/asked")" = 1 ] && grep -qF "own" "$tmp/asked" && [ "$(grep -o "issueOrPullRequest(number:" "$tmp/asked" | wc -l)" = 5 ]'
+sed -i "1s/.*/asked $(($(date +%s) - 700)) ok/" "$tmp/prs"; touch "$tmp/gh-down"
+AGENT_BOARD_HOSTS= run groups --team "$tmp/prteam.md"
+check "an answer that nobody renewed is not shown as if it were new" 'grep -qE "^Pull requests: state unknown, GitHub was last asked 11m4[0-9]s ago$" <<<"$out" && ! grep -q "draft" <<<"$out"'
+for i in $(seq 1 100); do grep -q "failed" "$tmp/prs" && break; sleep 0.05; done
+AGENT_BOARD_HOSTS= run groups --team "$tmp/prteam.md"
+check "gh gives no answer: state unknown, said, and no old state is left" 'grep -qE "^Pull requests: state unknown, GitHub gave no answer [0-9]+s ago$" <<<"$out" && [ "$(wc -l < "$tmp/prs")" = 1 ]'
+unset AGENT_BOARD_GH AGENT_BOARD_REPOS
 run groups all; check "groups refuses a word that is not --all, by name" '[ $rc -eq 2 ] && grep -qF "'"'all'"'" <<<"$out"'
 "$B" note done --id t1 --rc 0 > /dev/null
 rm "$tmp/lock.sh"; run lines
