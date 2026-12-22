@@ -1653,13 +1653,21 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed a
     return "$rc"
 }
 
-hide_dri() { # in nodri the command words that hide the GPUs (/dev/dri) from a build's command, when the file hide-dri is in the lock
-    # folder, else empty. xspe's ctil probes the GPUs by itself and sends one its own command buffers, past Vulkan; the one that
-    # drives a person's screen is not for that (DraVee's machine, 2026-12-22). A build takes no GPU: what needs one is gpu or gpu-shared
+hide_dri() { # in nodri the command words that hide the GPUs' render nodes from the ctils of a build's command (nodri.c, which says why; from
+    # them alone: cmake must see the GPU that it writes limits for), when the file hide-dri is in the lock folder, else empty. The
+    # library is made at need, for 64 bits and, where cc can, for 32; the loader puts lib64 or lib for $LIB. qemu's guests do not get it
+    local src so=$LOCKDIR/nodri
     nodri=()
-    [ -e "$LOCKDIR/hide-dri" ] && [ -d /dev/dri ] || return 0
-    command -v bwrap > /dev/null || { echo "lock.sh: $LOCKDIR/hide-dri hides the GPUs from builds, and there is no bwrap to do it: not started" >&2; exit 2; }
-    nodri=(bwrap --dev-bind / / --tmpfs /dev/dri)
+    [ -e "$LOCKDIR/hide-dri" ] || return 0
+    src=$(dirname "$(readlink -f "$0")")/nodri.c
+    if ! [ "$so/lib64/nodri.so" -nt "$src" ]; then
+        mkdir -p "$so/lib64" "$so/lib"
+        "${CC:-cc}" -m32 -O2 -shared -fPIC -o "$so/lib/nodri.$$" "$src" -ldl 2> /dev/null && mv -f "$so/lib/nodri.$$" "$so/lib/nodri.so"
+        "${CC:-cc}" -O2 -shared -fPIC -o "$so/lib64/nodri.$$" "$src" -ldl && mv -f "$so/lib64/nodri.$$" "$so/lib64/nodri.so" ||
+            { echo "lock.sh: $LOCKDIR/hide-dri hides the GPUs from ctil, and $src does not compile: not started" >&2; exit 2; }
+    fi
+    nodri=(env "LD_PRELOAD=$so/\$LIB/nodri.so${LD_PRELOAD:+:$LD_PRELOAD}" "QEMU_UNSET_ENV=LD_PRELOAD${QEMU_UNSET_ENV:+,$QEMU_UNSET_ENV}"
+        "ASAN_OPTIONS=${ASAN_OPTIONS:+$ASAN_OPTIONS:}verify_asan_link_order=0")
 }
 
 nice19() { # in nice19 the command words that run a build at LOCK_NICE (0 when unset): nice -n adds to the niceness of
