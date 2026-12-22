@@ -11,7 +11,8 @@ check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "${out:-}
 has() { grep -qF -- "$1" <<<"$2"; }
 CMAKE=$(command -v cmake)
 export XDG_STATE_HOME=$T/state AGENT_BOARD_FILE=$T/state/board.jsonl CLAUDE_LOCK_DIR=$T/locks FAKE=$T GITHUB_TESTS_GH=$T/bin/gh GITHUB_TESTS_LOOK=0.2
-mkdir -p "$T/bin" "$T/build/tools/ctil" "$T/build/opts" "$T/xspe/tests/golden" "$T/xspe/tools/ci" "$T/xspe/tools/ctil"
+export TMPDIR=$T/tmp # run-list.py leaves its folder of outputs there, as on a machine that ends with the job
+mkdir -p "$T/tmp" "$T/bin" "$T/build/tools/ctil" "$T/build/opts" "$T/xspe/tests/golden" "$T/xspe/tools/ci" "$T/xspe/tools/ctil"
 R=$T/xspe
 # the fake xspe: golden.cmake's outline, a ctil that says its files
 cat > "$R/tests/golden.cmake" <<'S'
