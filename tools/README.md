@@ -141,7 +141,12 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `slots`, `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
   `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
   `speed`, `nice`, `pin`, `gpu` and `lock`; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
-  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. Subcommands:
+  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. A host with `adb` (an Android phone's own number, its
+  `ro.serialno`, which stays when its address changes, or a name `adb devices` shows) in the place of `ssh` runs through `phone-tests.py` (below): its tests are read from this machine's tree and only their
+  `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
+  the run ends), `ctil_dir` (the phones' `ctil`s and kept searches, here), `build` (the folder of its results, here),
+  `lanes`, `screen_lanes` (while its screen is on), `mem_floor`, `mem_start`, `cpu` (a `-mcpu=` flag) and `speed`. A
+  phone that is not connected is said and left out, unless `--hosts` names it. Subcommands:
   - `shared-test.py build [--host auto|popola|devola|zero|poco] [--src DIR | --sha SHA] [--machine M] [--target T...] [--ctest-regex RE] [--cmd 'SH'] [--prebuilt-ctil BIN] [--sync-search | --no-sync-search] [--sync-ctil] [--no-cache]`
     offloads builds/tests/ctil runs to a remote host under a per-host exclusive lock (`flock`/`fcntl.flock`) with safe RAM/disk caps (`popola`: `-j3`, `XSPE_CTIL_WORKERS=2`, `CCACHE_REMOTE_ONLY=1`; `devola`: `-j6`, `XSPE_CTIL_WORKERS=4`, `zero`: `-j2`, `nice 19`, `taskset -c 0-1`), uncompressed source sync (a `tar` stream of what differs in content, which takes the time it arrives; hashes kept in `<src>.hashes` on the other machine), and an automatic ephemeral uncompressed LAN cache tunnel (`ccache 4.x` CRSH v1 binary Unix socket + HTTP/1.1 keep-alive `/search` & `/ctil` sync with disk-free guard).
   - `shared-test.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH] [--ccache-dir DIR] [--ctil-dir DIR]... [--search-dir DIR]`
@@ -153,6 +158,20 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   The test-queue mode also accepts `--lan-cache` (or `SHARED_TEST_LAN_CACHE=1`) to tunnel the CRSH `ccache` cache into remote test batches.
   Gate test `tools/test-shared-test.sh` (the scheduler's pure parts, LAN HTTP/1.1 + CRSH v1 cache & live `ccache` hit check, offload helpers, then whole runs against a fake xspe and a fake `lock.sh`: two runs in two slots, a third in
   line, `--no-wait`, a host's cap held by another run, SIGTERM and `--accept`).
+- `tools/phone-tests.py where|list|ctil|probe|prepare|run|clean` xspe's evaluator tests with their `ctil` on an Android phone,
+  over adb, with no root and no app. The test runs here and its `ctil` there: `run` has the phone run the command that
+  `tests/golden.cmake` would, brings back stdout, stderr and the exit status, and runs the test's own command here with a
+  `CTIL` that says them again, so the comparison is the test's. `list` reads from each test's own command and properties
+  whether a phone can run it (`golden.cmake` over the tree's `ctil`, `--eval` or `--read`, on files of the source tree
+  alone; one that asks for several processors on a phone of 4 lanes or more, alone and with a worker a lane); there is no
+  list of names. An output that is not the golden's is kept in `OUT/got/`, its difference first in the JUnit file. `ctil` compiles the C that a built tree already holds with the
+  newest NDK's clang (`ANDROID_SDK_ROOT`), once for the same sources. `prepare` sends the commit (`git archive`; later
+  only what changed). The plan searches' cache has the digest of `ctil` itself in its keys, so a phone's is its own: it is
+  brought back after each batch and sent again to the next. A process on the phone ends the batch (exit 3, the reason
+  said) at 45 C of the battery, under 40 % when it is not charging, or under `--mem-floor` MiB of memory, and removes the
+  folder after two minutes without a word from this machine; a folder that the tool did not make is refused. `touch DIR/stop` there ends a batch
+  after the tests that run. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
+  `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
 
 ## Profiling charts
 

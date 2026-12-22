@@ -30,6 +30,12 @@
       "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DXSPE_CTIL_WORKERS=2",
                     "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
                     "-DXSPE_DEPS_CACHE=/srv/xspe-work/cache/deps", "-DCPM_SOURCE_CACHE=/srv/xspe-work/cache/cpm"]
+    },
+    "phone": {
+      "adb": "0123456789abcdef",
+      "dir": "/data/local/tmp/xspe-farm", "ctil_dir": "/srv/build-area/cache/phone-ctil",
+      "build": "/srv/build-area/build/phone-results",
+      "lanes": 6, "screen_lanes": 3, "speed": 0.8, "mem_floor": 1500, "mem_start": 700, "cpu": "-march=armv8-a"
     }
   }
 }
