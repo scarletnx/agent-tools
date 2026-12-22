@@ -83,6 +83,10 @@
 # the kernel has running (procs_running, the mean of the last looks) plus its LOCK_CPUS stay within LOCK_RUNNABLE_MAX,
 # and, past half of it, LOCK_ADMIT_GAP seconds after the last build started, so that one's processes count first. The
 # CPUs stay full without 5 builds' worth of processes on them. LOCK_PROC_STAT reads a file in place of /proc/stat.
+# LOCK_IO_MAX (a whole percent from 0 to 100, default 60; 0 off): no build starts, urgent ones included, while the io
+# pressure's some avg10 is over it (processes in disk wait leave the CPUs looking free, and a build more makes a choked
+# disk worse), and measure and gpu-measure wait for it as for the load. LOCK_PROC_IO reads a file in place of
+# /proc/pressure/io; one that gives no figure is said once, and the gate is open.
 # The jobs: as a build, a gpu-shared test or a measurement (measure, gpu-measure) starts its command, lock.sh gives it a
 # job count N in LOCK_JOBS, CMAKE_BUILD_PARALLEL_LEVEL, CTEST_PARALLEL_LEVEL and MAKEFLAGS (-jN), so the caller passes no
 # -j. For a build or a gpu-shared test, N = the CPUs less what is in use (the larger of what the other requests whose
@@ -151,7 +155,7 @@ if [ -z "${LOCK_FROM_PY:-}" ] && [ -z "${LOCK_SH_FROM_PY:-}" ]; then
         if [ -n "${CLAUDE_LOCK_DIR:-}" ] && [ "${CLAUDE_LOCK_DIR}" != "$HOME/.local/state/claude-locks" ]; then
             _lp_skip=1
         fi
-        [ -n "${LOCK_PROC_LOCKS:-}${LOCK_PROC_LOADAVG:-}${LOCK_PROC_STAT:-}${LOCK_PROC_PRESSURE:-}" ] && _lp_skip=1
+        [ -n "${LOCK_PROC_LOCKS:-}${LOCK_PROC_LOADAVG:-}${LOCK_PROC_STAT:-}${LOCK_PROC_PRESSURE:-}${LOCK_PROC_IO:-}" ] && _lp_skip=1
         case "${2:-}" in
             -*|true|false|echo|sleep|adb|perf|gdb|lldb|valgrind|strace) _lp_skip=1 ;;
         esac
@@ -172,8 +176,10 @@ SLOTS=$LOCKDIR/slots SLOTN=$LOCKDIR/build-slots ELASTIC=$LOCKDIR/elastic PREEMPT
 LOADAVG=${LOCK_PROC_LOADAVG:-/proc/loadavg} # the gate test gives a file of its own
 PSTAT=${LOCK_PROC_STAT:-/proc/stat} ADMITTED=$LOCKDIR/admitted # the gate test gives a stat file of its own
 PRESSURE=${LOCK_PROC_PRESSURE:-/proc/pressure} STALLED=$LOCKDIR/stall # the stall watch's: the PSI folder, the last stop
+PSI_IO=${LOCK_PROC_IO:-/proc/pressure/io} # the io gate's; the gate test gives a file of its own
 LEVELS="urgent, high, medium, low"
 gsamp=() gate_said= # the CPU gate's last looks, and whether an unreadable PSTAT was said
+iosaid= iov= # whether an unreadable PSI_IO was said, and the io pressure at the last look
 mkdir -p "$WHO" "$P" "$NOTES" "$SLOTS"
 [ -e "$CPU" ] || : > "$CPU"
 [ -e "$GPU" ] || : > "$GPU"
@@ -814,8 +820,13 @@ gpu_then_cpu() { # KIND: the GPU lock as KIND, then the CPU lock shared; the GPU
 # The CPU gate (DraVee, 2026-12-08, 64 ctil processes on 12 threads, load 47: "e pra agilizar tudo, faca o melhor"):
 # ten slots of builds that each run six processes left every process a quarter of a CPU, so every build took about four
 # times as long and the line moved no faster. A slot counts builds, not what they run; the gate counts the processes.
-gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK_CPUS in width and LOCK_ADMIT_GAP in
-    # agap (seconds); anything else stops the call, named
+gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK_CPUS in width, LOCK_ADMIT_GAP in
+    # agap (seconds) and LOCK_IO_MAX in iomax (percent, 0 off); anything else stops the call, named
+    iomax=${LOCK_IO_MAX-60}
+    if ! [[ $iomax =~ ^(0|[1-9][0-9]?|100)$ ]]; then
+        echo "lock.sh: LOCK_IO_MAX='$iomax' is not a whole percent from 0 (off) to 100; unset, it is 60" >&2
+        return 2
+    fi
     width=${LOCK_CPUS-1}
     if ! [[ $width =~ ^[1-9][0-9]{0,2}$ ]]; then
         echo "lock.sh: LOCK_CPUS='$width' is not a whole number of processes from 1 to 999 (what the command runs at once," \
@@ -843,6 +854,18 @@ gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK
         slots_auto || return 2
         rmax=$(((ncpu * 3 + 1) / 2)) rmax_how="1.5 x $ncpu CPUs"
     fi
+}
+io_look() { # the io pressure's some avg10 in iov; 1 when PSI_IO gives none (said once)
+    local k v rest
+    iov=
+    { read -r k v rest; } 2> /dev/null < "$PSI_IO"
+    if [ "${k:-}" = some ] && [[ ${v:-} =~ ^avg10=([0-9]+(\.[0-9]+)?)$ ]]; then iov=${BASH_REMATCH[1]}; return 0; fi
+    [ -n "$iosaid" ] || echo "lock.sh: $PSI_IO gives no io pressure: the io gate lets builds start" >&2
+    iosaid=1; return 1
+}
+io_room() { # is the disk free enough to start more: off (LOCK_IO_MAX=0), unreadable, or some avg10 not over it
+    [ "$iomax" != 0 ] && io_look || return 0
+    LC_ALL=C awk -v v="$iov" -v m="$iomax" 'BEGIN { exit !(v + 0 <= m + 0) }'
 }
 gate_look() { # the processes the kernel has running now, less this look's own, into gsamp (the last 5 looks); 1 when
     # PSTAT gives none (said once)
@@ -1342,14 +1365,15 @@ slot_take() { # [SECONDS]: a slot, waiting while every one is held or a request 
         fi
         if slot_outranked; then
             smark yields "$slot_at"
-        elif cpu_room && { slot_try || elastic_try; }; then
+        elif io_room && cpu_room && { slot_try || elastic_try; }; then
             admitted
             smark holds "${EPOCHREALTIME/[.,]/}" "$slot"
             return 0
         else
             smark waits "$slot_at"
             # an urgent build first in line with no slot for LOCK_PREEMPT_AFTER sends a holder back to the queue
-            if [ "$mine" = 4 ] && [ -z "$nopre" ] && [ "$preempt" -gt 0 ] && [ -z "$end" ]; then
+            # not while the disk is choked: a holder sent back would not let it start
+            if [ "$mine" = 4 ] && [ -z "$nopre" ] && [ "$preempt" -gt 0 ] && [ -z "$end" ] && io_room; then
                 [ -n "$pwait" ] || pwait=$slot_at
                 if [ $((${EPOCHREALTIME/[.,]/} - pwait)) -ge "$preempt" ]; then preempt_one; pwait=${EPOCHREALTIME/[.,]/}; fi
             fi
@@ -1473,7 +1497,7 @@ load_wait() { # with the CPU lock held (and the lane drained): 0 once the CPUs b
     local end=$((${EPOCHREALTIME/[.,]/} + loadwait))
     while ! outranked cpu exclusive; do
         look; paused && return 1
-        load_ok && return 0
+        io_room && load_ok && return 0
         [ "${EPOCHREALTIME/[.,]/}" -lt "$end" ] || return 2
         sleep 1 8>&- 7>&-
     done
@@ -1901,6 +1925,12 @@ show_elastic() { # one line under the slots: the slots past the computed count i
         printf ' has been under %s (0.7 x %s CPUs) for %s s; one more may start at %s s (LOCK_ELASTIC_IDLE) while every slot is held, up to %s\n' \
             "$limit" "$ncpu" "$(((now - since) / 1000000))" "$eidle" "$emax"
     fi
+}
+show_io_gate() { # the io gate's line, beside the CPU gate's
+    if [ "$iomax" = 0 ]; then echo "  io gate: off (LOCK_IO_MAX=0)"
+    elif ! io_look 2> /dev/null; then echo "  io gate: open: $PSI_IO gives no io pressure"
+    elif io_room; then echo "  io gate: open: some avg10 $iov, a build starts while it is not over LOCK_IO_MAX=$iomax"
+    else echo "  io gate: SHUT: some avg10 $iov is over LOCK_IO_MAX=$iomax: no build or measurement starts"; fi
 }
 show_gate() { # one line under the slots: the CPU gate, the processes running now and when the last build started
     local run last rest now ago=
@@ -2547,6 +2577,7 @@ status() {
     show_slots
     show_elastic
     show_gate
+    show_io_gate
     show_watched
     show_paused
     show_preempt
@@ -2800,8 +2831,13 @@ case $mode in
             fi
             [ "$rc" = 0 ] && break
             # said before the lock goes, so a build that gets in at once finds the reason already written
-            [ "$rc" != 2 ] || echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
-                "LOCK_LOAD_WAIT=$loadwait_min min: it gives the CPU lock back and asks again" >&2
+            if [ "$rc" = 2 ] && ! io_room; then
+                echo "lock.sh: the io pressure stayed over LOCK_IO_MAX=$iomax (some avg10 $iov) for" \
+                    "LOCK_LOAD_WAIT=$loadwait_min min: the measurement gives the CPU lock back and asks again" >&2
+            elif [ "$rc" = 2 ]; then
+                echo "lock.sh: the measurement's CPUs stayed busy ($busy, LOAD_MAX=${LOAD_MAX:-2}) for" \
+                    "LOCK_LOAD_WAIT=$loadwait_min min: it gives the CPU lock back and asks again" >&2
+            fi
             exec 7>&-
             [ -z "$whole" ] || { rm -f "$LOCKDIR/whole"; exec 6>&-; }
             flock -u 8
