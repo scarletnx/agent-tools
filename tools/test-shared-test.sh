@@ -481,6 +481,25 @@ sed 's/"slots": 2/"slots": 0/' "$T/hosts2.json" > "$T/hosts0.json"
 out=$(python3 -I $TOOLS/shared-test.py HEAD good1 --hosts-file "$T/hosts0.json" 2>&1) rc=$?
 check "a slot count below 1 is refused, named" '[ $rc = 2 ] && has "\"slots\" 0 is no whole number of 1 or more" "$out"'
 
+# ---- a checkout that a stopped run left between two commits (hosts1: one slot; far's tree is $T/area/far2-src)
+A=$(git -C "$R" rev-parse HEAD); S5=$T/area/far2-src
+echo two > "$R/tests/golden/good2.txt"; echo new > "$R/tests/golden/good1.txt"; git -C "$R" add -A
+git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two; B=$(git -C "$R" rev-parse HEAD)
+H1="python3 -I $TOOLS/shared-test.py --hosts far --hosts-file $T/hosts1.json"
+$H1 $A good1 > /dev/null 2>&1
+half() { git -C "$S5" checkout -q -f --detach $A; echo new > "$S5/tests/golden/good1.txt"; echo "${1:-two}" > "$S5/tests/golden/good2.txt"
+         echo $B > "$(git -C "$S5" rev-parse --absolute-git-dir)/shared-test.to"; }
+half; out=$($H1 $B good1 2>&1) rc=$?
+check "a checkout stopped halfway is finished: every file is one of the two commits'" '[ $rc = 0 ] && has "1 pass" "$out" && [ "$(git -C "$S5" rev-parse HEAD)" = $B ] && [ -z "$(git -C "$S5" status --porcelain)" ]'
+half mine; out=$($H1 $B good1 2>&1) rc=$?
+check "... one with a new file of somebody's is refused, and the file stays" '[ $rc != 0 ] && has "has changes" "$out" && [ "$(cat "$S5/tests/golden/good2.txt")" = mine ]'
+rm "$S5/tests/golden/good2.txt"; half; echo edit > "$S5/tests/golden/good1.txt"; out=$($H1 $B good1 2>&1) rc=$?
+check "... and one with an edit, too" '[ $rc != 0 ] && has "has changes" "$out" && [ "$(cat "$S5/tests/golden/good1.txt")" = edit ]'
+rm -f "$(git -C "$S5" rev-parse --absolute-git-dir)/shared-test.to"
+out=$(python3 -I $TOOLS/shared-test.py --hosts far --hosts-file "$T/hosts2.json" $B good1 2>&1) rc=$?
+check "a slot that no host could prepare: the run takes another, once, and says the host's error" '[ $rc = 3 ] && has "no host could prepare slot 1" "$out" && has "1 pass" "$out" && has "has changes" "$out"'
+git -C "$S5" checkout -q -f --detach $A
+
 # ---- LAN cache (HTTP/1.1 + CRSH v1), offload helpers & subcommand refusals
 out=$(python3 -I - "$TOOLS/shared-test.py" "$T" <<'PY' 2>&1
 import http.client, importlib.util, json, os, shutil, socket, struct, subprocess, sys, tempfile, time
