@@ -323,10 +323,10 @@ case_misread() { # a read of /proc/locks that misses a line hides no holder: the
     k=$(printf '%02x:%02x:%s' "${m%:*}" "${m#*:}" "$(stat -c %i "$T/gpu.lock")")
     full=$(printf '1: FLOCK  ADVISORY  WRITE 1 00:00:1 0 EOF\n2: FLOCK  ADVISORY  WRITE %s %s 0 EOF' "$p" "$k")
     (
-        i=0
+        trap '' PIPE # a reader that closes as this one opens: the line was for nobody, and is written again
+        i=1
         while :; do
-            i=$((i + 1))
-            if [ $((i % 2)) = 1 ]; then echo "$full"; else echo "${full%%$'\n'*}"; fi > "$T/locks" || exit 0
+            if [ $((i % 2)) = 1 ]; then echo "$full"; else echo "${full%%$'\n'*}"; fi 2>/dev/null > "$T/locks" && i=$((i + 1))
         done
     ) & f=$!
     out=$(LOCK_PROC_LOCKS="$T/locks" lk line 2>&1)
@@ -548,8 +548,10 @@ case_late() { # status names who waits also when it looks too late: a request wa
     local n p k m out gpu late=0 busy=0
     lk gpu sh -c "$(hold_until g)" &
     wait_for "[ -e '$T/g' ]"
-    LOCK_PRIORITY=low LOCK_LABEL="low game" lk gpu sh -c "$(stamp low)" &
+    # the shared one first: behind a waiting exclusive one of its level it yields, and never stands in the kernel's queue
     LOCK_PRIORITY=low LOCK_LABEL="low test" lk gpu-shared sh -c "$(stamp shared)" &
+    wait_for "[ \$(inkernel gpu waits READ) = 1 ]"
+    LOCK_PRIORITY=low LOCK_LABEL="low game" lk gpu sh -c "$(stamp low)" &
     m=$(findmnt -no MAJ:MIN -T "$T" | tr -d ' ')
     k=$(printf '%02x:%02x:%s' "${m%:*}" "${m#*:}" "$(stat -L -c %i "$T/gpu.lock")")
     for n in 1 2 3; do
