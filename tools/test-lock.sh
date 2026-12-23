@@ -236,9 +236,10 @@ case_misc() { # the exit status, an unknown mode, status and line with nobody th
 case_leftover() {
     # What a command leaves running (a server it started, a daemon) must not keep the lock once the command returns: on
     # 2026-10-18 a test server started under `lock.sh build` held the CPU lock for an hour, and every measure waited.
-    # The leftovers live until the case ends: a lock one of them kept is never given, and the request times out (124)
+    # The leftovers live until the case ends: a lock one of them kept is never given, and the request times out (124).
+    # They carry no mark of their run, as a measurement stops one that does (case_mark)
     leftover() {
-        echo "(until [ -e '$T/left.go' ]; do sleep 0.05; done) >/dev/null 2>&1 & echo \$! >> '$CLAUDE_LOCK_DIR/leftovers'"
+        echo "env -u LOCK_RUN_MARK bash -c \"until [ -e '$T/left.go' ]; do sleep 0.05; done\" >/dev/null 2>&1 & echo \$! >> '$CLAUDE_LOCK_DIR/leftovers'"
     }
     lk build bash -c "$(leftover)"
     LOAD_MAX=1000 lk measure true; rc=$?
@@ -2716,6 +2717,83 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
         "[ $mhi_rc = 0 ] && [ $hi_rc = 0 ] && [ -e '$T/hi.run2' ] && before m_hi.done hi.run2"
 }
 
+case_mark() { # a run's processes are known by a mark in their environment, whoever their parent is (2026-12-23: two searches
+    # whose shell had ended ran on into a timed race). A stop takes them; what a run leaves at its end is named, and
+    # stopped once a measurement gets the machine. A process with no mark is never touched, whatever its command line says
+    local a m n rc by kid
+    # (the sleepers end by themselves after 100 s, whatever fails)
+    # NAME: starts a sleeper detached from the command, in its own session, by a shell that ends at once; its pid in T/NAME
+    detach() { echo "(setsid sh -c 'echo \$\$ > \"$T/$1.tmp\" && mv \"$T/$1.tmp\" \"$T/$1\"; exec sleep 100' > /dev/null 2>&1 &)"; }
+    bystander() { # MARK: a process of nobody's run with the very words of the mark on its command line; its pid in by
+        env -u LOCK_RUN_MARK setsid sh -c 'sleep 100; :' sh "LOCK_RUN_MARK=$1" > /dev/null 2>&1 & by=$!
+    }
+    alive() { kill -0 "$1" 2> /dev/null; }
+
+    # a measurement sends a build back to the queue: the detached one is gone before the measurement's command runs
+    LOCK_LABEL="leaves one" lk build sh -c "
+        n=\$(cat '$T/runs' 2> /dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/runs'; echo \"\$LOCK_RUN_MARK\" > '$T/mark'
+        [ \$n = 1 ] || exit 0
+        $(detach one); touch '$T/up'; sleep 20" > "$T/b.out" 2>&1 & a=$!
+    wait_for "[ -e '$T/up' ] && [ -s '$T/one' ]"; kid=$(cat "$T/one"); bystander "$(cat "$T/mark")"
+    check "mark: the detached one's parent is not the command, nor anything under it" \
+        "! grep -qx \"PPid:.\$(cmd_pid 'leaves one')\" /proc/$kid/status"
+    LOAD_MAX=1000 LOCK_LABEL="takes it" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lk measure sh -c "kill -0 $kid 2> /dev/null && echo there > '$T/m1' || echo gone > '$T/m1'" 2> "$T/m1.err"; rc=$?
+    check "mark: a requeue for a measurement stops the detached one before the measurement runs ($(cat "$T/m1"), exit $rc)" \
+        "[ $rc = 0 ] && [ \"\$(cat '$T/m1')\" = gone ] && ! alive $kid"
+    check "mark: ... and not a process that only has the mark on its command line" "alive $by"
+    wait "$a"; rc=$?
+    check "mark: the build it stopped ran again ($rc)" "[ $rc = 0 ] && [ \"\$(cat '$T/runs')\" = 2 ]"
+    kill "$by"
+
+    # the normal end: named, left alone by a build, stopped by the next measurement
+    lk build sh -c "$(detach two); echo \"\$LOCK_RUN_MARK\" > '$T/mark'; until [ -s '$T/two' ]; do sleep 0.05; done" 2> "$T/b2.err"; rc=$?
+    kid=$(cat "$T/two"); bystander "$(cat "$T/mark")"
+    check "mark: what a run left is named at its end, with its pid and command (exit $rc): $(cat "$T/b2.err")" \
+        "[ $rc = 0 ] && grep -q \"the command ended and left running: pid $kid 'sleep 100'\" '$T/b2.err'"
+    lk build true 2> "$T/b3.err"
+    check "mark: another build leaves it alone, and does not name it" "alive $kid && ! grep -q 'left running' '$T/b3.err'"
+    LOAD_MAX=1000 lk measure sh -c "kill -0 $kid 2> /dev/null && echo there > '$T/m2' || echo gone > '$T/m2'" 2> "$T/m2.err"; rc=$?
+    check "mark: the next measurement stops it before its command runs, said: $(cat "$T/m2.err")" \
+        "[ $rc = 0 ] && [ \"\$(cat '$T/m2')\" = gone ] && grep -q \"stopped for this measurement, left by runs that have ended: pid $kid \" '$T/m2.err' && alive $by"
+    kill "$by"
+    lk build sh -c "sleep 0.2 & exit 3" 2> "$T/b4.err"; rc=$?
+    check "mark: one that ends by itself within half a second is not named (exit $rc)" "[ $rc = 3 ] && ! grep -q 'left running' '$T/b4.err'"
+
+    # one signal ends the lock.sh and its command together, as a timeout around both sends it to their whole group, but not
+    # what has a session of its own: five times, as the command may be gone by the time its lock.sh looks for it, or not yet
+    m=0
+    for n in 1 2 3 4 5; do
+        rm -f "$T/three" "$T/cmd"
+        setsid bash "$L" build sh -c "$(detach three); touch '$T/cmd'; sleep 61" 2>> "$T/b5.err" & a=$!
+        wait_for "[ -s '$T/three' ] && [ -e '$T/cmd' ]"; kid=$(cat "$T/three")
+        kill -TERM -- "-$a"; wait "$a"
+        ! alive "$kid" || { m=$((m + 1)); kill "$kid"; }
+    done
+    check "mark: a TERM to a lock.sh and its command at once ends what the command had detached (left $m of 5 times)" "[ $m = 0 ]"
+
+    # a lock.sh that a command detached is a request of its own: the measurement that comes between leaves it and its flock
+    LOCK_LABEL=outer lk build sh -c "$(hold_until o1); (LOCK_LABEL=own setsid timeout 60 bash '$L' build sh -c \"$(stamp own)\" > '$T/own.out' 2>&1 &); $(hold_until o2)" 2> "$T/o.err" & a=$!
+    wait_for "[ -e '$T/o1' ]"
+    LOAD_MAX=1000 LOCK_LABEL=between lk measure sh -c "$(hold_until m3)" 2> "$T/m3.err" & m=$!
+    wait_for "is_state between yields || is_state between asks || [ \$(inkernel cpu waits WRITE) = 1 ]"
+    go o1; wait_for "[ -e '$T/o2' ] && [ -n \"\$(pid_of own)\" ]"; n=$(pid_of own)
+    go o2; wait "$a"; wait_for "[ -e '$T/m3' ]"
+    check "mark: a lock.sh that an ended command left waiting is neither named nor stopped" \
+        "alive $n && ! grep -q 'left running' '$T/o.err' && ! grep -q 'stopped for this' '$T/m3.err'"
+    go m3; wait "$m"; wait_for "[ -s '$T/own' ]"
+    check "mark: ... and has its turn after the measurement" "before m3.end own"
+    wait_for "[ -z \"\$(pid_of own)\" ]"
+
+    # one that has a terminal is a person's: named, and left
+    lk build sh -c "m=\$LOCK_RUN_MARK; env -u LOCK_RUN_MARK setsid script -qec \"env LOCK_RUN_MARK='\$m' sh -c 'echo \\\$\\\$ > $T/tty; exec sleep 100'\" /dev/null < /dev/null > /dev/null 2>&1 &
+        until [ -s '$T/tty' ]; do sleep 0.05; done" 2> /dev/null
+    kid=$(cat "$T/tty")
+    LOAD_MAX=1000 lk measure true 2> "$T/m4.err"
+    check "mark: one with a terminal is named and left: $(cat "$T/m4.err")" "alive $kid && grep -q \"left running beside this measurement, as it has a terminal: pid $kid \" '$T/m4.err'"
+    kill "$kid"
+}
+
 case_device() { # a device: those that share it run together; one that wants it alone waits for them, lets nobody new in while
     # it waits, and runs alone; a device of the devices file only, and one that is "alone" is never shared
     local a b x c rc
@@ -2756,7 +2834,7 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs jobserver stall"
+    requeue slots_auto elastic preempt measure_requeue mark stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs jobserver stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 # All 96 at once were 24 a CPU on GitHub's runner: there a check of 110 s failed in one case at most, and one of 160 s, on a
