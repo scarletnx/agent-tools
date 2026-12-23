@@ -1847,7 +1847,7 @@ label() { # PID: the label its lock.sh registered, else its command line
         [ -s "$WHO/$p" ] && { oneline 100 < "$WHO/$p"; return; }
         ppid_of "$p"; p=$pp # read past the comm, which can hold a space
     done
-    tr '\0' ' ' < "/proc/$1/cmdline" 2>/dev/null | oneline 100
+    tr '\0' ' ' 2> /dev/null < "/proc/$1/cmdline" | oneline 100
 }
 
 owner() { # PID FILE: PID while it lives. A lock taken on a descriptor (`exec 8>F; flock 8`) is listed under the
@@ -1998,27 +1998,47 @@ runs() { # PID: under a holder, whether its command runs, from the mark its requ
     printf '\n'
 }
 
-show() { # FILE NAME LOCK: who holds and waits for FILE, from the kernel, then who yields or defers, from the marks
-    local file=$1 lock=$3 f p kind l s state rest tg
+queued() { # KIND STATE LOCK EXCL: does a mark of KIND in STATE say that its request waits in LOCK's queue, which EXCL (1: a
+    # request holds it exclusive)? A shared one says "asks" also while it holds the GPU, and on the CPU lock while it waits
+    # for a build slot
+    [ "$2" = asks ] || return 1
+    [ "$1" = exclusive ] || { [ "$3" = gpu ] && [ "$4" = 1 ]; }
+}
+
+show() { # FILE NAME LOCK: who holds FILE, from the kernel, then who waits for it, yields or defers, from the marks. A
+    # request waits with a flock that asks for a second and then a new one, and on a busy machine the one that the kernel
+    # named was gone before this looked at it: a waiting run was missing, or stood there at another level with no label
+    # (2026-12-23, half a second is enough). The kernel says who waits only for a request with no such mark
+    local file=$1 lock=$3 f p kind l s state rest tg excl=0 held=" "
     echo "$2:"
-    locks "$file" | while read -r f; do
+    while read -r f; do
         set -- $f # the fields of the /proc/locks line; the lock file is $file from here on
         if [ "$2" = "->" ]; then state=waits; kind=$5; p=$6; else state=HOLDS; kind=$4; p=$5; fi
         [ "$kind" = WRITE ] && kind=exclusive || kind=shared
         [ "$state" = HOLDS ] && p=$(owner "$p" "$file")
         level_of "$p"
-        [ "$state" = waits ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue # listed below, as it defers
-        [ "$state" = waits ] && [ -n "$rq" ] && p=$rq
+        if [ "$state" = HOLDS ]; then
+            held="$held$rq "; [ "$kind" = exclusive ] && excl=1
+        elif [ -n "$rq" ]; then
+            defers "$rq" "$lock" && continue # listed below, as it defers
+            read -r _ _ _ rest 2>/dev/null < "$P/$rq.$lock" && queued "$kind" "${rest%% *}" "$lock" "$excl" && continue # and as it waits
+            p=$rq
+        elif [ ! -e "/proc/$p" ]; then continue; fi # it asked for its second: its request is listed below
         tg=; if [ -n "$rq" ] && sped "$rq"; then lv=urgent tg=" (speed-up)"; fi
         [ -n "$tg" ] || [ -z "$rq" ] || why_tag "$rq"
         printf '  %-6s %-9s %-6s pid %-8s %s%s\n' "$state" "$kind" "$lv" "$p" "$(label "$p")" "$tg"
         [ "$state" = HOLDS ] && runs "$p"
         [ "$state$lock" = waitscpu ] && [ -n "$rq" ] && detail "$rq"
-    done
+    done < <(locks "$file")
     for f in "$P"/*."$lock"; do
         read -r kind l s state rest 2>/dev/null < "$f" || continue
-        case $state in yields|defers) ;; *) continue ;; esac
         p=${f##*/}; p=${p%%.*}
+        case $state in
+            yields|defers) ;;
+            *) queued "$kind" "$state" "$lock" "$excl" || continue
+                case $held in *" $p "*) continue ;; esac # it has the lock by now, and its mark goes
+                state=waits ;;
+        esac
         started "$p"; [ "$since" = "$s" ] || continue
         tg=; if sped "$p"; then l=urgent tg=" (speed-up)"; fi
         [ -n "$tg" ] || why_tag "$p"
@@ -2188,6 +2208,7 @@ busy() { # what keeps the machine for timing work or a game, one line each: the 
             if [ "$2" = "->" ]; then
                 [ "$5" = WRITE ] || continue; state=waits; p=$6
                 level_of "$p"; [ -n "$rq" ] && xmarked "$rq" "${what#*:}" && continue # said below, from its mark
+                [ -n "$rq" ] || [ -e "/proc/$p" ] || continue # its second is over: its request is said below
             else [ "$4" = WRITE ] || continue; state=holds; p=$(owner "$5" "$f"); fi
             n="$n${what%:*} $state: $(label "$p")"$'\n'
         done < <(locks "$f")
