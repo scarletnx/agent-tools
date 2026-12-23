@@ -124,7 +124,13 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   sends one back whatever its level and however long it ran; one that is urgent by `speedup` alone keeps to the limits
   above. A game and a measurement take no part in
   this. A TERM or HUP to the `lock.sh` of a build ends the build's command and all it started, and only then is the slot
-  free (a KILL leaves no time for that). `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
+  free (a KILL leaves no time for that). "All it started" goes by a mark that the command's processes inherit,
+  `LOCK_RUN_MARK`, and not by their parent alone: one that was detached (`setsid`, `nohup`, a shell that ended) is
+  stopped too, here and by a requeue, a rerun or a preemption. What a run leaves running when it ends by itself is named
+  in its output and may stay; the next `measure` or `gpu-measure` stops it as it gets the machine, and says so, but for
+  one with a terminal, which it only names. A process that a run did not start is never touched; a server meant to stay
+  through measurements starts with `env -u LOCK_RUN_MARK`. `lock.py`'s Python engine (FreeBSD, macOS, Windows) has no
+  mark yet. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
   (`~/.local/state/claude-locks` by default), keyed by the superblock's device as /proc/locks names it (findmnt, from

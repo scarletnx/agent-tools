@@ -165,6 +165,13 @@
 # (default ~/.local/state/claude-locks). LOCK_PROC_LOCKS reads a file in place of /proc/locks (the gate test's). The
 # exit status is the command's. A TERM, INT or HUP to a measure, gpu, gpu-shared or gpu-measure lock.sh whose command
 # runs goes on to the command, and the locks stay held until it ends.
+# LOCK_RUN_MARK: lock.sh gives it to the command (after an outer request's own), and all that the command starts has it: it
+# says which run a process belongs to once its parent is gone (2026-12-23: two searches whose shell had ended ran on into
+# a timed race). A stop (requeue, rerun, a preemption, a TERM to a build's lock.sh) takes every process with the run's
+# mark besides the command's tree. What a run leaves running at its own end is named in its output and may stay; the next
+# measurement stops it as it gets the machine, said, but one that has a terminal (a person's), which it only names, and a
+# lock.sh with what runs under it (a request of its own). A process with no mark is never stopped so: a server that is
+# meant to stay through measurements is started with env -u LOCK_RUN_MARK.
 set -u
 # Cross-platform & unified LAN offload hook: delegate non-Linux OSes (FreeBSD, macOS, Windows),
 # LOCK_ENGINE=python, remote/spillover offload, transparent `build` auto-spill, play alias,
@@ -646,6 +653,99 @@ started() { # PID: in since, when it started (clock ticks after boot), empty onc
     local s; since=
     read -r s 2>/dev/null < "/proc/$1/stat" || return 0
     set -- ${s##*) }; since=${20:-}
+}
+
+lockid=${LOCKDIR//[!A-Za-z0-9]/_} # what names this lock folder in a run's mark: its path, with nothing a pattern reads
+mark_of() { # PID: in rmark the mark of request PID's runs, "PID:START:FOLDER" (empty once PID is gone), which the command
+    # and all it starts carry in LOCK_RUN_MARK, after the marks of the requests that this one runs inside: whoever its
+    # parent is by then, a process says so which run it belongs to
+    started "$1"
+    rmark=${since:+$1:$since:$lockid}
+}
+mark_env() { # PID: LOCK_RUN_MARK for the command of request PID's run, in this shell's environment
+    local rmark
+    mark_of "$1"
+    [ -z "$rmark" ] || export LOCK_RUN_MARK="${LOCK_RUN_MARK:+$LOCK_RUN_MARK }$rmark"
+}
+carriers() { # REGEX: the pids of the processes with a mark that matches REGEX, a line each: from their environment, never
+    # from their command line, and never this lock.sh nor one it runs under
+    local f p up found
+    [ -n "$1" ] || return 0
+    found=$(LC_ALL=C exec grep -lszE "^LOCK_RUN_MARK=([^ ]+ )*$1( |\$)" /proc/[0-9]*/environ 2> /dev/null)
+    [ -n "$found" ] || return 0 # nearly always: one grep is all that the end of a command costs
+    up=" $(ancestors $$) $BASHPID "
+    for f in $found; do
+        p=${f#/proc/}; p=${p%/environ}
+        case $up in *" $p "*) ;; *) echo "$p" ;; esac
+    done
+}
+marked() { # MARK: the processes that carry it, "PID START" a line; none for an empty MARK
+    local p since
+    [ -n "${1:-}" ] || return 0
+    while read -r p; do started "$p"; [ -z "$since" ] || echo "$p $since"; done < <(carriers "$1")
+}
+left_by_runs() { # [MARK]: what runs that have ended left running, "PID REQUEST TTY" a line: the processes that carry MARK
+    # (with none, any mark of this lock folder) and belong to no request that lives. REQUEST is the pid of the request that
+    # started it, TTY 0 or the terminal it has
+    local p q m s own tok live keep since found reqs=()
+    found=$(carriers "${1:-[0-9]+:[0-9]+:$lockid}")
+    [ -n "$found" ] || return 0
+    for p in "$WHO"/*; do # a request that lives, what runs under it and what it runs under: a lock.sh that a command
+        # started and left is a request of its own, and its flock and its sleep carry that command's mark
+        q=${p##*/}
+        [ -e "$P/$q" ] || continue
+        started "$q"; [ -z "$since" ] || reqs+=("$q")
+    done
+    keep=" $(for q in "${reqs[@]}"; do ancestors "$q"; done | tr '\n' ' ') $(proc_tree "${reqs[@]}" | cut -d' ' -f1 | tr '\n' ' ') "
+    while read -r p; do
+        case $keep in *" $p "*) continue ;; esac
+        m=$(LC_ALL=C grep -aszE '^LOCK_RUN_MARK=' "/proc/$p/environ" 2> /dev/null | tr -d '\0'); m=${m#LOCK_RUN_MARK=}
+        own= live=
+        for tok in $m; do
+            [ "${tok#*:*:}" = "$lockid" ] || continue
+            own=${tok%%:*}
+            [ "$tok" = "${1:-}" ] && continue # the run that ends now: its request lives yet
+            started "$own"; s=${tok#*:}; [ "$since" != "${s%%:*}" ] || { live=1; break; }
+        done
+        [ -n "$own" ] && [ -z "$live" ] || continue
+        read -r s 2> /dev/null < "/proc/$p/stat" || continue
+        set -- "${1:-}" ${s##*) }
+        [ "$2" != Z ] && echo "$p $own ${6:-0}"
+    done <<< "$found"
+}
+what_runs() { # PID...: "pid 12 'sleep 60' (for 5 s), pid 13 ..."
+    local p a at out=
+    for p in "$@"; do
+        a=$(tr '\0\n' '  ' 2> /dev/null < "/proc/$p/cmdline"); a=${a% }
+        at=$(ps -o etimes= -p "$p" 2> /dev/null) || continue
+        [ "${#a}" -le 80 ] || a=${a:0:77}...
+        out="$out${out:+, }pid $p '${a:-?}' (for $(span "$((at))"))"
+    done
+    echo "$out"
+}
+say_left() { # once this request's command has ended: what it left running, said. It may stay (a server, a daemon): it holds
+    # no lock. What ends within half a second (the last of a pipe) is no leftover
+    local rmark l
+    mark_of $$
+    [ -n "$(carriers "$rmark")" ] || return 0
+    sleep 0.5 7>&- 8>&- 9>&-
+    l=$(left_by_runs "$rmark" | cut -d' ' -f1)
+    [ -n "$l" ] || return 0
+    l=$(what_runs $l)
+    [ -z "$l" ] || echo "lock.sh: the command ended and left running: $l. The next measurement stops what is left then" >&2
+}
+stop_left() { # as a measurement gets the machine: what runs that have ended left running is stopped, said. One with a
+    # terminal is a person's: said, and left
+    local p q tty pids=() ttys=() what
+    while read -r p q tty; do
+        if [ "$tty" = 0 ]; then pids+=("$p"); else ttys+=("$p"); fi
+    done < <(left_by_runs)
+    [ "${#ttys[@]}" = 0 ] || echo "lock.sh: left running beside this measurement, as it has a terminal: $(what_runs "${ttys[@]}")" >&2
+    [ "${#pids[@]}" -gt 0 ] || return 0
+    what=$(what_runs "${pids[@]}")
+    [ -n "$what" ] || return 0
+    echo "lock.sh: stopped for this measurement, left by runs that have ended: $what" >&2
+    stop_tree "${pids[*]}" 7>&- 8>&- 9>&- || echo "lock.sh: pids $left outlived a KILL" >&2
 }
 
 outer_of() { # PID: the pid of the request PID runs inside (its nearest ancestor that registered), empty for none
@@ -1815,11 +1915,15 @@ wait_for_measure_claim() { # after a measure-triggered requeue, hold back (with 
 end_run() { # this lock.sh ends while its build's flock runs: a TERM or HUP to it alone, which bash obeys at once. What the
     # build runs ends too, and first: its flock holds the slot until then. Else it ran on with no label and kept the slot
     # (2026-12-22, a ctest after a kill of its lock.sh). Only a KILL leaves no time for this
-    local p
+    local p rmark
     trap '' TERM INT HUP
+    mark_of $$
     if cmd_of $$; then
         echo "lock.sh: stopped: its command (pid $jc) and all it started end with it" >&2
-        stop_tree "$jc" || echo "lock.sh: pids $left outlived a KILL" >&2
+        stop_tree "$jc" "$rmark" || echo "lock.sh: pids $left outlived a KILL" >&2
+    elif [ -n "$(carriers "$rmark")" ]; then # the same signal ended the command first, not what it had started
+        echo "lock.sh: stopped: its command has ended, and all it started ends with it" >&2
+        stop_tree "" "$rmark" || echo "lock.sh: pids $left outlived a KILL" >&2
     fi
     # and a flock that waits for its lock yet, or whose command has not said that it runs
     for p in $(ps -o pid= -o comm= --ppid $$ | awk '$2 == "flock" { print $1 }'); do stop_tree "$p"; done
@@ -1864,6 +1968,7 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed a
         trap - INT QUIT
         [ -z "$slotfd" ] || exec {slotfd}>&-
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}" # the jobs (jobs_grant), in the command's environment alone
+        mark_env $$ # and its mark
         exec "$@" 7>&- 8>&- 9>&-
     ) <&0 &
     fwd_child=$!
@@ -2529,16 +2634,17 @@ ancestors() { # PID: PID and the processes above it, space separated
     done
     echo "$out"
 }
-stop_tree() { # PID: TERM to the command PID and every process under it (and what they start meanwhile), KILL 10 s later
-    # to those left; 0 once all are gone, 1 when one outlives the KILL by 5 s (in left)
+stop_tree() { # PIDS [MARK]: TERM to PIDS (a command), every process under them and every one that carries MARK, whoever its
+    # parent is by now (and what they start meanwhile), KILL 10 s later to those left; 0 once all are gone, 1 when one
+    # outlives the KILL by 5 s (in left)
     local list p s sig=TERM end=$((SECONDS + 10)) alive more
-    list=$(proc_tree "$1")
+    list=$( { proc_tree "$1"; marked "${2:-}"; } | sort -u)
     while read -r p s; do [ -z "$p" ] || kill -TERM "$p" 2> /dev/null; done <<< "$list"
     while :; do
         alive=()
         while read -r p s; do [ -n "$p" ] && alive_as "$p" "$s" && alive+=("$p"); done <<< "$list"
-        [ "${#alive[@]}" -gt 0 ] || return 0
-        more=$(proc_tree "${alive[@]}")
+        more=$( { [ "${#alive[@]}" = 0 ] || proc_tree "${alive[@]}"; marked "${2:-}"; } | sort -u)
+        [ "${#alive[@]}" -gt 0 ] || [ -n "$(comm -13 <(sort <<< "$list") - <<< "$more")" ] || return 0
         while read -r p s; do
             [ -n "$p" ] || continue
             grep -qx "$p $s" <<< "$list" && continue
@@ -2741,7 +2847,7 @@ rerun_cmd() { # TEXT... | --all, [--onto REF] [--dry-run]: the running builds an
             else put_restart "$g" cancel; echo "lock.sh: rerun: pid $g '${jlab[$g]}' ended before it was stopped: not rerun"; fi
         done
         [ "${#stopped[@]}" -gt 0 ] || continue
-        for g in "${stopped[@]}"; do stop_tree "${jcmd[$g]}" || why="pids $left outlived a KILL"; done
+        for g in "${stopped[@]}"; do mark_of "$g"; stop_tree "${jcmd[$g]}" "$rmark" || why="pids $left outlived a KILL"; done
         # the tree again, now that nothing of the jobs runs in it
         if [ -z "$why" ]; then
             cur=$(gitc -C "$t" symbolic-ref -q --short HEAD)
@@ -2801,7 +2907,8 @@ requeue_one() { # PID LABEL FOR [NOTE] [STATE]: stops request PID's command and 
     put_restart "$1" stop
     if ! cmd_of "$1"; then put_restart "$1" cancel; echo "lock.sh: requeue: pid $1 '$2' ended before it was stopped: not requeued"; return 1; fi
     [ -n "$note" ] || note="lock.sh requeue: stopped after $(span_us "$jat") for $3, rerun"
-    stop_tree "$jc" || echo "lock.sh: requeue: pids $left of pid $1 '$2' outlived a KILL" >&2
+    mark_of "$1"
+    stop_tree "$jc" "$rmark" || echo "lock.sh: requeue: pids $left of pid $1 '$2' outlived a KILL" >&2
     [ "$rstate" != requeue-measure ] || rm -f "$P/$1.cpu"
     put_restart "$1" "$rstate" "$note"
     echo "lock.sh: requeued: pid $1 '$2', stopped after $(span_us "$jat") for $3: it waits in its place and runs again"
@@ -3066,6 +3173,7 @@ case $mode in
             [ "$rc" = 1 ] && break
             [ "$rc" = 2 ] && { slot_drop; rm -f "$P/$$.cpu"; wait_for_measure_claim; slot_take; } # requeued: the slot to the urgent one or measure, then its turn again
         done
+        say_left
         say_notes
         exit "$brc" ;;
     _cmd) # a build's command with no CPUs split, under the CPU lock, at LOCK_NICE: its slot's descriptor closed, its
@@ -3076,6 +3184,7 @@ case $mode in
         nice19
         if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build "$@" || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
+        [ -z "$req" ] || mark_env "$req"
         hide_dri
         exec "${nodri[@]}" "${nice19[@]}" "$@" ;;
     # The builds' lane once its lock is held, at LOCK_NICE: on the builds' CPUs while a measurement holds the CPU lock,
@@ -3090,6 +3199,7 @@ case $mode in
         nice19
         if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build "$@" || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
+        [ -z "$req" ] || mark_env "$req"
         hide_dri
         if [ "$hx" = 1 ]; then exec "${nodri[@]}" taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nodri[@]}" "${nice19[@]}" "$@"; fi ;;
     # A hold takes no build slot: it guards a process from measurements and runs no CPU work, and waiting in the slots'
@@ -3127,6 +3237,7 @@ case $mode in
                 gpu_then_cpu shared
             fi
         done
+        say_left
         say_notes
         exit "$brc" ;;
     # _gpu and _gpus: the GPU half of gpu and gpu-shared as a lock.sh from before 2026-11-18 asks for it, under the CPU
@@ -3158,6 +3269,7 @@ case $mode in
         while :; do
             take_cpu
             rc=0
+            stop_left
             # each lock it waits for with the CPU lock held is asked a second at a time: paused (rc 1), it gives back what
             # it holds, and take_cpu waits out the pause
             if [ -n "$whole" ]; then
@@ -3192,6 +3304,7 @@ case $mode in
         [ -n "$inner" ] || jobs_grant $$ "$mode" || exit 2
         export LOCK_MEASURE_RUNS="${LOCK_MEASURE_RUNS:-3}"
         run_fwd "${pin[@]}" "$@"; rc=$?
+        say_left
         if [ -n "$whole" ]; then rm -f "$LOCKDIR/whole"; exec 6>&-; fi
         if [ -n "$BC" ]; then
             exec 9>&- 8>&- # the locks go first, so a measurement that waits takes the CPUs before the builds widen
@@ -3200,7 +3313,9 @@ case $mode in
         exit "$rc" ;;
     device|device-shared)
         if [ "$mode" = device ]; then device_take exclusive; else device_take shared; fi
-        run_fwd "$@"; exit $? ;;
+        run_fwd "$@"; rc=$?
+        say_left
+        exit "$rc" ;;
     devices) devices_cmd "$@" ;;
     status)  status ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;
