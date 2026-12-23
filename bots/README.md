@@ -468,11 +468,36 @@ What makes it native to `agy`:
 - **What wakes her (burst-batched listener).** `agy` takes no push from an MCP server and wakes its session when a
   background command ends. GenaWimsy's relay (`Identity.once`) buffers burst events briefly (`ONCE_BATCH`, 0.25 s) so
   consecutive Discord messages arrive together in one wakeup, delivers them and closes the listener; `genawimsy.py
-  --listen` prints them, then `GenaWimsy: once you have answered, start this listener again: <its command>`, and ends
-  with 0. Events arriving while no listener is connected wait in the backlog (newest 20, older ones counted). A draft
+  --listen` prints them, then what to do next, in order (a short answer, this listener again, the work, a second answer
+  when it is done), and ends with 0. Events arriving while no listener is connected wait in the backlog (newest 20, older ones counted). A draft
   approval/refusal already returned synchronously by an active `discord_post` / `discord_post_status` wait does not
   push a duplicate `draft:` event onto the relay, so the running listener is not needlessly killed; approvals that
   arrive after a draft wait timed out still wake the listener.
+- **What says that somebody waits.** `agy` 1.6.2 gives its model a server's tool names and the word `instructions.md`: no
+  tool's text and no instructions, unless the model opens those files. So everything an answer needs is in what the
+  model does read. Under each message's line comes a second one: they wait for an answer, how it may go (`direct, up to
+  3`), and the whole call (`discord_post {"channel", "reply_to", "direct", "text"}`, or one `discord_react`). A
+  `discord_read` or `discord_wait` item not answered yet has the same as `awaits`. While a message has had no sign at
+  all, each tool result names it in one line. At the end of a turn the `Stop` hook asks once for what is still owed,
+  words after an eyes or hourglass reaction too. A post in reply to it (or in its channel, in reply to none), a quick
+  reply or a reaction answers it. A bot's message says that one reaction may end it, so two bots do not thank each other
+  forever. Nothing is said of what is not addressed to the bot. Measured on 2026-12-23 with Claude Sonnet 5.5 (Low) in
+  `agy`, a fake Discord and no `instructions.md`, three runs each: a request that takes a minute got its first answer
+  after 57 to 60 s before and 4 to 6 s now, "how far are you?" in the middle of it after 25 to 29 s before and 4 to 5 s
+  now.
+- **Tools the model knows at once.** `agy` loads a tool's text into the prompt when `~/.gemini/config/mcp_config.json`
+  marks it (`agy mcp add` has no flag for it):
+
+      "genawimsy": {
+        "command": "python3",
+        "args": ["/path/to/agent-tools/bots/gena/genawimsy.py"],
+        "tools": {
+          "discord_post": { "eager": true },
+          "discord_read": { "eager": true },
+          "discord_react": { "eager": true }
+        }
+      }
+
 - **Non-blocking `agy` lifecycle hooks (`--hook`) and status peek (`--peek`).** Alongside `<pid>.sock`, the `once`
   relay opens a private control socket `<pid>.ctl.sock` (mode 600) for non-blocking queries (<15 ms timeout, fail-open):
   - `genawimsy.py --peek` prints a JSON snapshot (`{"connected", "listeners", "backlog", "dropped", "events"}`).
@@ -484,12 +509,15 @@ What makes it native to `agy`:
       `wimsylocal` notices) so long multi-tool turns hear messages mid-turn; otherwise outputs `{}`.
     - `Stop`: if `continuationActive` is true, outputs `{}` (never loops); otherwise drains unread Discord backlog
       with `{"decision": "continue", "reason": ...}`, or if `fullyIdle` is true, `terminationReason` is
-      `"NO_TOOL_CALL"`, and `listeners == 0` for this session's running server, prompts `agy` to restart `--listen`
-      before going idle.
+      `"NO_TOOL_CALL"`, and a message is still owed an answer, names it, once each; or when `listeners == 0` for this
+      session's running server, prompts `agy` to restart `--listen` before going idle.
   - A ready-to-adapt sample config following `agy`'s `hooks.json` schema is in `bots/gena/hooks.json`.
-- **Full instructions.** Unlike Grok Build (`XujiWimsy`), `agy` is not gated by `GROK_SHOWS` truncation, so GenaWimsy
-  receives full instructions describing modes, mentions, Fluxer bridge, reactions, and listener usage. While no
-  listener waits, each tool result still appends the listener reminder.
+- **Full instructions, for a model that opens them.** `agy` saves them to
+  `~/.gemini/antigravity-cli/mcp/genawimsy/instructions.md`: modes, mentions, Fluxer bridge, reactions, listener. While no
+  listener waits, each tool result appends the listener reminder.
+- **Aogo in `agy`.** `aogo/aogowimsy_agy.py` is AogoWimsy's bot, env file and `/aogo` served to an `agy` session the same
+  way: `agy mcp add aogowimsy -- python3 /path/to/agent-tools/bots/aogo/aogowimsy_agy.py`, and `hooks.json` with that
+  program. Not beside a Claude Code session that is the same bot.
 - AogoWimsy refuses `agy`, naming XujiWimsy and GenaWimsy; GenaWimsy refuses Claude Code, naming AogoWimsy.
 
 Setting it up, after its application (below):

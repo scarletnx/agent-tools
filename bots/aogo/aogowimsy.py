@@ -1555,7 +1555,8 @@ def instructions(settings):
         return said + (
             f'Discord reaches you through a listener: at the start, run `{listen_command(settings.identity)}` in the '
             'background (run_command, WaitMsBeforeAsync 500). It ends with what came, a line each (a text cut short is '
-            'whole in discord_read), which wakes you; answer, then run it again (what comes meanwhile waits). Without '
+            'whole in discord_read), which wakes you; give a short answer, run it again, then do the work, and answer again '
+            'when it is done (what comes meanwhile waits). Without '
             f"it, discord_wait hears a channel. The owner's DMs with {me} are the channel of a draft's link. "
             + answering(settings.identity)
         )
@@ -7288,6 +7289,12 @@ def tool_list(identity):
             'additionalProperties': False,
         },
     }
+    if identity.once:  # agy: read when the model opens the tool's schema, its first words first
+        tools[0]['description'] = (
+            'Answer somebody on Discord, or write there. An answer to a message: its channel, reply_to its id, and '
+            'direct true when the message\'s "reply" says direct: it is posted at once. People see nothing else of what '
+            'you do: a short answer before the work, and one when it is done. Without direct: '
+        ) + tools[0]['description']
     tools[0]['description'] += direct_text(identity) + modes_text(identity)
     tools[0]['inputSchema']['properties']['direct'] = {  # every identity's handler takes it: XujiWimsy to refuse it
         'type': 'boolean',
@@ -7442,6 +7449,130 @@ def event_line(content, meta):
     return line
 
 
+ANSWER_MARK = '  -> '  # how the line begins that says a message above it waits for an answer
+AWAITED_KINDS = ('message', 'approved', 'mentioned')  # the events that are somebody speaking to the bot
+AWAITED_FOR = 24 * 3600  # seconds after which a message is no more said to wait
+SHORT_SIGNS = (EYES, HOURGLASS)  # the plain reactions that say it is being worked on: words are due at its end
+
+
+def next_steps(command, asked):
+    """what an agy session does once its listener ended, in order: a short answer before the work, and the listener
+    before it too, so that what comes meanwhile wakes the session. asked: a message among the lines waits for an answer"""
+    if not asked:
+        return f'start this listener again, in the background: {command}'
+    return (
+        'next, in this order: 1. a short answer to each message above, now; 2. this listener again, in the background, '
+        f'so that what comes while you work wakes you: {command}; 3. the work; 4. a second answer when it is done'
+    )
+
+
+def answer_hint(meta, home=True):
+    """the line under a message's event that says it waits for an answer, and the whole call that gives one: agy shows
+    its model no server's instructions and no tool's text, so without it nothing says that somebody is waiting, or
+    that an answer may go at once. home: a draft may be waited on (discord_post's wait)"""
+    channel, number, words = meta.get('channel'), meta.get('message_id'), meta.get('reply') or ''
+    call = {'channel': channel, 'reply_to': number}
+    if words.startswith('direct') and not words.startswith('direct from'):
+        call['direct'] = True
+    elif home:
+        call['wait'] = 0  # a draft: the owner may take long, and the work need not stand still
+    call = json.dumps(call | {'text': '...'})
+    react = json.dumps({'channel': channel, 'message': number, 'emoji': THUMBS})
+    if meta.get('trust') == 'agent':
+        return (
+            f'{ANSWER_MARK}another agent wrote this to you. When it asks for something, answer: discord_post {call}. '
+            f'Else one reaction ends it: discord_react {react}'
+        )
+    return (
+        f'{ANSWER_MARK}they wait for an answer{f" ({words})" if words else ""}. Now, in a sentence or two, that you have '
+        f'it and what you will do, or the answer itself: discord_post {call}. When only a sign is due: discord_react {react}'
+    )
+
+
+class Awaited:
+    """the messages of people that this session has not answered yet, for a client that is told so in each tool result
+    and at the end of a turn. A post in reply to one, or in its channel in reply to none, answers it; so does a
+    reaction or a quick reply on it, but one of SHORT_SIGNS leaves it owing words, which the end of a turn asks for
+    once"""
+
+    def __init__(self, clock=time.monotonic):
+        self.clock, self.guard, self.items = clock, threading.Lock(), {}  # id: its meta, hint, when, seen, asked
+
+    def add(self, meta, hint):
+        if meta.get('kind') not in AWAITED_KINDS or not meta.get('message_id'):
+            return False
+        with self.guard:
+            item = {'meta': meta, 'hint': hint, 'when': self.clock(), 'seen': False, 'asked': False}
+            self.items[meta['message_id']] = item
+            while len(self.items) > MOST_NEWS:
+                self.items.pop(next(iter(self.items)))
+        return True
+
+    def did(self, name, args, value, signs=()):
+        """a tool's call that went through: what it answers. signs: the identity's reactions for seen, beside
+        SHORT_SIGNS"""
+        with self.guard:
+            if name == 'discord_post':
+                reply_to, channel = args.get('reply_to'), args.get('channel')
+                if value.get('status') == 'not sent':
+                    return
+                done = [reply_to] if reply_to else [n for n, i in self.items.items() if i['meta'].get('channel') == channel]
+            elif name == 'discord_quick':
+                done = [args.get('reply_to')]
+            elif name == 'discord_react':
+                done = [args.get('message')]
+                if args.get('emoji') in (*SHORT_SIGNS, *signs):
+                    if done[0] in self.items:
+                        self.items[done[0]]['seen'] = True
+                    return
+            elif name == 'discord_freeze':
+                done = [args.get('message')]
+            else:
+                return
+            for number in done:
+                self.items.pop(number, None)
+
+    def open(self):
+        """(id, item) of each that waits, the oldest first. Under guard"""
+        now = self.clock()
+        for number in [n for n, i in self.items.items() if now - i['when'] > AWAITED_FOR]:
+            del self.items[number]
+        return list(self.items.items())
+
+    def hint(self, number):
+        with self.guard:
+            item = dict(self.open()).get(number)
+            return item['hint'].removeprefix(ANSWER_MARK) if item and not item['seen'] else None
+
+    @staticmethod
+    def named(number, item):
+        meta = item['meta']
+        return f'{number} ({meta.get("author") or meta.get("author_id")}, channel {meta.get("channel")})'
+
+    def line(self):
+        """the line a tool's result carries while a message has had no sign at all, or None"""
+        with self.guard:
+            waiting = [self.named(number, item) for number, item in self.open() if not item['seen']]
+        if not waiting:
+            return None
+        return (
+            f'not answered yet: {", ".join(waiting)}. A short discord_post with its reply_to, or one discord_react on '
+            'it, is enough'
+        )
+
+    def at_the_end(self):
+        """what the end of a turn asks for, each message once: the lines, or []"""
+        with self.guard:
+            owed = [(number, item) for number, item in self.open() if not item['asked']]
+            for _, item in owed:
+                item['asked'] = True
+        return [
+            f'{self.named(number, item)}: '
+            + ('you showed that you saw it, and have not said how it ended' if item['seen'] else 'not answered')
+            for number, item in owed
+        ]
+
+
 class Relay:
     """what a server with no channel pushes, a line each (event_line) to every monitor listening on its Unix socket:
     <runtime folder>/<client pid>.sock, which `--listen` finds among its own processes' parents. Folder 700, socket
@@ -7454,9 +7585,10 @@ class Relay:
         self.path = Path(folder) / f'{client}.sock'
         self.ctl_path = Path(folder) / f'{client}.ctl.sock' if once else None
         self.guard, self.peers, self.sock, self.ctl_sock = threading.Lock(), [], None, None
-        self.once, self.backlog, self.dropped = once, [], 0
+        self.once, self.backlog, self.dropped = once, [], 0  # the backlog: an event each, with its hint's line
         self.batch = (ONCE_BATCH if once else 0.0) if batch is None else float(batch)
         self.pending, self.timer = [], None
+        self.owed = lambda: []  # what the end of a turn asks for (Awaited.at_the_end)
 
     def open(self):
         """the socket bound; one a stopped server left is taken over, one a live server holds is an OSError. The
@@ -7567,11 +7699,13 @@ class Relay:
                 self.prune_peers()
                 listeners = len(self.peers)
                 count, dropped = len(self.backlog), self.dropped
-                events = self._backlog_lines() if cmd in ('peek', 'drain') else []
-                if cmd == 'drain' and (self.backlog or self.dropped):
+                events = self._backlog_lines() if cmd in ('peek', 'drain', 'stop') else []
+                if cmd in ('drain', 'stop') and (self.backlog or self.dropped):
                     self.backlog, self.dropped = [], 0
                     log(f'monitors: {len(events)} lines that waited were drained by hook')
             reply = {'listeners': listeners, 'backlog': count, 'dropped': dropped, 'events': events}
+            if cmd == 'stop' and not events:  # new events go first: they say themselves that they wait
+                reply['owed'] = self.owed()
             conn.sendall((json.dumps(reply, ensure_ascii=False) + '\n').encode())
         except OSError:
             pass
@@ -7755,13 +7889,14 @@ def listen_to(identity, out, environ=None, proc=Path('/proc'), parent=None):
         except OSError:
             conn.close()
             continue  # a stopped server's
-        printed = 0
+        printed, asked = 0, False
         with conn, conn.makefile('r', encoding='utf-8') as lines:
             for line in lines:
                 print(line.rstrip('\n'), file=out, flush=True)
                 printed += 1
+                asked = asked or line.startswith(ANSWER_MARK)
         if identity.once and printed:  # its one delivery: the session answers and starts it again
-            print(f'{me}: once you have answered, start this listener again: {command}', file=out, flush=True)
+            print(f'{me}: {next_steps(command, asked)}', file=out, flush=True)
             return 0
         print(
             f'{me}: its server for this session stopped; once it is up again, start this monitor again: {command}',
@@ -7963,7 +8098,8 @@ def hook_answer(identity, payload, environ=None, proc=Path('/proc'), parent=None
     # Stop hook
     if payload.get('continuationActive'):
         return {}
-    state = query_relay(identity, 'drain', environ=environ, proc=proc, parent=parent, timeout=timeout)
+    ended = payload.get('fullyIdle') is True and payload.get('terminationReason') == 'NO_TOOL_CALL'
+    state = query_relay(identity, 'stop' if ended else 'drain', environ=environ, proc=proc, parent=parent, timeout=timeout)
     if state is None:
         return {}
     if state.get('events'):
@@ -7971,7 +8107,13 @@ def hook_answer(identity, payload, environ=None, proc=Path('/proc'), parent=None
             'decision': 'continue',
             'reason': f'{identity.title} received new Discord events:\n' + '\n'.join(state['events']),
         }
-    if payload.get('fullyIdle') is True and payload.get('terminationReason') == 'NO_TOOL_CALL':
+    if state.get('owed'):
+        reason = f'{identity.title}: people on Discord still wait for words of yours (discord_post with reply_to):\n'
+        reason += '\n'.join(state['owed'])
+        if state.get('listeners', 0) == 0:
+            reason += f'\nThen start the listener again in the background: `{cmd}`'
+        return {'decision': 'continue', 'reason': reason}
+    if ended:
         if state.get('listeners', 0) == 0:
             return {
                 'decision': 'continue',
@@ -8033,6 +8175,9 @@ class Server:
         self.threads = []  # the ones listen started
         self.guard = threading.Lock()
         self.news, self.dropped = [], 0  # with no channel: the pushes NEWS names, until a tool result carries them
+        self.awaited = Awaited() if self.identity.once else None
+        if self.awaited and relay:
+            relay.owed = self.awaited.at_the_end
 
     def begin(self, rid):
         with self.guard:
@@ -8065,7 +8210,12 @@ class Server:
             self.write({'jsonrpc': '2.0', 'method': CHANNEL_PUSH, 'params': {'content': content, 'meta': meta}})
             return
         kind = meta.get('kind')
-        heard = self.relay.send(event_line(content, meta)) if self.relay else 0
+        line = event_line(content, meta)
+        if self.awaited and kind in AWAITED_KINDS:
+            hint = answer_hint(meta, self.at_home())
+            self.awaited.add(meta, hint)
+            line += '\n' + hint
+        heard = self.relay.send(line) if self.relay else 0
         if heard:
             log(f'channel: a {kind} event to {heard} monitor' + ('s' if heard > 1 else ''))
             return
@@ -8083,6 +8233,20 @@ class Server:
                     del self.news[0]
                     self.dropped += 1
 
+    def at_home(self):
+        """whether a draft may be waited on now: its owner's mode is casa, or it has no modes"""
+        try:
+            return not self.identity.modes or self.tools.mode_of() == HOME
+        except (OSError, ValueError, Refused):
+            return True
+
+    def mark_awaited(self, value):
+        """discord_read's and discord_wait's messages that this session has not answered, each saying so and how"""
+        for item in [*(value.get('messages') or []), value.get('message')]:
+            hint = self.awaited.hint(item.get('id')) if isinstance(item, dict) else None
+            if hint:
+                item['awaits'] = hint
+
     def with_news(self, result):
         """a tool's result, the news it waited for after its own text"""
         with self.guard:
@@ -8091,6 +8255,9 @@ class Server:
             news.insert(0, f'{dropped} older news were left out: {self.title} keeps the newest {MOST_NEWS}')
         for text in news:
             result['content'].append({'type': 'text', 'text': f'{self.title} news: {text}'})
+        waits = self.awaited.line() if self.awaited else None
+        if waits:
+            result['content'].append({'type': 'text', 'text': f'{self.title} news: {waits}'})
         if self.relay and self.relay.once:
             with self.relay.guard:
                 self.relay.prune_peers()
@@ -8213,6 +8380,10 @@ class Server:
             log(f'{name} failed: {type(error).__name__}: {error}\n{traceback.format_exc()}')
             return tool_result(f'{type(error).__name__}: {error}', error=True)
         log(f'{name}: {value.get("status", "done")}')
+        if self.awaited:
+            self.awaited.did(name, args, value, seen_and_done(self.identity)[:1])
+            if name in ('discord_read', 'discord_wait'):
+                self.mark_awaited(value)
         return tool_result(value)
 
     def progress(self, token, cancelled):
