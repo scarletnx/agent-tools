@@ -8,7 +8,8 @@
 #                         shown while it is under 6 hours old
 #   STATUSLINE_BUILD_OUT  a folder whose */*/build.log written in the last minute show their ninja [N/M] or ctest
 #                         N/M Test as a percent (none by default)
-#   STATUSLINE_LOCK       the machine lock (default lock.sh beside this script): its `line`, when it answers in 1 s
+#   STATUSLINE_LOCK       the machine lock (default lock.sh beside this script): its `line`, when it answers in
+#                         STATUSLINE_LOCK_WAIT seconds (default 1)
 #   STATUSLINE_BOT_LINE   one-line files bots write their mode to, a colon between two; each shown while it is under
 #                         15 minutes old
 #   STATUSLINE_USAGE      a short JSON for bots that report usage (default ~/.local/state/{claude,agy}/usage.json)
@@ -170,7 +171,7 @@ if [ -n "${STATUSLINE_BUILD_OUT:-}" ] && [ -d "$STATUSLINE_BUILD_OUT" ]; then
     done
 fi
 lock=${STATUSLINE_LOCK:-$here/lock.sh}
-if [ -x "$lock" ] && machine=$(timeout 1 "$lock" line 2>/dev/null); then
+if [ -x "$lock" ] && machine=$(timeout "${STATUSLINE_LOCK_WAIT:-1}" "$lock" line 2>/dev/null); then
     machine=$(printf '%s' "$machine" | tr '\r\n\t' '   ' | tr -s ' ')
     machine=${machine# }; machine=${machine% }
     machine=${machine:0:120}; machine=${machine% }
