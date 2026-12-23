@@ -1072,7 +1072,8 @@ jobserver_not() { # CMD...: in jnot why this request's jobs do not come from the
     [ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ] || { jnot="CMAKE_BUILD_PARALLEL_LEVEL='$CMAKE_BUILD_PARALLEL_LEVEL' given"; return; }
     # an xspe run-tests.py from before #4353 finds no level and gives ninja every CPU. So the file jobserver is for a command
     # that shows what it runs; for a script, or anything else, its caller vouches with LOCK_JOBSERVER
-    while [[ ${1-} == env || ${1-} == [A-Za-z_]*=* ]]; do shift; done
+    # env with its -u NAME too: how shared-test.py, and every test that must open no window, starts
+    while :; do case ${1-} in env|[A-Za-z_]*=*) shift ;; -u) shift "$(($# > 1 ? 2 : 1))" ;; *) break ;; esac; done
     f=${1-}
     case ${f##*/} in
         cmake|ninja|ctest|make|cargo) return ;;
