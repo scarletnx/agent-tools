@@ -171,7 +171,7 @@
 # mark besides the command's tree. What a run leaves running at its own end is named in its output and may stay; the next
 # measurement stops it as it gets the machine, said, but one that has a terminal (a person's), which it only names, and a
 # lock.sh with what runs under it (a request of its own). A process with no mark is never stopped so: a server that is
-# meant to stay through measurements is started with env -u LOCK_RUN_MARK.
+# meant to stay through measurements is started with env -u LOCK_RUN_MARK, and what a device or device-shared run starts has none.
 set -u
 # Cross-platform & unified LAN offload hook: delegate non-Linux OSes (FreeBSD, macOS, Windows),
 # LOCK_ENGINE=python, remote/spillover offload, transparent `build` auto-spill, play alias,
@@ -1968,7 +1968,9 @@ run_fwd() { # CMD...: runs CMD, with descriptors 7, 8, 9 and the slot's closed a
         trap - INT QUIT
         [ -z "$slotfd" ] || exec {slotfd}>&-
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}" # the jobs (jobs_grant), in the command's environment alone
-        mark_env $$ # and its mark
+        # and its mark; none for a device run, nor an outer one's: it holds no CPU, and what it leaves is often everybody's. The
+        # first adb of the day starts the server that all use, and a measurement that stopped it broke another's phone run
+        case $mode in device|device-shared) unset LOCK_RUN_MARK ;; *) mark_env $$ ;; esac
         exec "$@" 7>&- 8>&- 9>&-
     ) <&0 &
     fwd_child=$!
@@ -3313,9 +3315,7 @@ case $mode in
         exit "$rc" ;;
     device|device-shared)
         if [ "$mode" = device ]; then device_take exclusive; else device_take shared; fi
-        run_fwd "$@"; rc=$?
-        say_left
-        exit "$rc" ;;
+        run_fwd "$@"; exit $? ;;
     devices) devices_cmd "$@" ;;
     status)  status ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;

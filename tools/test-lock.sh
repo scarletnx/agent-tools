@@ -2785,6 +2785,15 @@ case_mark() { # a run's processes are known by a mark in their environment, whoe
     check "mark: ... and has its turn after the measurement" "before m3.end own"
     wait_for "[ -z \"\$(pid_of own)\" ]"
 
+    # what a device run starts is left alone, one inside a build too: the first adb starts the server that all use
+    echo 'phone shared a phone' > "$T/devices"
+    lk device-shared phone sh -c "$(detach four); until [ -s '$T/four' ]; do sleep 0.05; done" 2> "$T/d1.err"
+    lk build bash "$L" device-shared phone sh -c "$(detach five); until [ -s '$T/five' ]; do sleep 0.05; done" 2> "$T/d2.err"
+    LOAD_MAX=1000 lk measure true 2> "$T/m5.err"
+    check "mark: what a device run started is neither named nor stopped, one inside a build too: $(cat "$T/d1.err" "$T/d2.err" "$T/m5.err")" \
+        "alive $(cat "$T/four") && alive $(cat "$T/five") && ! grep -q 'left running\|stopped for this' '$T/d1.err' '$T/d2.err' '$T/m5.err'"
+    kill "$(cat "$T/four")" "$(cat "$T/five")"
+
     # one that has a terminal is a person's: named, and left
     lk build sh -c "m=\$LOCK_RUN_MARK; env -u LOCK_RUN_MARK setsid script -qec \"env LOCK_RUN_MARK='\$m' sh -c 'echo \\\$\\\$ > $T/tty; exec sleep 100'\" /dev/null < /dev/null > /dev/null 2>&1 &
         until [ -s '$T/tty' ]; do sleep 0.05; done" 2> /dev/null
