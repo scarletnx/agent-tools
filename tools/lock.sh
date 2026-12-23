@@ -127,13 +127,15 @@
 # of a build and of a gpu-shared test come from a GNU make jobserver that the whole machine shares, a token a job, asked for
 # as each job starts, in place of a count guessed once. 1 is /dev/steve (Gentoo's dev-build/steve, which takes back the
 # tokens of a process that died; a plain fifo loses them), an absolute path another one, 0 or empty none; the variable goes
-# before the file, and any other value in it stops the call. The command then gets MAKEFLAGS=--jobserver-auth=fifo:PATH,
+# before the file, but a 0 in the file is off for everybody, and any other value in the variable stops the call. The command then gets MAKEFLAGS=--jobserver-auth=fifo:PATH,
 # which make, ninja, ctest and cargo take, CTEST_PARALLEL_LEVEL = the CPUs (ctest without it runs one test at a time), the
 # count N in LOCK_JOBS alone, for what asks no jobserver, and no CMAKE_BUILD_PARALLEL_LEVEL, for a -j takes ninja out of
 # it. Each program has one job of its own besides, so up to one more a request runs. The slots, the gates, the stall watch,
 # measure, gpu and device are as without it. A request gets its count as ever, and says why in one line, when PATH is no
 # jobserver or does not open, when its caller set MAKEFLAGS or CMAKE_BUILD_PARALLEL_LEVEL, when it runs again after a
-# stall, and when its command names a run-tests.py from before that knew jobservers, which would give ninja every CPU.
+# stall, and when it could run an xspe run-tests.py from before #4353, which would give ninja every CPU: when it names one,
+# and, with the file alone, whenever its command is not cmake, ninja, ctest, make, cargo or a run-tests.py that knows
+# jobservers. LOCK_JOBSERVER=1 on a request vouches for its script.
 # The stall watch (DraVee, 2026-12-15): while a build or a gpu-shared test is in its command's first LOCK_STALL_WINDOW
 # (minutes, default 3, 0 off), its lock.sh looks at the machine each second. Once it has stalled for LOCK_STALL_FOR
 # seconds (default 15) in a row (procs_running past 2 x the CPUs, the cpu pressure's some avg10 at 90% or more, or the
@@ -1043,9 +1045,10 @@ jobs_used() { # REQ: in jused what the other requests whose command runs count f
 jobserver_given() { # in js the jobserver's path from LOCK_JOBSERVER, else from the file jobserver; empty for none. 2 when the
     # variable is no such value, named; what the file says is looked at as each command starts (jobserver_not), so that a
     # slip of the pen in it stops nobody's build
+    # A 0 in the file is off for everybody, those that vouch with the variable too
     js=
-    if [ -n "${LOCK_JOBSERVER+set}" ]; then js=$LOCK_JOBSERVER
-    elif [ -e "$LOCKDIR/jobserver" ]; then read -r js < "$LOCKDIR/jobserver"; fi
+    [ ! -e "$LOCKDIR/jobserver" ] || read -r js < "$LOCKDIR/jobserver"
+    if [ "$js" != 0 ] && [ -n "${LOCK_JOBSERVER+set}" ]; then js=$LOCK_JOBSERVER; fi
     case $js in
         ''|0) js= ;;
         1) js=/dev/steve ;;
@@ -1057,17 +1060,27 @@ jobserver_given() { # in js the jobserver's path from LOCK_JOBSERVER, else from 
     esac
 }
 jobserver_not() { # CMD...: in jnot why this request's jobs do not come from the jobserver $js, empty when they do
-    local a f
+    local f
     jnot=
     if ! [[ $js =~ ^/[^[:space:]]*$ ]] || ! { [ -c "$js" ] || [ -p "$js" ]; }; then jnot="there is no jobserver at '$js'"; return; fi
-    { : <> "$js"; } 2>/dev/null || { jnot="the jobserver $js does not open for $(id -un)"; return; }
+    # with a time limit: one that stands still would hold every build here
+    timeout 2 "$BASH" -c ': <> "$1"' - "$js" 2>/dev/null || {
+        if [ $? = 124 ]; then jnot="the jobserver $js does not answer in 2 s"; else jnot="the jobserver $js does not open for $(id -un)"; fi
+        return
+    }
     [ -z "${MAKEFLAGS:-}" ] || { jnot="MAKEFLAGS='$MAKEFLAGS' given"; return; }
     [ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ] || { jnot="CMAKE_BUILD_PARALLEL_LEVEL='$CMAKE_BUILD_PARALLEL_LEVEL' given"; return; }
-    for a; do
-        [[ $a =~ ([^[:space:]\'\"\;=]*run-tests\.py) ]] || continue
-        f=${BASH_REMATCH[1]}
-        grep -q jobserver "$f" 2>/dev/null || { jnot="$f does not say that it knows jobservers"; return; }
-    done
+    # an xspe run-tests.py from before #4353 finds no level and gives ninja every CPU. So the file jobserver is for a command
+    # that shows what it runs; for a script, or anything else, its caller vouches with LOCK_JOBSERVER
+    while [[ ${1-} == env || ${1-} == [A-Za-z_]*=* ]]; do shift; done
+    f=${1-}
+    case ${f##*/} in
+        cmake|ninja|ctest|make|cargo) return ;;
+        python|python3) [[ ${2-} != *run-tests.py ]] || f=$2 ;;
+    esac
+    if [[ $f == *run-tests.py ]]; then
+        grep -q jobserver "$f" 2>/dev/null || jnot="$f does not say that it knows jobservers"
+    elif [ -z "${LOCK_JOBSERVER:-}" ]; then jnot="what '${f##*/}' runs is not seen from here, and LOCK_JOBSERVER does not vouch for it"; fi
 }
 jobs_grant() { # REQ MODE [CMD...]: in jenv the assignments that give request REQ's command its jobs (those the caller set left
     # out, said in one line beside the count computed), and REQ's jobs mark written. 2 when the CPU count cannot be read
