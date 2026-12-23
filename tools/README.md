@@ -106,7 +106,13 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `LOCK_JOBS`, `CMAKE_BUILD_PARALLEL_LEVEL`, `CTEST_PARALLEL_LEVEL` and `MAKEFLAGS=-jN` as the command starts, so the
   caller passes no `-j`: the CPUs less what is in use (the running requests' jobs or `LOCK_CPUS`, or `procs_running`,
   the larger), never under an even share with the running requests; a measurement gets its CPUs. One of them the
-  caller set wins, said in one line with the computed count. While the machine stalls for `LOCK_STALL_FOR` seconds (15;
+  caller set wins, said in one line with the computed count. With `LOCK_JOBSERVER=1` (`/dev/steve`, from Gentoo's
+  `dev-build/steve`; or a path; 0 none) or the same value in the lock folder's file `jobserver`, for every request at
+  once, a build's and a `gpu-shared` test's jobs are tokens of that GNU make jobserver, taken as each job starts, in place
+  of a count: `MAKEFLAGS=--jobserver-auth=fifo:PATH` for make, ninja (1.13), ctest (3.29) and cargo,
+  `CTEST_PARALLEL_LEVEL` = the CPUs, and no `CMAKE_BUILD_PARALLEL_LEVEL`. It says in one line why a request gets the count
+  after all: no jobserver there, one that does not open, the caller's own `-j`, a rerun after a stall, a `run-tests.py`
+  that does not know jobservers. Each stop for a stall is a line in the lock folder's `stalls`. While the machine stalls for `LOCK_STALL_FOR` seconds (15;
   `procs_running` past 2 x the CPUs, cpu pressure some avg10 >= 90%, or memory pressure full avg10 >= 10%), the newest
   build or test still in its first `LOCK_STALL_WINDOW` minutes (3; 0 off) whose jobs lock.sh gave stops, says so in its
   output, and goes back to the queue to run again with half its jobs; one stop per `LOCK_STALL_FOR`, never a run past
