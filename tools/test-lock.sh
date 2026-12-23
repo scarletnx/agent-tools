@@ -2510,7 +2510,7 @@ case_multiline_line() { # a multiline command (e.g. bash -c $'...\n...') stays a
     sl_out=$(printf '%s' '{"model":{"display_name":"Opus"},"context_window":{"used_percentage":10}}' | \
         STATUSLINE_DIR="$T/sl_usage" STATUSLINE_USAGE="$T/sl_state/usage.json" \
         STATUSLINE_PROGRESS="$T/sl_prog" STATUSLINE_BOT_LINE="" STATUSLINE_DETAIL=1 \
-        STATUSLINE_LOCK="$L" bash "$(dirname "$L")/statusline.sh")
+        STATUSLINE_LOCK="$L" STATUSLINE_LOCK_WAIT=20 bash "$(dirname "$L")/statusline.sh") # with every case at once, line takes over 1 s
     check "multiline: statusline.sh stays 2 lines against live multiline holder" \
         "[ \"\$(wc -l <<<\"\$sl_out\")\" = 2 ] && [[ \$(sed -n 2p <<<\"\$sl_out\") == *'| cpu legacy line2 line3 | builds 1/3 | gpu free' ]]"
     go ml; wait
