@@ -154,9 +154,6 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 - `tools/replace-live.sh NEW TARGET` replaces a running script atomically by rename on the same filesystem so running
   shells keep the old inode; refuses symlinks, non-regular files and cross-filesystem moves. Gate test
   `tools/test-replace-live.sh`.
-- `tools/ctest-split.sh` runs a ctest selection across all CPUs: plain tests at `-jN`, `RUN_SERIAL` correctness tests
-  side by side in separate `ctest` processes, and benchmark/measurement tests alone at the end. Gate test
-  `tools/test-ctest-split.sh`.
 - `tools/shared-test.py SHA [NAME... | --tests-from-file F | -R RE | --range A..B] [--hosts NAME,NAME...]
   [--machine M] [--dry-run] [--timeout S] [--no-wait] [--accept | --accept-into DIR]` one queue of xspe tests at one commit, run on every machine at once (this
   one included). The selection is resolved here, in this machine's tree configured at SHA (xspe's
