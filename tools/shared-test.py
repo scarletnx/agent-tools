@@ -15,9 +15,9 @@ plus remote build/ctil offload, Poco F8 ARM64 ctil runner, and uncompressed LAN 
                  [--max-mb N] [--min-free-mb 2048] [--workers 8]
   shared-test.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]
 
-SHA is any revision of xspe (a sha, origin/main, a PR's head); it is resolved in the workstation's clone and every
-machine checks out that exact commit (fetched from origin, GIT_TERMINAL_PROMPT=0). The selection is resolved here,
-in the workstation's tree configured at SHA: NAMEs, a file of names (one a line, # comments), ctest's -R, or the
+SHA is any revision of xspe (a sha, origin/main, a PR's head); it is resolved in the workstation's clone, sent
+from there to each machine's clone by ssh (git push to refs/shared-test/), so it need not be on GitHub, and checked out
+there. The selection is resolved here, in the workstation's tree configured at SHA: NAMEs, a file of names (one a line, # comments), ctest's -R, or the
 tests a range reaches (xspe's tools/ci/affected-tests.py; the range must end at SHA).
 
 Units: a test, or a fixture's setup with every selected test that requires it (a fixture is never split across
@@ -28,11 +28,12 @@ where its tests would not reach --timeout at that host's speed, and, for a RUN_S
 only on a host with "gpu": true.
 
 Each host keeps its own checkout and build tree (the hosts file says where) and pulls work: when it has room (its
-CPUs less what runs there, from /proc/loadavg or ps; on the workstation also lock.sh line's build slots), it takes the
+CPUs less what runs there, from /proc/loadavg or ps; on the workstation lock.sh line's build slots), it takes the
 heaviest unit it can run, then lighter ones up to about one lane each, and runs them in one
 tools/ci/run-tests.py --build B NAME... (on the workstation under lock.sh build, or gpu-shared for RUN_SERIAL tests,
-with no -j; elsewhere at nice, -j its room). A slower host leaves a unit that would outlast the rest of the queue
-there and take it more than twice as long as on another host with room. JUnit files and logs come back over ssh. A host that cannot be reached, or fails a batch twice, is
+with no -j; elsewhere at nice, -j its room). While others wait for lock.sh's build slots, the
+workstation takes only what no other host of the run can (the GPU's tests, a run on it alone), and waits its turn in that
+line with it. A slower host leaves a unit that would outlast the rest of the queue there and take it more than twice as long as on another host with room. JUnit files and logs come back over ssh. A host that cannot be reached, or fails a batch twice, is
 reported and its units go back to the queue.
 
 A host with "adb" (a phone's serial) in the place of "ssh" is an Android phone: its tests are read from this machine's
@@ -48,7 +49,9 @@ wait. When one passes here, the report has a section with what it said on GitHub
 
 Several runs go at once, one a slot: the hosts file's "slots" (default 3). Slot K has its own checkout and build tree
 on every host: the configured "src" and "build" with {slot} replaced by K, or, with no {slot} in them, as they are
-for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A run takes
+for slot 1 and with -sK appended for the others; the caches the "configure" arguments name stay shared. A "build" with
+{src} in it lies in the slot's checkout ("{src}/build-{machine}"; xspe ignores build-*), where ccache gives it what another
+slot's tree compiled; a build tree that the slot already has at the "build_kept" of its host stays in use. A run takes
 the first free slot (one whose checkout here is at SHA first), held with a flock on ARCHIVE/.lock (slot 1) or
 ARCHIVE/.lock-K. When every slot is taken it waits in line (ARCHIVE/.queue/) and says who
 holds each slot and since when; --no-wait refuses instead. The line takes the run with the least estimated work first:
@@ -61,7 +64,7 @@ shared-test's own: what is not its commit's there (a stopped run's checkout, a g
 run prepares it, each file named in HOST-prepare.log with the blob that keeps it; a tree on a branch is refused. A host
 that failed is on the report's first line. A host's cap is shared by the slots: the lanes each run's batches hold on it
 are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes the other runs hold
-there, whichever is more. On a host, the slots fetch into its clone one at a time.
+there, whichever is more.
 
 --accept (or --accept-into DIR) runs on this machine only and passes --accept to run-tests.py, which writes the
 selected tests' goldens in the slot's checkout and checks them; the files a batch changed there are copied into the
@@ -568,7 +571,13 @@ class Host:
         self.slot = k
         self.src = slot_path(self.cfg['src'], k) if not self.guest else ''
         self.dir = slot_path(self.cfg['dir'], k) if self.adb else ''
-        self.build = slot_path(self.cfg['build'].replace('{machine}', self.sub), k)
+        # {src}: the build folder lies in the slot's checkout, where ccache gives it what another slot's tree compiled. A
+        # tree that the slot has at "build_kept" already stays in use (KEPT here, by the host's own script elsewhere)
+        build, kept = self.cfg['build'].replace('{machine}', self.sub), self.cfg.get('build_kept', '').replace('{machine}', self.sub)
+        self.build = build.replace('{src}', self.src) if '{src}' in build else slot_path(build, k)
+        self.kept = slot_path(kept, k) if kept else ''
+        if self.kept and not self.ssh and os.path.isfile(os.path.join(self.kept, 'CMakeCache.txt')):
+            self.build = self.kept
 
     def view(self):
         return {'name': self.name, 'gpu': self.gpu, 'min_work': float(self.cfg.get('min_work', 0)),
@@ -806,6 +815,23 @@ OWN_TREE = '''own_tree() {
 }''' % shlex.quote(CLEAR_PY)
 
 
+def build_there(h):
+    """sh: B, the build folder of the host H: the one it has at "build_kept", else the configured one"""
+    q = shlex.quote
+    return f'B={q(h.build)} K={q(h.kept)}; [ -z "$K" ] || [ ! -f "$K/CMakeCache.txt" ] || B=$K; echo "@@BUILD $B"'
+
+
+def send(ssh, repo, sha, name, src):
+    """the commit SHA from this machine's clone SRC to the clone REPO of the machine SSH, straight there: it need not be on
+    GitHub. It stands there as refs/shared-test/NAME until the next one of that NAME, so that no names pile up. '' or why not"""
+    r = subprocess.run(['git', '-C', src, 'push', '-q', '%s:%s' % (ssh, repo), '+%s:refs/shared-test/%s' % (sha, name)],
+                       stdin=subprocess.DEVNULL, capture_output=True, text=True, env=dict(
+                           os.environ, LC_ALL='C', GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='/bin/false',
+                           GIT_SSH_COMMAND='ssh -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=30'))
+    return '' if r.returncode == 0 else 'git push of %s to %s:%s failed: %s' % (
+        sha[:10], ssh, repo, ' '.join(r.stderr.split())[-400:] or 'exit %d' % r.returncode)
+
+
 def prepare_script(h, sha, machine):
     q = shlex.quote
     if h.adb:
@@ -813,18 +839,15 @@ def prepare_script(h, sha, machine):
     if h.github:
         return github_script(h, 'prepare')
     args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
-    # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
+    # the slots of a host share its clone: its worktree add and prune run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
     return script(OWN_TREE + f'''
-R={q(h.repo)} S={q(h.src)} B={q(h.build)} SHA={sha} Q={q(quiet(h))}
+R={q(h.repo)} S={q(h.src)} SHA={sha} Q={q(quiet(h))}
+{build_there(h)}
 [ -d "$R/.git" ] || [ -f "$R/HEAD" ] || {{ echo "@@ERR no git repo at $R: clone xspe there first"; exit 1; }}
 G=$(git -C "$R" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $R"; exit 1; }}
 exec 9>>"$G/shared-test.lock"
 python3 -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX)' || {{ echo "@@ERR no flock on $G/shared-test.lock"; exit 1; }}
-if ! git -C "$R" cat-file -e "$SHA^{{commit}}" 2>/dev/null; then
-  echo "== git fetch origin $SHA"
-  $Q git -C "$R" fetch -q origin "$SHA" 9>&- || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
-fi
 if [ -e "$S/.git" ]; then
   own_tree "$S" "$SHA" $Q || {{ echo "@@ERR $why"; exit 1; }}
 else
@@ -835,8 +858,9 @@ fi
 exec 9>&-
 echo "== $(git -C "$S" log --oneline -1)"
 echo "== cmake -S $S -B $B {args}"
-$Q cmake -S "$S" -B "$B" {args} > "$B.configure.log" 2>&1 || {{ tail -15 "$B.configure.log"; echo "@@ERR cmake failed: $B.configure.log"; exit 1; }}
-tail -2 "$B.configure.log"
+mkdir -p "$B" || {{ echo "@@ERR no folder $B"; exit 1; }}
+$Q cmake -S "$S" -B "$B" {args} > "$B/configure.log" 2>&1 || {{ tail -15 "$B/configure.log"; echo "@@ERR cmake failed: $B/configure.log"; exit 1; }}
+tail -2 "$B/configure.log"
 echo @@NAMES
 $Q ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; print("\\n".join(t["name"] for t in json.load(sys.stdin)["tests"]))'
 ''')
@@ -848,7 +872,8 @@ def peek_script(h, sha):
     if h.guest:
         return 'echo @@NAMES\n' + script(' '.join(q(w) for w in (
             sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(4 if h.github else h.cfg.get('lanes', 1)))))
-    return script(f'''S={q(h.src)} B={q(h.build)}
+    return script(f'''S={q(h.src)}
+{build_there(h)}
 [ "$(git -C "$S" rev-parse HEAD 2>/dev/null)" = {sha} ] && [ -f "$B/CTestTestfile.cmake" ] || {{ echo @@NOTREADY; exit 0; }}
 echo @@NAMES
 ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; print("\\n".join(t["name"] for t in json.load(sys.stdin)["tests"]))'
@@ -893,13 +918,18 @@ def names_after(marker, text):
 
 def prepare(h, sha, machine, logdir):
     log = os.path.join(logdir, '%s-prepare.log' % h.name)
-    say('%s: fetching %s, configuring %s' % (h.name, sha[:10], h.build))
+    say('%s: %s%s, configuring %s' % (h.name, 'sending ' if h.ssh else '', sha[:10], h.build))
     t0 = time.time()
+    if h.ssh:
+        why = send(h.ssh, h.repo, sha, 'slot-%d' % h.slot, h.tree.repo)
+        if why:
+            raise HostError('%s: %s' % (h.name, why))
     rc, _ = h.sh(prepare_script(h, sha, machine), log=log, timeout=3600)
     text = open(log, errors='replace').read()
     if rc != 0:
         errs = re.findall(r'^@@ERR (.*)$', text, re.M)
         raise HostError('%s: prepare failed (%d): %s' % (h.name, rc, errs[-1] if errs else text.strip()[-400:]))
+    h.build = (re.findall(r'^@@BUILD (.*)$', text, re.M) or [h.build])[-1]
     names = names_after('@@NAMES', text)
     if not names:
         raise HostError('%s: its tree at %s registers no test (%s)' % (h.name, sha[:10], log))
@@ -953,7 +983,7 @@ def run_script(h, names, lanes, serial, label, timeout, accept=False):
         rt += ' --accept'
     if h.lock:
         kind = 'gpu-shared' if serial else 'build'
-        cmd = f'LOCK_LABEL={q(label)} {q(h.lock)} {kind} {rt} {tests}'
+        cmd = f'LOCK_LOCAL=1 LOCK_LABEL={q(label)} {q(h.lock)} {kind} {rt} {tests}'  # its results are read here: not on another machine
     else:
         cmd = f'{quiet(h)}{rt} -j {lanes} {tests}'
     return script(f'''cd {q(h.src)} || exit 97
@@ -1307,7 +1337,13 @@ class Run:
                     h.state = 'ready'
                     self.cond.notify_all()
             except HostError as e:
-                if not h.late:
+                if h.github and 'is not on github.com' in str(e):  # a commit that nobody pushed is no fault of a host
+                    with self.cond:
+                        h.state = 'unused'
+                        self.finished()
+                        self.cond.notify_all()
+                    say('%s: left out, %s is not on GitHub' % (h.name, self.sha[:10]))
+                elif not h.late:
                     self.drop(h, str(e))
                 return
         self.ready.wait()  # the queue is filled once the selection is resolved here
@@ -1334,10 +1370,19 @@ class Run:
                 if h.later > time.time():
                     lanes, why = 0, 'GitHub takes no request till ' + time.strftime('%H:%M:%S', time.localtime(h.later))
                 h.full = lanes < 1
+                turn = h.full and bool(h.lock)
+                if turn:
+                    lanes = h.cap or h.ncpu
                 if lanes >= 1:
                     with self.cond:
-                        batch = pick_batch(self.queue, h.name, lanes, [x.view() for x in self.live()],
-                                           self.a.timeout, self.a.min_batch, kinds)
+                        queue, views = self.queue, [x.view() for x in self.live()]
+                        if turn:
+                            # lock.sh has a line: what another host can run too is left to it, and what only this machine can
+                            # (the GPU's tests, a run on it alone) waits its turn in that line as everybody's work does, all of
+                            # it at once
+                            queue = [u for u in queue if all(capable(u, v, self.a.timeout) for v in views if v['name'] != h.name)]
+                            views = [h.view()]
+                        batch = pick_batch(queue, h.name, lanes, views, self.a.timeout, self.a.min_batch, kinds)
                         for u in batch:
                             self.queue.remove(u)
                         if batch:
@@ -1349,7 +1394,7 @@ class Run:
                             lanes = min(lanes, 4 * max(1, math.ceil(sum(u.weight * (4 if u.wide else 1) for u in batch) / 240)))
                         self.slots.hold(h.name, lanes)
             if not batch:
-                note = 'no room (%s)' % why if lanes < 1 else ''
+                note = 'no room (%s)' % why if h.full else ''
                 if note and note.split(' (')[0] != said:
                     say('%s: %s' % (h.name, note))
                 said = note.split(' (')[0]
@@ -1364,6 +1409,9 @@ class Run:
                     self.cond.wait(min(POLL, self.yield_after))
                 continue
             said = ''
+            if turn:
+                say('%s: %d tests that no other host can run wait their turn in lock.sh\'s line (%s)' % (
+                    h.name, sum(len(u.names) for u in batch), line))
             self.stalled = None
             try:
                 with self.tree_here if not h.ssh and not h.guest else contextlib.nullcontext():
@@ -3747,7 +3795,13 @@ def _cmd_build_locked(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_
         say('source synced to %s:%s (%d sent, %d deleted) in %.2fs' % (host_name, remote_src, sinfo['sent'],
                                                                        sinfo['deleted'], sync_s))
     else:
-        sync_s = 0.0
+        here = next((v.get('repo') for v in cfg['hosts'].values() if is_here(v)), '') or '.'
+        # a commit that this clone does not have may be in the other one, or its fetch below gets it
+        if subprocess.run(['git', '-C', here, 'cat-file', '-e', a.sha + '^{commit}'], capture_output=True).returncode == 0:
+            why = send(hcfg['ssh'], hcfg['repo'], a.sha, 'build', here)
+            if why:
+                raise HostError('%s: %s' % (host_name, why))
+        sync_s = time.time() - t_sync
 
     # Optional prebuilt x86-64 ctil push (uncompressed, skipped if identical size)
     remote_prebuilt = ''

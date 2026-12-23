@@ -206,6 +206,8 @@ check "shared-test: with no host of ours, a failure there is a failure" '[ $rc =
 : > "$T/gh.log"; touch "$T/limit"; out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone, its requests used up: it waits till they are back, then runs, with no error" \
     '[ $rc = 0 ] && has "GitHub takes no request till" "$out" && ! has "HOST ERROR" "$out" && [ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ]'
+touch "$T/private"; out=$($ST HEAD good 2>&1); rc=$?; rm "$T/private"
+check "shared-test: a commit that is not on GitHub leaves GitHub out, said, and is no error" '[ $rc = 0 ] && has "gh: left out, ${SHA:0:10} is not on GitHub" "$out" && has "$(printf "good\tpass\tws")" "$(tsv)"'
 touch "$T/dies"; sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?
 rm "$T/dies"; sed -i 's/ "most": 1,//' "$T/hosts.json"
 check "shared-test: when no host is left, the tests that no batch had yet are counted too" '[ $rc = 1 ] && has "3 tests, 3 notrun" "$out"'

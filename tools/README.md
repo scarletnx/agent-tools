@@ -153,16 +153,18 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `tools/ci/affected-tests.py` for `--range`, `ctest --show-only=json-v1` for the rest). A unit is a test, or a
   fixture's setup with every selected test that requires it (never split across machines; xspe's `GATE_FIXTURES` group
   nothing); its weight is the median of its tests' past seconds (the local trees' `CTestCostData.txt` and earlier
-  reports, scaled by each host's `speed`), else `--default-weight`. Each host fetches SHA into its own checkout
-  (`GIT_TERMINAL_PROMPT=0`), configures its own tree with its own caches, and lists the tests it registers there: a
+  reports, scaled by each host's `speed`), else `--default-weight`. SHA goes from this machine's clone to each host's by ssh
+  (`git push` to `refs/shared-test/slot-K`), so it need not be on GitHub; each host checks it out, configures its own tree with its own caches, and lists the tests it registers there: a
   unit runs only where all its tests are registered (AVX-512 tests are not, on a CPU without it), where its heaviest
   test stays under 0.8 x `--timeout` at that host's speed, and, with a `RUN_SERIAL` test (GPU, audio, a window), only
   on a host with `"gpu": true`. Then each host pulls: when it has room (its CPUs, at most `cap`, less the busy ones from
-  the 1-minute load and the processes running; here also `lock.sh line`: a free build slot and nobody waiting) it
+  the 1-minute load and the processes running; here `lock.sh line`: a free build slot and nobody waiting) it
   takes the heaviest unit it can run (a slower host leaves one that would outlast the queue and take it twice as long as
   elsewhere), then lighter ones of the same kind up to about one lane each, and runs them in one
   `tools/ci/run-tests.py --build B NAME...`: here under `lock.sh build` (`gpu-shared` for `RUN_SERIAL` units) with no
-  `-j`, elsewhere at the host's `nice`, `-j` its room, pinned with `taskset` when the host has a `pin`. A host that
+  `-j`, elsewhere at the host's `nice`, `-j` its room, pinned with `taskset` when the host has a `pin`. While others wait for a build slot here, this machine takes only what no
+  other host of the run can (the GPU's tests, a run on it alone), all at once, and waits its turn in `lock.sh`'s line; the
+  run keeps its slot meanwhile. A host that
   cannot be reached, cannot prepare, or fails two batches is reported and its units go back to the queue (three
   returns and a unit is reported not run). `--dry-run` prepares this machine's tree only, reads each other tree when it
   is already at SHA (else assumes it registers what this one does) and prints the units, weights and the expected
@@ -176,8 +178,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   waits in line (`ARCHIVE/.queue/`, first come first served), saying who holds each slot (pid, `LOCK_LABEL`, folder,
   commit, selection) and since when; `--no-wait` refuses instead. A host's `cap` is shared by the slots: each run
   keeps the lanes its batches hold on each host in `ARCHIVE/.slot-K.json`, and a host's room is its CPUs less the
-  busy ones or the lanes the other runs hold there, whichever is more; a host's slots fetch into its clone one at a
-  time. A slot's tree is the tool's own: what is not its commit's there (a stopped run's checkout, a golden, an edit)
+  busy ones or the lanes the other runs hold there, whichever is more. A slot's tree is the tool's own: what is not its commit's there (a stopped run's checkout, a golden, an edit)
   is thrown away as the next run prepares it, each file named in `HOST-prepare.log` with the blob that keeps its content; a
   tree on a branch is refused. A host that was lost is on the report's first line. A run whose hosts could all not prepare
   a slot takes another, once. `--accept` (or `--accept-into DIR`) runs on this machine only, passes `--accept` to `run-tests.py`, copies the
@@ -185,7 +186,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   folder; it must be at SHA) and puts the checkout back. SIGTERM (`timeout`, `kill`) stops a run as Ctrl-C does. The
   hosts file (`--hosts-file`, `SHARED_TEST_HOSTS`, else `$XDG_CONFIG_HOME/shared-test/hosts.json`) holds `archive`,
   `slots`, `cost_data` (globs) and each host's `ssh` (none for this machine), `repo`, `src`, `build` (`{machine}` is
-  `--machine`), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
+  `--machine`; with `{src}`, as in `{src}/build-{machine}`, it lies in the slot's checkout, where ccache gives it what another
+  slot's tree compiled; xspe's `.gitignore` has `build-*/`, and another name there would be cleared away), `build_kept` (where
+  build trees lay before: one that a slot has there stays in use), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
   `speed`, `nice`, `pin`, `gpu`, `mem_gb` and `lock`; `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
   and neither a test whose command names the kit nor `build --target kit` goes to a machine with less than twice that; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
   skipped, 1 one did not, 2 refused, 3 all passed but a host failed. A host with `adb` (an Android phone's own number, its
