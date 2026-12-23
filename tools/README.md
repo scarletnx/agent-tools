@@ -15,10 +15,6 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 
 ## Git and GitHub
 
-- `tools/patch-dates.py BASE BRANCH...` puts back each commit's last-change date after a rebase (a clean rebase keeps the
-  old committer date, a resolved conflict or an amend is a change); `--from OLD` gives someone else's rebased commits
-  their original committer and message back, and `--rebased-by "NAME <ADDRESS>"` adds that trailer to the commits whose
-  change differs. Gate test `tools/test-patch-dates.sh`.
 - `tools/gh.sh [--env] [GH ARGS...]` runs `gh` with the active desktop session's D-Bus keyring when `plasmashell` runs,
   or falls back to a plain-token config (`GH_CONFIG_DIR=~/.config/gh-plain`) when headless; `--env` prints shell exports.
 - `tools/ready-after-tests.sh PR TREE NAMES [--wait FILE PATTERN]... [--body FILE] [--repo OWNER/REPO]` waits for a
