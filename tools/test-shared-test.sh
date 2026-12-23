@@ -511,18 +511,31 @@ echo two > "$R/tests/golden/good2.txt"; echo new > "$R/tests/golden/good1.txt"; 
 git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm two; B=$(git -C "$R" rev-parse HEAD)
 H1="python3 -I $TOOLS/shared-test.py --hosts far --hosts-file $T/hosts1.json"
 $H1 $A good1 > /dev/null 2>&1
+gd() { git -C "$S5" rev-parse --absolute-git-dir; }
 half() { git -C "$S5" checkout -q -f --detach $A; echo new > "$S5/tests/golden/good1.txt"; echo "${1:-two}" > "$S5/tests/golden/good2.txt"
-         echo $B > "$(git -C "$S5" rev-parse --absolute-git-dir)/shared-test.to"; }
+         echo $B > "$(gd)/shared-test.to"; }
+clean() { [ -z "$(git -C "$S5" status --porcelain)" ] && [ "$(git -C "$S5" rev-parse HEAD)" = "$1" ]; }
+plog() { cat "$(ls -d "$T"/archive*/*/*/logs/far-prepare.log | xargs ls -t | head -1)"; } # the last run's prepare on far
 half; out=$($H1 $B good1 2>&1) rc=$?
-check "a checkout stopped halfway is finished: every file is one of the two commits'" '[ $rc = 0 ] && has "1 pass" "$out" && [ "$(git -C "$S5" rev-parse HEAD)" = $B ] && [ -z "$(git -C "$S5" status --porcelain)" ]'
-half mine; out=$($H1 $B good1 2>&1) rc=$?
-check "... one with a new file of somebody's is refused, and the file stays" '[ $rc != 0 ] && has "has changes" "$out" && [ "$(cat "$S5/tests/golden/good2.txt")" = mine ]'
-rm "$S5/tests/golden/good2.txt"; half; echo edit > "$S5/tests/golden/good1.txt"; out=$($H1 $B good1 2>&1) rc=$?
-check "... and one with an edit, too" '[ $rc != 0 ] && has "has changes" "$out" && [ "$(cat "$S5/tests/golden/good1.txt")" = edit ]'
-rm -f "$(git -C "$S5" rev-parse --absolute-git-dir)/shared-test.to"
+check "a checkout stopped halfway is finished: every file is one of the two commits'" '[ $rc = 0 ] && has "1 pass" "$out" && clean $B'
+# 2026-12-23, popola: stopped on the way to a commit with a new test, finished to one without it, then every commit that has
+# it was refused, by a file that no commit of the tree's had put there
+half; git -C "$S5" update-index -q --refresh; : > "$(gd)/index.lock"; touch -d '5 minutes ago' "$(gd)/index.lock"
+out=$($H1 $A good1 2>&1) rc=$?; log=$(plog)
+check "... to a commit without the stopped one's new file: that file goes, and so does the killed git's index.lock" '[ $rc = 0 ] && has "1 pass" "$out" && clean $A && [ ! -e "$S5/tests/golden/good2.txt" ] && [ ! -e "$(gd)/index.lock" ]'
+check "... named in the log, with where the run was going" 'has "2 files that are not of its commit (a run was stopped here on its way to ${B:0:10})" "$log" && has "?? tests/golden/good2.txt" "$log" && has " M tests/golden/good1.txt" "$log"'
+git -C "$S5" checkout -q -f --detach $A; echo mine > "$S5/tests/golden/good2.txt"; mkdir -p "$S5/left"; echo x > "$S5/left/over file.txt"
+echo edit > "$S5/tests/golden/good1.txt"; out=$($H1 $B good1 2>&1) rc=$?; log=$(plog)
+check "a file in the way, one that is not, and an edit: the slot's tree is made the commit's" '[ $rc = 0 ] && has "1 pass" "$out" && clean $B && [ "$(cat "$S5/tests/golden/good2.txt")" = two ] && [ ! -e "$S5/left/over file.txt" ]'
+blob() { git -C "$S5" cat-file -p "$(sed -n "s#^   .. $1 \([0-9a-f]*\)\$#\1#p" <<<"$log" | grep -xE '[0-9a-f]{40}')"; }
+check "... each is named in the log, and its blob keeps what was in it" '[ "$(blob tests/golden/good2.txt)" = mine ] && [ "$(blob tests/golden/good1.txt)" = edit ] && [ "$(blob "left/over file.txt")" = x ]'
+git -C "$S5" checkout -q -b somebodys; echo mine > "$S5/tests/golden/good1.txt"; out=$($H1 $A good1 2>&1) rc=$?
+check "a tree on a branch is somebody's: refused, nothing in it touched" '[ $rc != 0 ] && has "is on the branch somebodys" "$out" && [ "$(cat "$S5/tests/golden/good1.txt")" = mine ] && [ "$(git -C "$S5" symbolic-ref --short HEAD)" = somebodys ]'
+check "... and the report says it on its first line" 'grep -qE "^shared-test [0-9a-f]{12} \(slot 1\): .*; FAR DEAD: .*is on the branch somebodys" <<<"$out"'
 out=$(python3 -I $TOOLS/shared-test.py --hosts far --hosts-file "$T/hosts2.json" $B good1 2>&1) rc=$?
-check "a slot that no host could prepare: the run takes another, once, and says the host's error" '[ $rc = 3 ] && has "no host could prepare slot 1" "$out" && has "1 pass" "$out" && has "has changes" "$out"'
-git -C "$S5" checkout -q -f --detach $A
+check "a slot that no host could prepare: the run takes another, once, and says the host's error" '[ $rc = 3 ] && has "no host could prepare slot 1" "$out" && has "1 pass" "$out" && has "is on the branch somebodys" "$out"'
+check "... on the first line too, with the slot" 'grep -qE "^shared-test [0-9a-f]{12} \(slot 2\): 1 tests, 1 pass; .*; FAR DEAD in slot 1: " <<<"$out"'
+git -C "$S5" checkout -q -f --detach $A; git -C "$S5" branch -q -D somebodys
 
 # ---- LAN cache (HTTP/1.1 + CRSH v1), offload helpers & subcommand refusals
 out=$(python3 -I - "$TOOLS/shared-test.py" "$T" <<'PY' 2>&1

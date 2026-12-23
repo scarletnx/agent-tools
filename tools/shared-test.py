@@ -56,11 +56,12 @@ the past times of its tests (--default-weight for one never timed; -R counts the
 taken as 600 s), plus 600 s of build where no slot's checkout here is at the commit. A run that waited 20 minutes is
 passed by none that waited less. A run whose hosts all have no room for it, so that it holds no lanes for 2 minutes
 (the hosts file's "yield_after", seconds), gives its slot to the line and takes the next one that frees, before
-everybody else; so does, once, a run whose hosts could all not prepare their trees of the slot. A checkout that a stopped
-run left halfway between two commits is finished, one with anybody's edits refused. A host's cap is shared by the slots:
-the lanes each run's
-batches hold on it are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes
-the other runs hold there, whichever is more. On a host, the slots fetch into its clone one at a time.
+everybody else; so does, once, a run whose hosts could all not prepare their trees of the slot. A slot's tree is
+shared-test's own: what is not its commit's there (a stopped run's checkout, a golden, an edit) is thrown away as the next
+run prepares it, each file named in HOST-prepare.log with the blob that keeps it; a tree on a branch is refused. A host
+that failed is on the report's first line. A host's cap is shared by the slots: the lanes each run's batches hold on it
+are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes the other runs hold
+there, whichever is more. On a host, the slots fetch into its clone one at a time.
 
 --accept (or --accept-into DIR) runs on this machine only and passes --accept to run-tests.py, which writes the
 selected tests' goldens in the slot's checkout and checks them; the files a batch changed there are copied into the
@@ -755,28 +756,42 @@ def phone_script(h, verb, *more, label=''):
     return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
 
 
-# A checkout ended halfway (its run was stopped, the host went down) leaves files of two commits, and each later run was
-# refused there for "changes" (2026-12-22: a slot out of use on two hosts for hours). prepare writes the commit it goes
-# to in the worktree's git folder first; this looks at each file that is not that commit's: it must be HEAD's, or gone.
-# Exit 0: so it is, and a forced checkout loses nothing that no commit has. Else 1, with the files that are neither's.
-HALFWAY_PY = r'''
-import os, subprocess, sys, tempfile
-src, to = sys.argv[1:]
-def differs(commit):
-    "{path: M or D} of COMMIT's files that the folder has otherwise, and COMMIT's paths"
-    with tempfile.TemporaryDirectory() as d:
-        env = dict(os.environ, GIT_INDEX_FILE=os.path.join(d, "index"))
-        git = lambda *a: subprocess.run(["git", "-C", src, *a], env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        if git("read-tree", commit).returncode:
-            sys.exit("no commit " + commit)
-        git("update-index", "-q", "--refresh")
-        w = git("diff-files", "--name-status", "-z").stdout.decode(errors="surrogateescape").split("\0")[:-1]
-        return dict(zip(w[1::2], w[::2])), set(git("ls-files", "-z").stdout.decode(errors="surrogateescape").split("\0"))
-new, _ = differs(to)
-old, had = differs("HEAD")
-own = [p for p in new if new[p] != "D" and (p not in had or p in old)]
-print(" ".join(own[:5]))
-sys.exit(1 if own else 0)
+# A slot's tree is shared-test's alone, so what stands in its way there is nobody's work and goes: every file that is not
+# HEAD's. A checkout ended halfway (its run was stopped, the host went down) leaves files of the commit it went to. A
+# forced checkout to the next commit then took the changed ones back and left the new ones, in git's eyes nobody's, and
+# each later commit that has them was refused: on 2026-12-23 popola's slots 2 and 1 were out of use for 4 hours and for
+# half an hour, by a run stopped on its way to 3dd69612f2 and one to 06369297c2. So the new ones are removed here, and the
+# checkout is forced. Each file is named in the log with the blob that keeps its content (git cat-file -p BLOB in the clone,
+# till a git gc). An index.lock is a killed git's when it is a minute old; a younger one may be of a git that still ends.
+CLEAR_PY = r'''
+import os, subprocess, sys, time
+src, gitdir = sys.argv[1:]
+def git(*a):
+    r = subprocess.run(["git", "-C", src, *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if r.returncode:
+        sys.exit("git %s: %s" % (a[0], r.stderr.decode(errors="replace").strip()[-300:]))
+    return r.stdout
+lock = os.path.join(gitdir, "index.lock")
+while os.path.lexists(lock):
+    if time.time() - os.lstat(lock).st_mtime > 60:
+        os.unlink(lock)
+        print("== %s: the index.lock of a git that was killed is removed" % src)
+    else:
+        time.sleep(1)
+items = git("status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames").split(b"\0")[:-1]
+at = lambda e: os.path.join(os.fsencode(src), e[3:])
+if items:
+    try:
+        way = " (a run was stopped here on its way to %s)" % open(os.path.join(gitdir, "shared-test.to")).read().strip()[:10]
+    except OSError:
+        way = ""
+    print("== %s: thrown away, %d files that are not of its commit%s:" % (src, len(items), way))
+for e in items:
+    name, kind = os.fsdecode(e[3:]).encode(errors="backslashreplace").decode(), e[:2].decode()
+    blob = git("hash-object", "-w", "--no-filters", "--", at(e)).decode().strip() if os.path.isfile(at(e)) else "no file"
+    print("   %s %s %s" % (kind, name, blob))
+    if kind == "??" and not os.path.isdir(at(e)):
+        os.unlink(at(e))
 '''
 
 
@@ -799,15 +814,12 @@ if ! git -C "$R" cat-file -e "$SHA^{{commit}}" 2>/dev/null; then
   $Q git -C "$R" fetch -q origin "$SHA" 9>&- || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
 fi
 if [ -e "$S/.git" ]; then
-  W=$(git -C "$S" rev-parse --absolute-git-dir)/shared-test.to F=
-  d=$(git -C "$S" status --porcelain --untracked-files=no | head -5)
-  if [ -n "$d" ]; then
-    [ -s "$W" ] && o=$(python3 -c {q(HALFWAY_PY)} "$S" "$(cat "$W")") && F=-f || {{ echo "@@ERR $S has changes: $d"; exit 1; }}
-    echo "== $S stood halfway to $(cut -c1-10 "$W"), where a run was stopped: finished"
-  fi
-  echo "$SHA" > "$W"
-  $Q git -C "$S" checkout -q $F --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
-  rm -f "$W"
+  D=$(git -C "$S" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $S"; exit 1; }}
+  b=$(git -C "$S" symbolic-ref -q --short HEAD) && {{ echo "@@ERR $S is on the branch $b, so it is somebody's and no tree of shared-test: nothing in it is touched"; exit 1; }}
+  python3 -c {q(CLEAR_PY)} "$S" "$D" 9>&- || {{ echo "@@ERR $S could not be cleared of what is not its commit's"; exit 1; }}
+  echo "$SHA" > "$D/shared-test.to"
+  $Q git -C "$S" checkout -q -f --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
+  rm -f "$D/shared-test.to"
 else
   [ ! -e "$S" ] || {{ echo "@@ERR $S is there and is no git worktree"; exit 1; }}
   git -C "$R" worktree prune 9>&-
@@ -1221,6 +1233,7 @@ class Run:
         self.results = {}       # test -> (status, host, seconds, batch, output)
         self.there = {}         # test that failed on GitHub and runs again here -> (host, status, seconds, output)
         self.errors = []        # what went wrong with a host, said
+        self.lost = {}          # {host: (slot, why)} of those dropped, for the report's first line
         self.notrun = []        # units no host could run, with why
         self.cond = threading.Condition()
         self.nbatch = 0
@@ -1365,6 +1378,7 @@ class Run:
         with self.cond:
             h.state = 'dead'
             self.errors.append(why)
+            self.lost[h.name] = self.slots.k, why
             self.cond.notify_all()
         say('HOST ERROR %s; the other hosts take its share of the queue' % why)
 
@@ -1456,6 +1470,7 @@ class Run:
                 dead = err is not None or h.strikes >= HOST_STRIKES
                 if dead:
                     h.state = 'dead'
+                    self.lost[h.name] = self.slots.k, why
                 self.cond.notify_all()
                 say('HOST ERROR %s; %d units back to the queue%s' % (why, len(batch),
                                                                     ', host dropped' if dead else ''))
@@ -1619,6 +1634,11 @@ def report(run, path_txt, path_tsv, sha, started):
     lines = ['shared-test %s (slot %d): %d tests, %s; %.0f s' % (
         sha[:12], run.slots.k, len(res),
         ', '.join('%d %s' % (count[k], k) for k in sorted(count, key=lambda k: RANK.get(k, 9))), time.time() - started)]
+    for h in run.hosts:  # a lost host is first said here: the others took its work, and "all pass" hid it for hours
+        if h.name in run.lost:
+            k, why = run.lost[h.name]
+            why = re.sub(r'^%s(: | )(prepare failed \(\d+\): )?' % re.escape(h.name), '', why).split('\n')[0]
+            lines[0] += '; %s %s: %s' % (h.name.upper(), 'DEAD' if h.state == 'dead' else 'DEAD in slot %d' % k, why[:160])
     if run.stop and waiting:
         lines.append('  stopped: %d tests more had not begun' % len(waiting))
     for h in run.hosts:
