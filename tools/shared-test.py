@@ -756,13 +756,14 @@ def phone_script(h, verb, *more, label=''):
     return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
 
 
-# A slot's tree is shared-test's alone, so what stands in its way there is nobody's work and goes: every file that is not
-# HEAD's. A checkout ended halfway (its run was stopped, the host went down) leaves files of the commit it went to. A
-# forced checkout to the next commit then took the changed ones back and left the new ones, in git's eyes nobody's, and
-# each later commit that has them was refused: on 2026-12-23 popola's slots 2 and 1 were out of use for 4 hours and for
-# half an hour, by a run stopped on its way to 3dd69612f2 and one to 06369297c2. So the new ones are removed here, and the
-# checkout is forced. Each file is named in the log with the blob that keeps its content (git cat-file -p BLOB in the clone,
-# till a git gc). An index.lock is a killed git's when it is a minute old; a younger one may be of a git that still ends.
+# A tree of shared-test's own (a slot's, and build --sha's) holds nobody's work, so what stands in its way there goes: every
+# file that is not HEAD's. A checkout ended halfway (its run was stopped, the host went down) leaves files of the commit it
+# went to. A forced checkout to the next commit then took the changed ones back and left the new ones, in git's eyes
+# nobody's, and each later commit that has them was refused: on 2026-12-23 popola's slots 2 and 1 were out of use for 4
+# hours and for half an hour, by a run stopped on its way to 3dd69612f2 and one to 06369297c2. So the new ones are removed
+# here, and the checkout is forced. Each file is named in the log with the blob that keeps its content (git cat-file -p BLOB
+# in the clone, till a git gc). An index.lock is a killed git's when it is a minute old; a younger one may be of a git that
+# still ends.
 CLEAR_PY = r'''
 import os, subprocess, sys, time
 src, gitdir = sys.argv[1:]
@@ -793,6 +794,16 @@ for e in items:
     if kind == "??" and not os.path.isdir(at(e)):
         os.unlink(at(e))
 '''
+# sh: own_tree TREE SHA [NICE...] makes a tree of shared-test's own SHA's; else 1, with the reason in why
+OWN_TREE = '''own_tree() {
+  T=$1 C=$2; shift 2
+  D=$(git -C "$T" rev-parse --absolute-git-dir) || { why="git rev-parse failed in $T"; return 1; }
+  b=$(git -C "$T" symbolic-ref -q --short HEAD) && { why="$T is on the branch $b, so it is somebody's and no tree of shared-test: nothing in it is touched"; return 1; }
+  python3 -c %s "$T" "$D" 9>&- || { why="$T could not be cleared of what is not its commit's"; return 1; }
+  echo "$C" > "$D/shared-test.to"
+  "$@" git -C "$T" checkout -q -f --detach "$C" 9>&- || { why="git checkout $C failed in $T"; return 1; }
+  rm -f "$D/shared-test.to"
+}''' % shlex.quote(CLEAR_PY)
 
 
 def prepare_script(h, sha, machine):
@@ -804,7 +815,8 @@ def prepare_script(h, sha, machine):
     args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
     # the slots of a host share its clone: its fetch and worktree add run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
-    return script(f'''R={q(h.repo)} S={q(h.src)} B={q(h.build)} SHA={sha} Q={q(quiet(h))}
+    return script(OWN_TREE + f'''
+R={q(h.repo)} S={q(h.src)} B={q(h.build)} SHA={sha} Q={q(quiet(h))}
 [ -d "$R/.git" ] || [ -f "$R/HEAD" ] || {{ echo "@@ERR no git repo at $R: clone xspe there first"; exit 1; }}
 G=$(git -C "$R" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $R"; exit 1; }}
 exec 9>>"$G/shared-test.lock"
@@ -814,12 +826,7 @@ if ! git -C "$R" cat-file -e "$SHA^{{commit}}" 2>/dev/null; then
   $Q git -C "$R" fetch -q origin "$SHA" 9>&- || {{ echo "@@ERR git fetch origin $SHA failed in $R (is it pushed?)"; exit 1; }}
 fi
 if [ -e "$S/.git" ]; then
-  D=$(git -C "$S" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $S"; exit 1; }}
-  b=$(git -C "$S" symbolic-ref -q --short HEAD) && {{ echo "@@ERR $S is on the branch $b, so it is somebody's and no tree of shared-test: nothing in it is touched"; exit 1; }}
-  python3 -c {q(CLEAR_PY)} "$S" "$D" 9>&- || {{ echo "@@ERR $S could not be cleared of what is not its commit's"; exit 1; }}
-  echo "$SHA" > "$D/shared-test.to"
-  $Q git -C "$S" checkout -q -f --detach "$SHA" 9>&- || {{ echo "@@ERR git checkout $SHA failed in $S"; exit 1; }}
-  rm -f "$D/shared-test.to"
+  own_tree "$S" "$SHA" $Q || {{ echo "@@ERR $why"; exit 1; }}
 else
   [ ! -e "$S" ] || {{ echo "@@ERR $S is there and is no git worktree"; exit 1; }}
   git -C "$R" worktree prune 9>&-
@@ -3815,9 +3822,10 @@ def _cmd_build_locked(a, cfg, host_name, hcfg, probe, src_dir, work_dir, remote_
             ]
             if a.sha:
                 lines += [
+                    OWN_TREE,
                     'R=%s SHA=%s' % (q(hcfg['repo']), q(a.sha)),
                     'if ! git -C "$R" cat-file -e "$SHA^{commit}" 2>/dev/null; then git -C "$R" fetch -q origin "$SHA" 9>&-; fi',
-                    'if [ -e "$SRC/.git" ]; then git -C "$SRC" checkout -q --detach "$SHA" 9>&-; '
+                    'if [ -e "$SRC/.git" ]; then own_tree "$SRC" "$SHA" || { echo "shared-test: $why: nothing is built" >&2; exit 1; }; '
                     'else rm -rf "$SRC" && git -C "$R" worktree prune 9>&- && git -C "$R" worktree add -q --detach "$SRC" "$SHA" 9>&-; fi',
                     '[ "$(git -C "$SRC" rev-parse HEAD)" = "$(git -C "$R" rev-parse -q --verify "$SHA^{commit}")" ] || '
                     '{ echo "shared-test: $SRC is not at $SHA after the checkout: nothing is built" >&2; exit 1; }',
