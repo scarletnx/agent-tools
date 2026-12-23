@@ -129,7 +129,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   stopped too, here and by a requeue, a rerun or a preemption. What a run leaves running when it ends by itself is named
   in its output and may stay; the next `measure` or `gpu-measure` stops it as it gets the machine, and says so, but for
   one with a terminal, which it only names. A process that a run did not start is never touched; a server meant to stay
-  through measurements starts with `env -u LOCK_RUN_MARK`. `lock.py`'s Python engine (FreeBSD, macOS, Windows) has no
+  through measurements starts with `env -u LOCK_RUN_MARK`. A `device` or `device-shared` run gives no mark: the adb server
+  that it may start is everybody's. `lock.py`'s Python engine (FreeBSD, macOS, Windows) has no
   mark yet. `LOCK_PRIORITY` (urgent, high, medium, low) orders who waits;
   `lock.sh status`, `line` and `watch` show who holds and waits, every time to the second, and under a holder whether
   its command runs yet ("its command runs since 17:40:41 (2 min), pid N"). The locks are flock on files under `CLAUDE_LOCK_DIR`
