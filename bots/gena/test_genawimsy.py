@@ -184,7 +184,8 @@ class Handshake(WithGena):
             f'{aw.HOURGLASS} working on it, {aw.QUESTION} unclear',
             f'Discord reaches you through a listener: at the start, run `python3 {HERE / "genawimsy.py"} --listen` in '
             'the background (run_command, WaitMsBeforeAsync 500). It ends with what came, a line each (a text cut short '
-            'is whole in discord_read), which wakes you; answer, then run it again (what comes meanwhile waits). '
+            'is whole in discord_read), which wakes you; give a short answer, run it again, then do the work, and '
+            'answer again when it is done (what comes meanwhile waits). '
             "Without it, discord_wait hears a channel. The owner's DMs with GenaWimsy are the channel of a draft's link.",
         ):
             self.assertIn(expected, said)
@@ -490,6 +491,104 @@ class Monitors(WithGena):
         content = self.answer('discord_read', channel=GENERAL)['result']['content']
         self.assertEqual(len(content), 1)  # one waits: nothing to say
 
+    def written(self, author=OWNER, reply='direct, up to 3', kind='message', **more):
+        """a message to Gena, pushed as the gateway's: its id"""
+        number = self.fake.say(GENERAL, author, 'how far are you?')
+        meta = {'kind': kind, 'author': 'Ann', 'author_id': author, 'channel': GENERAL, 'message_id': number}
+        self.server.push('how far are you?', meta | {'reply': reply} | more)
+        return number
+
+    def news(self, name='discord_allowed', **args):
+        content = self.answer(name, **args)['result']['content']
+        return [each['text'] for each in content[1:] if 'no listener of yours' not in each['text']]
+
+    def test_a_message_says_that_it_waits_and_gives_the_whole_call_that_answers_it(self):
+        lines = self.monitor()
+        number = self.written()
+        self.assertEqual(
+            lines.readline(), f'message: Ann ({OWNER}) in channel {GENERAL}, message {number}: "how far are you?"\n'
+        )
+        said = lines.readline()
+        self.assertTrue(said.startswith(aw.ANSWER_MARK + 'they wait for an answer (direct, up to 3). Now, in a sentence'))
+        call = f'{{"channel": "{GENERAL}", "reply_to": "{number}", "direct": true, "text": "..."}}'
+        self.assertIn(f'discord_post {call}', said)
+        self.assertIn(f'discord_react {{"channel": "{GENERAL}", "message": "{number}", "emoji": ', said)
+        self.assertEqual(lines.readline(), '')
+        # what needs no answer says nothing of one
+        for kind in ('notice', 'reaction', 'draft', 'dm'):
+            lines = self.monitor()
+            self.server.push('it', {'kind': kind, 'channel': GENERAL, 'message_id': number})
+            self.assertEqual((lines.readline(), lines.readline()), (f'{kind}: it\n', ''))
+
+    def test_a_draft_only_answer_is_not_waited_on_and_an_agents_message_may_end_with_a_reaction(self):
+        meta = {'kind': 'message', 'channel': '1', 'message_id': '2'}
+        for reply in ('draft only: let through', 'direct from 10:00 UTC (interval 30 min: x)', 'unknown: x', None):
+            said = aw.answer_hint(meta | {'reply': reply})
+            self.assertIn('{"channel": "1", "reply_to": "2", "wait": 0, "text": "..."}', said)
+            self.assertNotIn('direct": true', said)
+        self.assertIn('{"channel": "1", "reply_to": "2", "text": "..."}', aw.answer_hint(meta, home=False))
+        self.assertIn('"direct": true', aw.answer_hint(meta | {'reply': 'direct now (interval 30 min: x)'}))
+        said = aw.answer_hint(meta | {'reply': 'direct, no limit', 'trust': 'agent'})
+        self.assertIn('another agent wrote this to you. When it asks for something, answer', said)
+        self.assertIn('Else one reaction ends it', said)
+
+    def test_each_result_names_what_is_not_answered_until_it_is_and_only_that(self):
+        self.assertEqual(self.news(), [])
+        first, second = self.written(), self.written(FRIEND)
+        said = (
+            f'GenaWimsy news: not answered yet: {first} (Ann, channel {GENERAL}), {second} (Ann, channel {GENERAL}). A '
+            'short discord_post with its reply_to, or one discord_react on it, is enough'
+        )
+        self.assertEqual(self.news(), [said])
+        self.assertEqual(self.news(), [said])
+        self.assertTrue(self.answer('discord_react', channel=GENERAL, message=first, emoji='x')['result']['isError'])
+        self.assertEqual(self.news(), [said])  # a refused call answers nothing
+        got = self.news('discord_react', channel=GENERAL, message=first, emoji=aw.THUMBS)
+        self.assertEqual(len(got), 1)
+        self.assertNotIn(first, got[0])
+        self.assertIn(second, got[0])
+        self.assertEqual(self.news('discord_post', channel=GENERAL, text='on it', reply_to=second, wait=0), [])
+        self.written()
+        self.assertEqual(self.news('discord_post', channel=HELP, text='elsewhere', wait=0)[0][:36], said[:36])
+        self.assertEqual(self.news('discord_post', channel=GENERAL, text='to all of you', wait=0), [])
+
+    def test_a_read_message_that_waits_says_so_and_an_answered_one_does_not(self):
+        first, second = self.written(), self.written(FRIEND)
+        self.news('discord_react', channel=GENERAL, message=first, emoji=aw.THUMBS)
+        items = {item['id']: item for item in self.tool('discord_read', channel=GENERAL)['messages']}
+        self.assertNotIn('awaits', items[first])
+        self.assertTrue(items[second]['awaits'].startswith('they wait for an answer'))
+
+    def test_the_end_of_a_turn_asks_once_for_what_is_owed_and_for_the_words_after_a_seen(self):
+        seen, silent = self.written(), self.written(FRIEND)
+        self.assertEqual(len(self.news('discord_react', channel=GENERAL, message=seen, emoji=aw.EYES)), 1)
+        self.assertNotIn(seen, self.news()[0])  # it has its sign: no more is said while the work goes on
+        ask = {'hookEventName': 'Stop', 'fullyIdle': True, 'terminationReason': 'NO_TOOL_CALL'}
+        environ = {'XDG_RUNTIME_DIR': str(self.relay.path.parent.parent)}
+
+        def stop(**more):
+            return aw.hook_answer(aw.GENA, ask | more, environ=environ, parent=os.getpid(), timeout=2.0)
+
+        self.assertEqual(stop(continuationActive=True), {})
+        self.relay.backlog.clear()
+        self.assertNotIn('people on Discord', stop(fullyIdle=False).get('reason', ''))
+        said = stop()
+        self.assertEqual(said['decision'], 'continue')
+        self.assertIn(f'{seen} (Ann, channel {GENERAL}): you showed that you saw it, and have not said how', said['reason'])
+        self.assertIn(f'{silent} (Ann, channel {GENERAL}): not answered', said['reason'])
+        self.assertIn('Then start the listener again in the background', said['reason'])
+        self.assertNotIn('people on Discord', stop().get('reason', ''))  # once for each
+
+    def test_a_message_waits_a_day_at_most_and_twenty_do(self):
+        now = [0.0]
+        waits = aw.Awaited(lambda: now[0])
+        for number in range(25):
+            waits.add({'kind': 'message', 'message_id': str(number), 'channel': '1'}, 'hint')
+        self.assertEqual(len(waits.items), aw.MOST_NEWS)
+        now[0] = aw.AWAITED_FOR + 1.0
+        self.assertIsNone(waits.line())
+        self.assertEqual((waits.items, waits.at_the_end()), ({}, []))
+
     def test_past_twenty_the_oldest_that_wait_go_and_the_next_monitor_is_told_how_many(self):
         for number in range(1, 24):
             self.server.push(f'n{number}', {'kind': 'notice'})
@@ -586,6 +685,22 @@ class Monitors(WithGena):
         self.assertIn(f'draft: The owner approved draft {async_id}: posted as ', line)
         self.assertEqual(listener.readline(), '')
         self.assertEqual(self.relay.peers, [])
+
+
+class AogoInAgy(unittest.TestCase):
+    """aogo/aogowimsy_agy.py: Aogo's bot with Gena's client side"""
+
+    def test_it_is_aogo_for_agy_and_only_the_clients_that_wake_on_an_end_are_told_what_waits(self):
+        import aogowimsy_agy
+
+        agy = aogowimsy_agy.AOGO_AGY
+        self.assertEqual((agy.title, agy.env, agy.prefix), (aw.AOGO.title, aw.AOGO.env, aw.AOGO.prefix))
+        self.assertEqual((agy.claude, agy.once, agy.client, agy.status_source), (False, True, 'agy', 'agy'))
+        self.assertTrue((HERE.parent / agy.program).is_file())
+        first = 'Answer somebody on Discord, or write there.'
+        for identity, told in ((agy, True), (aw.GENA, True), (aw.AOGO, False), (aw.XUJI, False)):
+            self.assertEqual(aw.tool_list(identity)[0]['description'].startswith(first), told, identity.title)
+        self.assertIn('1. a short answer to each message above, now; 2. this listener again', aw.next_steps('x', True))
 
 
 class HooksAndPeek(unittest.TestCase):
@@ -835,7 +950,7 @@ class Listener(unittest.TestCase):
             self.out.getvalue().splitlines(),
             [
                 'message: one',
-                f'GenaWimsy: once you have answered, start this listener again: {aw.listen_command(aw.GENA)}',
+                f'GenaWimsy: start this listener again, in the background: {aw.listen_command(aw.GENA)}',
             ],
         )
 
@@ -893,7 +1008,7 @@ class Stdio(unittest.TestCase):
         self.assertEqual(proc.wait(5), 0)
         lines = proc.stdout.read().decode().splitlines()
         self.assertEqual(lines[0], 'message: DraVee (1) in channel 2, message 3: "oi Gena"')
-        self.assertTrue(lines[1].startswith('GenaWimsy: once you have answered, start this listener again: python3 '))
+        self.assertTrue(lines[1].startswith('GenaWimsy: start this listener again, in the background: python3 '))
         self.assertEqual(proc.stderr.read(), b'')
 
     def test_peek_and_hook_subprocesses_against_live_relay(self):
