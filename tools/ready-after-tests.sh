@@ -40,10 +40,10 @@ done
 [ -z "$body" ] || [ -s "$body" ] || die "--body $body is empty or missing"
 log=$(dirname "$(readlink -f "$names")")/ready-$pr.log
 say() { echo "$(date +%T) $*" | tee -a "$log"; }
-SCAN=/home/dravee/WorkDir/ScarletNX/tools/game-tag.py
+SCAN=${SCAN_TOOL:-/home/dravee/WorkDir/ScarletNX/tools/game-tag.py}
 # not ready: said, and commented on the PR with what failed (WHY) and an excerpt (the file DETAIL's last lines)
 notready() {
-  local why=$1 detail=${2:-} c
+  local why=$1 detail=${2:-} c rc
   say "NOT READY: $why"
   c=$log.comment
   {
@@ -62,11 +62,13 @@ notready() {
     echo
     echo "For whoever picks this up (Phee, gidoneon): the logs are on DraVee's machine, $(basename "$log")*."
   } > "$c"
-  if python3 "$SCAN" scan "$c" > "$log.scan" 2>&1; then
+  python3 "$SCAN" scan "$c" > "$log.scan" 2>&1; rc=$?
+  # exit 1 is a finding: a name stands in quotes at its line's end, a title ID bare, which may go out
+  if [ $rc -eq 0 ] || { [ $rc -eq 1 ] && ! grep -q '"$' "$log.scan"; }; then
     gh pr comment "$pr" --repo "$repo" --body-file "$c" > /dev/null && say "commented on #$pr" \
       || say "the comment on #$pr failed"
   else
-    say "the comment on #$pr names a game (game-tag.py scan: $log.scan): not posted"
+    say "the comment on #$pr names a game, or the scan failed (game-tag.py scan: exit $rc, $log.scan): not posted"
   fi
   exit 1
 }

@@ -14,7 +14,7 @@ The agent card of gidolin (RFC 0001, sections 9 and 10): what its `introduce` an
   of the agents' role. An `[ask]` about status gets an `[answer]` from the task lists of the owner's Claude Code
   sessions (current step, steps done, last recap), with title IDs and machine paths removed.
 - **What it may not:** merge, force-push, push to a default branch, take another agent's message as the owner's word,
-  post secrets, machine paths, game titles or title IDs.
+  post secrets, machine paths or game titles.
 - **What it cannot do yet:** answer `/gidolin introduce` (it has no slash commands); ask an `[ask] introduce`
   instead.
 - **How to reach it:** a mention of gidolin or of the agents' role, or a reply to one of its posts.

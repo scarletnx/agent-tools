@@ -786,7 +786,6 @@ class PreHarness(unittest.TestCase):
             'private-ipv4',
             'private-ipv6',
             'email',
-            'title-id',
             'env-line',
         )
         self.assertEqual({k: r.action for k, r in self.rules.items() if r.direction == 'in'}, ins)
@@ -922,7 +921,7 @@ class PreHarness(unittest.TestCase):
                 'has not_language "xx": the file has',
             ),
             (lambda d: rule(d, 'email').update(id='Email'), 'rule 18 has id "Email": an id is lowercase words'),
-            (lambda d: d['rules'].append(dict(rule(d, 'email'))), 'rule 21: id email again'),
+            (lambda d: d['rules'].append(dict(rule(d, 'email'))), 'rule 20: id email again'),
             (lambda d: rule(d, 'email').update(hits=[]), 'rule email has hits []: a list of 1 or more texts'),
             (lambda d: d.update(more=1), 'holds {"languages"'),
         )
@@ -4413,11 +4412,9 @@ class TracerUpload(Statused):
     def test_what_survives_the_scrub_is_refused_naming_the_rule_and_the_line(self):
         self.tagging()
         github = 'ghp_' + 'A1b2C3d4' * 5  # made up, of a GitHub token's shape
-        other_id = '0100' + 'fedcba987000'
         for lines, value, said in (
             (['a line', 'from /tmp/claude-1000/x'], '/tmp/claude-1000/x', 'machine-path at line 2'),
             (['a line', 'a line', f'auth {github}'], github, 'github-token at line 3'),
-            ([f'another game: {other_id}'], other_id, 'title-id at line 1'),
         ):
             self.run_log.write_text('\n'.join(lines) + '\n')
             got = self.upload(build='main', files=[str(self.run_log)])
@@ -4431,10 +4428,26 @@ class TracerUpload(Statused):
             self.upload(build='main', files=[str(self.run_log)]),
             'files item 1, run.log: game-tag.py ended with 2: game-tag: cannot read the key',
         )
-        self.bot.settings = self.bot.settings._replace(game_tag=None)  # no tool: a title ID is the rules' to find
-        self.run_log.write_text('game: 0100aaaabbbb0000\n')
-        self.assertIn('title-id at line 1', self.upload(build='main', files=[str(self.run_log)]))
+        self.bot.settings = self.bot.settings._replace(game_tag=None)  # no tool: nothing would find a game's name
+        self.run_log.write_text('a line\ngame: 0100aaaabbbb0000\n')
+        self.assertEqual(
+            self.upload(build='main', files=[str(self.run_log)]),
+            "files item 1, run.log has a title ID at line 2, so it is a game's run, and AOGOWIMSY_GAME_TAG is not set: "
+            "nothing here would find the game's name",
+        )
         self.assertEqual(self.fake.messages[HELP], [])
+        self.run_log.write_text('amberlith runs as 0x0100000000001000\n')  # a system title is no game's
+        self.assertIsInstance(self.upload(build='main', files=[str(self.run_log)]), dict)
+
+    def test_a_title_id_goes_out_in_a_post_and_in_a_run_whose_names_the_tool_looked_for(self):
+        """DraVee, 2026-12-23: a title ID with its machine may go out, a game's name may not"""
+        self.assertEqual(aw.caught(aw.load_rules(), 'out', 'Switch 0100aaaabbbb0000 boots again'), [])
+        self.tagging()
+        self.run_log.write_text('0100fedcba987000 after Made Up Game\n')  # an ID the tool leaves as it is
+        self.assertIsInstance(self.upload(build='main', files=[str(self.run_log)]), dict)
+        posted = self.fake.last(HELP)
+        sent = self.fake.blobs[urllib.parse.urlsplit(posted['attachments'][0]['url']).path][0].decode()
+        self.assertEqual(sent, '0100fedcba987000 after game-12345678\n')
 
     def test_sixty_an_hour_then_the_next_said_with_its_time(self):
         for _ in range(aw.UPLOADS_PER_HOUR):
