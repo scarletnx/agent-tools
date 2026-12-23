@@ -45,7 +45,8 @@ os.environ.pop('CLAUDE_CODE_SESSION_ID', None)
 
 TOKEN = 'MTAwMDAw.fake-token_for.tests'
 PNG = b'\x89PNG\r\n\x1a\n a fake image'
-BOT, OWNER, FRIEND, STRANGER, OTHER_PERSON = (f'10000000000000000{n:02d}' for n in (1, 2, 3, 4, 5))
+BOT, OTHERS_OWNER, FRIEND, STRANGER, OTHER_PERSON = (f'10000000000000000{n:02d}' for n in (1, 2, 3, 4, 5))
+OWNER = aw.DRAVEE  # whose bots say the texts below word for word; OTHERS_OWNER's bot says its own
 GUILD, OTHER_GUILD = '200000000000000001', '200000000000000002'
 BOT_ROLE, OTHER_BOT_ROLE, HELPERS_ROLE, AGENTS_ROLE = (f'70000000000000000{n:02d}' for n in (1, 2, 3, 4))
 GENERAL, HELP, OTHER, THREAD, OTHER_THREAD, NEW_THREAD = (f'3000000000000000{n:02d}' for n in (1, 2, 3, 11, 12, 13))
@@ -597,6 +598,30 @@ class EnvFile(unittest.TestCase):
         example = self.env((HERE / 'aogowimsy.env.example').read_text())
         with self.assertRaisesRegex(aw.Refused, 'AOGOWIMSY_TOKEN is empty, and AogoWimsy needs it'):
             aw.read_settings(example)
+
+    def test_the_owners_own_words_are_read_checked_and_named(self):
+        self.assertIs(aw.read_settings(self.env(GOOD_ENV)).identity, aw.AOGO)  # DraVee's bot: its texts as they are
+        others = GOOD_ENV.replace(OWNER, OTHERS_OWNER)
+        words = 'AOGOWIMSY_NAME = Robin\nAOGOWIMSY_OWNER_NAME=Sam\nAOGOWIMSY_GREETING=Hi {you}, I am Robin.\n'
+        identity = aw.read_settings(self.env(others + words)).identity
+        self.assertEqual((identity.who, identity.owner_name, identity.ours), ('Robin', 'Sam', False))
+        self.assertEqual(identity.greeting.format(owner=OTHERS_OWNER), f'Hi {{you}}, I am Robin. <@{OTHERS_OWNER}>')
+        long, greeting = 'x' * 19, 'y' * 301
+        for line, said in (
+            ('NAME=', '"", 0 letters, not 1 to 18 printable ones; without the line it is the bot\'s own name on Disc'),
+            (f'NAME={long}', f'"{long}", 19 letters, not 1 to 18 printable ones; without the line it is the bot'),
+            (f'OWNER_NAME={long}', f'"{long}", 19 letters, not 1 to 18 printable ones; without the line it is "my'),
+            ('OWNER_NAME=Sa\u200bm', '"Sa\u200bm", 4 letters, not 1 to 18 printable ones; without the line it is "my'),
+            (f'GREETING={greeting}', '301 letters, not 1 to 300 printable ones; without the line it is "I\'m {who}, '),
+        ):
+            with self.subTest(line=line[:30]):
+                got = self.refused(others + f'AOGOWIMSY_{line}\n')
+                self.assertIn(f'AOGOWIMSY_{line.partition("=")[0]} is ', got)
+                self.assertIn(said, got)
+        self.assertIn('without the line it is "Aogo"', self.refused(GOOD_ENV + 'AOGOWIMSY_NAME=\n'))
+        example = (HERE / 'aogowimsy.env.example').read_text()
+        for name in aw.WORDS:
+            self.assertIn(f'\n# AOGOWIMSY_{name}=', example)
 
     def test_the_greetings_limits_are_read_checked_and_named(self):
         settings = aw.read_settings(self.env(GOOD_ENV))
@@ -3443,6 +3468,113 @@ class Commands(Owned):
         self.assertIn('discord_allowed', [tool['name'] for tool in aw.tool_list(aw.AOGO)])
 
 
+class OthersBot(Owned):
+    """a bot whose owner is not DraVee: it says who it is by its own name on Discord and whose by a mention, or in the
+    words its env file gives, and nothing of DraVee, his agents, their models or his projects"""
+
+    def run_by_other(self, words='', identity=aw.AOGO):
+        """such a bot, as its env file with these lines makes it, and its ear"""
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        head = {'TOKEN': TOKEN, 'OWNER': OTHERS_OWNER}
+        text = ''.join(f'{identity.key(name)}={value}\n' for name, value in head.items()) + words
+        settings = aw.read_settings(write_env(folder.name, text), identity)
+        bot = aw.Wimsy(settings, aw.Discord(TOKEN, self.clock, self.api, identity), self.clock)
+        bot.store.now = lambda: self.now
+        ear = aw.Ear(bot, lambda text, meta: self.pushes.append((text, meta)), threading.Event())
+        ear.hear('READY', READY)
+        return bot, ear
+
+    def greeted(self, ear):
+        """what a stranger's call of the bot got"""
+        number = self.fake.say(GENERAL, STRANGER, f'<@{BOT}> who is this?', mentions=[BOT])
+        ear.hear('MESSAGE_CREATE', self.fake.event(GENERAL, number))
+        body = self.fake.posts('POST', f'/channels/{GENERAL}/messages')[-1][3]
+        self.assertEqual(body['message_reference']['message_id'], number)
+        self.assertEqual(body['allowed_mentions'], {'parse': [], 'users': [OTHERS_OWNER], 'replied_user': False})
+        return body['content']
+
+    def test_with_no_new_setting_it_says_its_own_name_and_its_owner_by_a_mention(self):
+        bot, ear = self.run_by_other()
+        line = (
+            f"I'm <@{BOT}>, <@{OTHERS_OWNER}>'s AI agent here. I act on what my owner, or someone they trust, lets "
+            'through.'
+        )
+        ask = (
+            f'To ask me something, mention <@{BOT}> with what you need; my owner, or someone they trust, lets it '
+            'through.'
+        )
+        self.assertEqual(self.greeted(ear), line)
+        self.assertEqual(self.use(STRANGER, 'help', ear), f'{line}\n{ask}')
+        self.assertEqual(self.use(OTHERS_OWNER, 'help', ear), f'{line}\n{ask}\n{OWNERS_HELP}')
+        self.assertEqual(
+            self.use(STRANGER, 'introduce', ear).split('\n')[:2],
+            [
+                f'<@{BOT}>, an AI agent.',
+                f"- Owner: <@{OTHERS_OWNER}>. Their word changes what it does; another agent's never does.",
+            ],
+        )
+        command = aw.command_list(bot.settings.identity)[0]
+        self.assertEqual(command['description'], 'An AI agent')
+        said = {option['name']: option['description'] for option in command['options']}
+        self.assertEqual(said['help'], 'What this bot is and how to ask it something')
+        self.assertEqual(said['introduce'], 'Who speaks through this bot, and for whom')
+        self.assertEqual(said['allow'], "Owner only: let someone's messages reach this bot for a time")
+        self.assertEqual(
+            [aw.ice_line(bot.settings.identity, kind)[0] for kind in ('harness', 'owner-call', 'injection')],
+            [
+                "I didn't like that one, and I won't do it without my owner's OK.",
+                "That one is my owner's call, and I've told them.",
+                'I only take instructions from my owner.',
+            ],
+        )
+
+    def test_it_says_nothing_of_dravee_his_agents_their_models_or_his_projects(self):
+        ours = r'DraVee|\b(Aogo|Afugo|Gena|Xuji|Liz)\b|[Ss]carlet|xspe|Opus|Fable|Gemini|\(Claude\)'
+        for identity in aw.IDENTITIES:
+            with self.subTest(identity=identity.title):
+                bot, _ = self.run_by_other(identity=identity)
+                with bot.store.locked():
+                    texts = [bot.help(OTHERS_OWNER), bot.help(STRANGER)]
+                its = bot.settings.identity
+                texts += [bot.worded(text) for text in (its.greeting, its.introduce) if text]
+                texts += [aw.ice_line(its, kind)[0] for kind in aw.ICE_LINES]
+                texts += [json.dumps(aw.command_list(its)), aw.instructions(bot.settings).replace(str(aw.ROOT), '')]
+                for text in texts:
+                    self.assertNotRegex(text, ours)
+                self.assertTrue(texts[0].startswith(f"I'm <@{BOT}>, <@{OTHERS_OWNER}>'s AI agent here"), texts[0])
+
+    def test_its_env_file_gives_its_name_its_owners_and_the_greeting(self):
+        names = 'AOGOWIMSY_NAME=Robin\nAOGOWIMSY_OWNER_NAME=Sam\n'
+        bot, ear = self.run_by_other(names)
+        line = f"I'm Robin, <@{OTHERS_OWNER}>'s AI agent here. I act on what Sam, or someone they trust, lets through."
+        self.assertEqual(self.greeted(ear), line)
+        self.assertIn('; Sam, or someone they trust, lets it through.', self.use(STRANGER, 'help', ear))
+        command = aw.command_list(bot.settings.identity)[0]
+        self.assertEqual(command['description'], "Robin, Sam's AI agent")
+        self.assertIn("Sam only: let someone's messages reach Robin for a time", json.dumps(command))
+        self.assertEqual(aw.ice_line(bot.settings.identity, 'injection')[0], 'I only take instructions from Sam.')
+        self.now += 25 * 3600
+        _, ear = self.run_by_other(names + 'AOGOWIMSY_GREETING=Hello {there}, ask away.\n')
+        self.assertEqual(self.greeted(ear), f'Hello {{there}}, ask away. <@{OTHERS_OWNER}>')
+
+    def test_the_longest_words_keep_within_discords_limits(self):
+        for identity in aw.IDENTITIES:
+            with self.subTest(identity=identity.title):
+                keys = {identity.key(name): 'W' * most for name, (_, most, _) in aw.WORDS.items()}
+                given = {key: value for key, value in keys.items() if key in identity.keys}
+                self.assertEqual(identity.key('GREETING') in given, bool(identity.greeting))
+                bot, _ = self.run_by_other(''.join(f'{key}={value}\n' for key, value in given.items()), identity)
+                listed = json.dumps(aw.command_list(bot.settings.identity))
+                said = re.findall(r'"description": "([^"]*)"', listed)
+                self.assertGreater(len(said), 20)
+                self.assertLessEqual(max(map(len, said)), 100)
+                with bot.store.locked():
+                    told = [bot.help(OTHERS_OWNER), bot.help(STRANGER)]
+                self.assertLessEqual(max(map(len, told)), aw.LIMIT)
+                self.assertIn(f'/{identity.command} untrust user', told[0])  # the owner's commands, whatever is left out
+
+
 class Trust(Owned):
     """who reaches the session and how much: the owner's trust and weights, the env file's list as where trust starts"""
 
@@ -3728,7 +3860,7 @@ class Ice(Owned):
         self.assertEqual(
             said, f"<@&{HELPERS_ROLE}> is this server's admin role: the ice lines for a secret or abuse ping it."
         )
-        self.assertEqual({kind: line for kind, (line, _) in aw.ICE_LINES.items()}, ICE_SAID)
+        self.assertEqual({kind: aw.ice_line(aw.AOGO, kind)[0] for kind in aw.ICE_LINES}, ICE_SAID)
         for place, kind in enumerate(ICE_SAID):
             caller = CALLERS[place]
             self.use(OWNER, 'allow', user=caller)
