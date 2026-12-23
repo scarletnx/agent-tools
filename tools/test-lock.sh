@@ -541,6 +541,34 @@ case_shared() { # shared requests never wait for each other
     check "a low build runs beside a medium one" "before b h.end"
 }
 
+case_late() { # status names who waits also when it looks too late: a request waits with a flock of one second after the
+    # other, and on a busy machine the one that the kernel named is gone before status has looked at it. Status then left the
+    # run out, or gave it another level and no label, with an error line. Here it reads the locks as they were before that
+    # flock ended, three times
+    local n p k m out gpu late=0 busy=0
+    lk gpu sh -c "$(hold_until g)" &
+    wait_for "[ -e '$T/g' ]"
+    LOCK_PRIORITY=low LOCK_LABEL="low game" lk gpu sh -c "$(stamp low)" &
+    LOCK_PRIORITY=low LOCK_LABEL="low test" lk gpu-shared sh -c "$(stamp shared)" &
+    m=$(findmnt -no MAJ:MIN -T "$T" | tr -d ' ')
+    k=$(printf '%02x:%02x:%s' "${m%:*}" "${m#*:}" "$(stat -L -c %i "$T/gpu.lock")")
+    for n in 1 2 3; do
+        wait_for "cat /proc/locks > '$T/locks'; [ \"\$(awk -v k='$k' '\$2 == \"->\" && \$7 == k { print \$5 }' '$T/locks' | sort | paste -sd' ')\" = 'READ WRITE' ]"
+        for p in $(awk -v k="$k" '$2 == "->" && $7 == k { print $6 }' "$T/locks"); do wait_for "[ ! -e /proc/$p ]"; done
+        out=$(LOCK_PROC_LOCKS="$T/locks" lk status 2>&1)
+        gpu=$(awk '$0 == "GPU:" { on = 1; next } /^[^ ]/ { on = 0 } on' <<< "$out")
+        if [ "$(grep -cE '^  waits ' <<< "$gpu")" = 2 ] && grep -qE '^  waits +exclusive +low +pid [0-9]+ +low game$' <<< "$gpu" &&
+            grep -qE '^  waits +shared +low +pid [0-9]+ +low test$' <<< "$gpu" && ! grep -q 'No such file' <<< "$out"; then late=$((late + 1))
+        else echo "status, look $n:"; echo "$out" | sed -n '1,/^Build slots/p'; fi
+        out=$(LOCK_PROC_LOCKS="$T/locks" lk busy 2>&1)
+        if [ "$(grep -c 'gpu waits: ' <<< "$out")" = 1 ] && grep -qx 'gpu waits: low game' <<< "$out" && ! grep -q 'No such file' <<< "$out"; then busy=$((busy + 1))
+        else echo "busy, look $n:"; echo "$out"; fi
+    done
+    check "status names the runs that wait for the GPU though their flock is gone ($late of 3)" "[ $late = 3 ]"
+    check "busy names the one that wants it alone, and nothing without a name ($busy of 3)" "[ $busy = 3 ]"
+    go g; wait
+}
+
 case_gpu_shared() { # correctness runs share the GPU; an exclusive gpu run waits for them and they for it
     lk gpu-shared sh -c "$(hold_until s1)" &
     wait_for "[ -e '$T/s1' ]"
@@ -2622,7 +2650,7 @@ case_device() { # a device: those that share it run together; one that wants it 
 }
 
 cases="device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
-    linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu race shared stale gpu_kill gpu_shared
+    linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu late race shared stale gpu_kill gpu_shared
     busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
