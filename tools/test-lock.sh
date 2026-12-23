@@ -29,7 +29,7 @@ L=${LOCK_SH:-$(dirname "$(readlink -f "$0")")/lock.sh}
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; fail=1; fi; }
 
-# Each case runs in a lock folder of its own (CLAUDE_LOCK_DIR), all cases at once. Every request has a timeout, so a
+# Each case runs in a lock folder of its own (CLAUDE_LOCK_DIR), four cases a CPU at once (LOCK_TEST_JOBS). Every request has a timeout, so a
 # broken rule (two requests that give way to each other) fails instead of hanging; the order of events is read from
 # the times the commands write. No case leans on how long lock.sh takes to get anywhere: under a load of 35 to 47 it
 # took longer than the 0.4 s the cases once slept. A holder runs until its go file appears (hold_until, go), and a
@@ -2658,8 +2658,12 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
+# All 96 at once were 24 a CPU on GitHub's runner: there a check of 110 s failed in one case at most, and one of 160 s, on a
+# slower machine, in 4 to 24, all of them requests and waits that ran out of time (30 checks, 2026-12-22 and 23)
+at_once=${LOCK_TEST_JOBS:-$((4 * $(getconf _NPROCESSORS_ONLN)))}
 R=$(mktemp -d)
 for c in $cases; do
+    while [ "$(jobs -rp | wc -l)" -ge "$at_once" ]; do wait -n; done
     (
         T=$R/$c; mkdir "$T"; export CLAUDE_LOCK_DIR=$T
         cd "$T" # no request of a case runs in a real repository, which a rerun would rebase
