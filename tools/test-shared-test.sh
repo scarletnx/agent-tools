@@ -930,6 +930,8 @@ bld() { PATH="$W/bin:$PATH" W_HOLD=$W/hold CLAUDE_LOCK_DIR=$W/locks python3 -I "
 out=$(bld --src "$W/a"; bld --sha "${C:0:9}"; bld --src "$W/a"); rc=$?
 check "build: --src, --sha (a short id) and --src again each build their own sources" '[ $rc = 0 ] && [ "$(grep "^built" <<<"$out" | tr "\n" " ")" = "built edited built commit built edited " ]'
 check "build: ... and say what they built" 'has "== built from $W/work/offload-src-sha at $C" "$out" && has "== built from $W/work/offload-src, the files of $W/a" "$out"'
+echo mine > "$W/work/offload-src-sha/what"; echo x > "$W/work/offload-src-sha/stray"; out=$(bld --sha "${C:0:9}"); rc=$?
+check "build: an edit and a stray file in --sha's own tree go, named, and the commit is built" '[ $rc = 0 ] && has "built commit" "$out" && has " M what " "$out" && has "?? stray " "$out" && [ ! -e "$W/work/offload-src-sha/stray" ]'
 sed -i "s#=.*offload-src\$#=$W/work/offload-src-sha#" "$W/work/offload-build-ps3/CMakeCache.txt"
 out=$(bld --src "$W/a"); rc=$?
 check "build: a tree of the other source folder is configured again, said" '[ $rc = 0 ] && has "configured again" "$out" && has "built edited" "$out"'
