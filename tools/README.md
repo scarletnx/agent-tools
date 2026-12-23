@@ -251,14 +251,13 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 
 ## Profiling charts
 
-Where a game's time and resources go, frame by frame, from a profiled run. **Always produce charts for benchmarks,
-A/B runs, and performance tests** (see [RFC 0003](../docs/rfc/0003-performance-reports.md)), and do not look at
-hot-path timing or frametime in isolation: pair frametime (p50/p95/p99) with a companion resource and bandwidth strip
-(**CPU %, GPU busy %, RAM/RSS, VRAM/GTT used, upload/readback MB/s, and CPU cache / i-cache / LLC miss rates** when
-profiling) so compute-bound, sync/bubble-bound, and bandwidth/cache-bound bottlenecks are immediately visible. Take
-these tools as a baseline to start from, not as a rule: pick the threads, the slice of time and the sampling rate that
-fit the question you have, read each chart with the table it writes beside it, and when a tool gets in the way, change
-it (a pull request with its test).
+Where a game's time and resources go, frame by frame, from a profiled run. **Always produce charts for benchmarks, A/B
+runs, and performance tests**, and do not look at hot-path timing or frametime in isolation: pair frametime
+(p50/p95/p99) with a companion resource and bandwidth strip (**CPU %, GPU busy %, RAM/RSS, VRAM/GTT used,
+upload/readback MB/s, and CPU cache / i-cache / LLC miss rates** when profiling) so compute-bound, sync/bubble-bound,
+and bandwidth/cache-bound bottlenecks are immediately visible. Take these tools as a baseline to start from, not as a
+rule: pick the threads, the slice of time and the sampling rate that fit the question you have, read each chart with
+the table it writes beside it, and when a tool gets in the way, change it (a pull request with its test).
 
 A profiled run is the folder ScarletNX's `game-profile.sh` makes (`route ... perf`, then `analyze`): perf's samples
 with DWARF stacks and its switch events on CLOCK_MONOTONIC, the overlay layer's frame times, and what the tools below
@@ -329,10 +328,9 @@ grows with the rate.
 
 ## A/B tables and charts
 
-The table and the chart of an A/B, the report that [RFC 0003](../docs/rfc/0003-performance-reports.md) asks a pull
-request to carry, from the runs' own files: each run's `report.jsonl` (Amberlith's) or ctest's log.
-As with the charts above, a baseline to start from, not a rule: the thresholds below are where these tools start
-listing a case, and a question that needs another cut gets one (a pull request with its test).
+The table and the chart of an A/B, for a pull request to carry, from the runs' own files: each run's `report.jsonl`
+(Amberlith's) or ctest's log. As with the charts above, a baseline to start from, not a rule: the thresholds below are
+where these tools start listing a case, and a question that needs another cut gets one (a pull request with its test).
 
 An A/B folder holds a run per arm and round, `DIR/ARM-rR/run-1/report.jsonl` (with the sampler's `mem.txt` and
 `mem.csv`, and the runtime's `run.log`, when there are), or `DIR/ARM-rR.log` for ctest. ScarletNX's workspace runners
