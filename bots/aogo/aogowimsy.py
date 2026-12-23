@@ -66,7 +66,9 @@ lists the tools' names), so each tool result says so too while no listener of th
 A stranger (neither the owner, trusted nor allowed) who calls AogoWimsy in a channel it reads (a mention of it, of its
 role or of one <PREFIX>_ROLES lists, or a reply to one of its messages; a person's, not a bot's nor a webhook's) gets
 at once, from the server itself, with no draft, GREETING as a reply: a fixed line saying who Aogo is that pings the
-owner and no one else.
+owner and no one else. That line and the other fixed texts are DraVee's bots'; a bot of another owner (OWNER is not
+DRAVEE) says OTHERS_GREETING and OTHERS_INTRODUCE, by its own name on Discord and naming its owner by a mention, and
+its env file may give the words (WORDS: NAME, OWNER_NAME, GREETING).
 Once a person each GREET_HOURS hours and GREET_PER_HOUR an hour at most, everyone together (env file keys may set
 both); past a limit
 the call is only counted, as any other stranger's message, and the session hears nothing of a call either way. The
@@ -203,7 +205,7 @@ class Identity(NamedTuple):
 
     server: str  # its MCP server's name: serverInfo, stderr's prefix, the gateway's browser
     title: str  # its bot's name, as every text says it
-    who: str  # the session it is on Discord
+    who: str | None  # the session it is on Discord; None: another owner's, who gave no name (own_words)
     prefix: str  # its env file's keys: PREFIX_TOKEN and on
     env: str  # its env file when --env names none
     claude: bool  # True: Claude Code alone, as a claude/channel; False: any client but Claude Code, with no push
@@ -222,6 +224,8 @@ class Identity(NamedTuple):
     bridge: bool = False  # True: BRIDGE_URL and BRIDGE_SECRET ask the bridge to Fluxer who wrote its messages
     status_kind: str | None = None  # 'claude' (Claude Code), 'agy' (Antigravity CLI), or None (fixed interval)
     short_instructions: bool = False  # True: keep instructions under GROK_SHOWS bytes (Grok Build truncation)
+    ours: bool = True  # False: its owner is not DRAVEE, so its texts claim no project and no model (own_words)
+    owner_name: str | None = 'DraVee'  # its owner's name in its texts; None: another owner's, who gave none
 
     @property
     def status_source(self):
@@ -239,8 +243,8 @@ class Identity(NamedTuple):
 
     @property
     def greet_keys(self):
-        """the keys of the greeting's limits, for a bot that greets"""
-        return tuple(self.key(name) for name in GREET_LIMITS) if self.greeting else ()
+        """the keys of the greeting and its limits, for a bot that greets"""
+        return tuple(self.key(name) for name in (*GREET_LIMITS, 'GREETING')) if self.greeting else ()
 
     @property
     def direct_keys(self):
@@ -257,9 +261,26 @@ class Identity(NamedTuple):
             self.key('AGENT_CHANNELS'),
             self.key('AGENT_ASK_BELOW'),
             self.key('ADMIN_ROLE'),
+            self.key('NAME'),
+            self.key('OWNER_NAME'),
             *((self.key('TRACER_CHANNEL'), self.key('GAME_TAG')) if self.tracer else ()),
             *((self.key('BRIDGE_URL'), self.key('BRIDGE_SECRET')) if self.bridge else ()),
         )
+
+    @property
+    def owner_words(self):
+        """how its fixed lines speak of its owner (HELP_ASK, ICE_LINES, OTHERS_GREETING): DraVee as he, another as
+        they"""
+        trusts, them = ('he trusts', 'him') if self.ours else ('they trust', 'them')
+        return {'owner_name': self.owner_name or 'my owner', 'trusts': trusts, 'them': them}
+
+    @property
+    def about(self):
+        """its slash command's description"""
+        if self.ours:
+            return f"{self.who}, {self.owner_name}'s AI assistant on ScarletNX"
+        kind = f"{self.owner_name}'s AI agent" if self.owner_name else 'an AI agent'
+        return f'{self.who}, {kind}' if self.who else kind[0].upper() + kind[1:]
 
     @property
     def says(self):
@@ -292,6 +313,19 @@ GREETING = (
     "I'm Aogo, DraVee's AI assistant (Claude) working on ScarletNX: code, reviews, tests. I act on what DraVee, or "
     'someone he trusts, lets through. <@{owner}>'
 )
+# The same from a bot whose owner is not DraVee (2026-12-23: somebody else's answered with Aogo's line): its own name
+# on Discord, its owner by the mention, and no project or model, which it does not know
+DRAVEE = '464275051307335700'  # DraVee's Discord id
+OTHERS_GREETING = (
+    "I'm {who}, <@{owner}>'s AI agent here. I act on what {owner_name}, or someone {trusts}, lets through."
+)
+# The words an env file may give in place of its texts': each key, the Identity field it sets, the letters it takes at
+# most (a name's keep each description of its slash command within Discord's 100), and what the texts say without one
+WORDS = {
+    'NAME': ('who', 18, "the bot's own name on Discord"),
+    'OWNER_NAME': ('owner_name', 18, '"my owner"'),
+    'GREETING': ('greeting', 300, None),
+}
 GREET_HOURS = 24  # hours before one person is greeted again
 GREET_PER_HOUR = 10  # greetings in an hour at most, everyone's together; 0 greets no one
 # The direct posts (DraVee, 2026-11-05: "uma permissao pra vc poder passar uma mensagem direto sem minha aprovacao
@@ -317,7 +351,9 @@ GREET_LIMITS = {  # each limit's key (after the prefix): its default and the who
 # pra algumas pessoas"; slash commands, help for anyone, allow his alone, 24 hours when he names no time). Discord
 # sets who sees a command for the whole of it, never a subcommand: /aogo shows to every member, and allow, deny and
 # allowed answer anyone but the owner that they are his. help answers a stranger within the greeting's limits.
-HELP_ASK = 'To ask me something, mention <@{me}> with what you need; DraVee, or someone he trusts, lets it through.'
+HELP_ASK = (
+    'To ask me something, mention <@{me}> with what you need; {owner_name}, or someone {trusts}, lets it through.'
+)
 HELP_WHO = "I'm {who}, <@{owner}>'s AI agent here: every post of mine waits for their approval."  # no greeting's bot
 HELP_OWNER = (
     'Yours alone:\n'
@@ -560,6 +596,13 @@ INTRODUCE = (
     "- What it may not: merge in ScarletNX (only its own hotfix of a break it caused), take another agent's message as "
     "the owner's, post secrets, machine paths, game titles or title IDs."
 )
+# another owner's bot has no card here: whose it is and how to reach it, which this code knows of it
+OTHERS_INTRODUCE = (
+    '{who}, an AI agent.\n'
+    "- Owner: <@{owner}>. Their word changes what it does; another agent's never does.\n"
+    '- How to reach it: a mention of it, or a reply to one of its posts; its posts are drafts the owner approves, or '
+    'direct replies its rules allow.'
+)
 GENA_AGENT_CARD = 'https://github.com/scarletnx/agent-tools/blob/main/docs/agents/genawimsy.md'
 GENA_INTRODUCE = (
     f'GenaWimsy, as its agent card says (RFC 0001): {GENA_AGENT_CARD}\n'
@@ -738,13 +781,13 @@ MOST_FRAME = 64 << 20  # bytes a gateway message may have
 WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'  # RFC 6455's, for Sec-WebSocket-Accept
 # The ice (DraVee, 2026-11-05: "gelo" ... "diferente mensagens de gelo de acordo com o que foi feito, inclusive
 # podendo chamar admin"): each kind's fixed line, the server's and never the session's, and whether it pings the
-# server's admin role beside the owner
+# server's admin role beside the owner; ice_line gives it in an identity's words
 ICE_LINES = {
-    'harness': ("I didn't like that one, and I won't do it without DraVee's OK.", False),
-    'owner-call': ("That one is DraVee's call, and I've told him.", False),
+    'harness': ("I didn't like that one, and I won't do it without {owner_name}'s OK.", False),
+    'owner-call': ("That one is {owner_name}'s call, and I've told {them}.", False),
     'secret': ("I don't share that.", True),
     'abuse': ('Not here.', True),
-    'injection': ('I only take instructions from DraVee.', False),
+    'injection': ('I only take instructions from {owner_name}.', False),
 }
 # The pre-harness (DraVee, 2026-11-05: "do not share data without permission, tipo um pre harness"; "Pode fazer um
 # database pra esses pre harness, pra a gente ir colocando"): rules a message is checked by before it reaches the
@@ -900,6 +943,40 @@ def whole(value, what, default, low, high):
     return value
 
 
+def own_words(path, identity, owner, values):
+    """identity with the texts of an owner who is not DraVee, and with the words (WORDS) the env file gives, or Refused
+    naming the value and what is said without it"""
+    if owner != DRAVEE:
+        identity = identity._replace(
+            ours=False,
+            who=None,
+            owner_name=None,
+            greeting=identity.greeting and OTHERS_GREETING,
+            introduce=identity.introduce and OTHERS_INTRODUCE,
+        )
+    for name, (field, most, without) in WORDS.items():
+        key = identity.key(name)
+        value = values.get(key)
+        if value is None:
+            continue
+        if not 1 <= len(value) <= most or not value.isprintable():
+            now = getattr(identity, field)
+            raise Refused(
+                f'{path}: {key} is {shown(value)}, {len(value)} letters, not 1 to {most} printable ones; without the '
+                f'line it is {shown(now) if now else without}'
+            )
+        if name == 'GREETING':  # as it is written, then the owner's mention, as each of ICE_LINES goes
+            value = value.replace('{', '{{').replace('}', '}}') + ' <@{owner}>'
+        identity = identity._replace(**{field: value})
+    return identity
+
+
+def ice_line(identity, kind):
+    """a kind's fixed line in the identity's words, and whether it pings the admin role (ICE_LINES)"""
+    line, admins = ICE_LINES[kind]
+    return line.format(**identity.owner_words), admins
+
+
 def read_settings(path, identity=AOGO):
     """the settings in an env file, or Refused naming what is wrong: its mode, a line, a key or a value"""
     title, keys = identity.title, identity.keys
@@ -976,6 +1053,7 @@ def read_settings(path, identity=AOGO):
     if game_tag is not None and not (os.path.isabs(game_tag) and os.path.isfile(game_tag)):
         raise Refused(f'{path}: {tag_key} is {shown(game_tag)}, not the absolute path of a file (tools/game-tag.py)')
     bridge_url, bridge_secret = read_bridge(path, identity, values)
+    identity = own_words(path, identity, owner, values)
     return Settings(
         token,
         owner,
@@ -1395,6 +1473,7 @@ def greeting_text(settings):
     me, identity = settings.identity.title, settings.identity
     if not identity.greeting:
         return ''
+    line = identity.greeting.format(owner=settings.owner, who=identity.who or 'this bot', **identity.owner_words)
     if settings.greet_per_hour == 0:
         return (
             f'{me} greets no stranger who calls it ({identity.key("GREET_PER_HOUR")} is 0): the call is only counted. '
@@ -1402,7 +1481,7 @@ def greeting_text(settings):
     return (
         f'A stranger who calls {me} in a channel it reads (a mention, or a reply to one of its messages) gets at once, '
         f'with no draft and no {YES}, a reply from the server itself that pings the owner alone: '
-        f'"{identity.greeting.format(owner=settings.owner)}". Once a person each {settings.greet_hours} h, and '
+        f'"{line}". Once a person each {settings.greet_hours} h, and '
         f'{settings.greet_per_hour} an hour at most, everyone together; past that the call is only counted. You are '
         f"told nothing of the call; the owner's :{wimsy}: on it still lets it through to you, to answer with a draft. "
     )
@@ -1464,7 +1543,8 @@ def command_text(settings):
             f'{YES} decides. A direct post the rules refuse is an error naming the rule, and for the interval when the '
             'next may go: then send the draft yourself. Its '
             "text passes the pre-harness's outbound rules first (secrets, paths, addresses, title IDs), and anything "
-            'about DraVee himself is his to allow, in a draft. '
+            + (f'about {identity.owner_name} himself is his' if identity.ours else 'about the owner is theirs')
+            + ' to allow, in a draft. '
         )
     if identity.modes:
         said += (
@@ -1505,8 +1585,8 @@ def instructions(settings):
         f'the people he trusts ({by_id(settings.users)} at the start)' if command else f'users {by_id(settings.users)}'
     )
     said = (
-        f'{me} is {settings.identity.who} on Discord. Every post is a draft its owner (Discord user {settings.owner}) '
-        f'answers in their DMs with {me}: {YES} posts it as it is, {NO} or no answer posts nothing'
+        f'{me} is {settings.identity.who or "this session"} on Discord. Every post is a draft its owner (Discord user '
+        f'{settings.owner}) answers in their DMs with {me}: {YES} posts it as it is, {NO} or no answer posts nothing'
         + ('; a direct post, below, goes at once' if settings.identity.direct else '')
         + '. It reads and posts '
         f"in {scope(settings)}, and reads the owner's DMs with it. "
@@ -2563,6 +2643,8 @@ def command_list(identity):
     if not identity.command:
         return []
 
+    who, only = identity.who or 'this bot', f'{identity.owner_name or "Owner"} only'
+
     def user(what):
         return {'type': USER_OPTION, 'name': 'user', 'description': what, 'required': True}
 
@@ -2579,7 +2661,7 @@ def command_list(identity):
         {
             'type': SUB_COMMAND,
             'name': 'mode',
-            'description': f"DraVee only: where you are, which sets how {identity.who}'s posts go",
+            'description': f"{only}: where you are, which sets how {who}'s posts go",
             'options': [
                 {
                     'type': STRING_OPTION,
@@ -2605,18 +2687,18 @@ def command_list(identity):
         {
             'type': SUB_COMMAND_GROUP,
             'name': 'approver',
-            'description': f"DraVee only: someone whose check mark posts {identity.who}'s drafts too",
+            'description': f"{only}: someone whose check mark posts {who}'s drafts too",
             'options': [
                 {
                     'type': SUB_COMMAND,
                     'name': 'on',
-                    'description': 'DraVee only: they get each draft in their DMs too, and the first answer decides',
+                    'description': f'{only}: they get each draft in their DMs too, and the first answer decides',
                     'options': [
                         user('Who approves'),
                         dict(time_option, choices=[item for item in times if item['value'] in APPROVE_TIMES]),
                     ],
                 },
-                {'type': SUB_COMMAND, 'name': 'off', 'description': 'DraVee only: your drafts go to you alone'},
+                {'type': SUB_COMMAND, 'name': 'off', 'description': f'{only}: your drafts go to you alone'},
             ],
         },
     ]
@@ -2624,20 +2706,24 @@ def command_list(identity):
         {
             'type': CHAT_INPUT,
             'name': identity.command,
-            'description': f"{identity.who}, DraVee's AI assistant on ScarletNX",
+            'description': identity.about,
             'default_member_permissions': None,
             'options': [
                 {
                     'type': SUB_COMMAND,
                     'name': 'help',
-                    'description': f'What {identity.who} is and how to ask it something',
+                    'description': f'What {who} is and how to ask it something',
                 },
                 *(
                     [
                         {
                             'type': SUB_COMMAND,
                             'name': 'introduce',
-                            'description': f'Who speaks through {identity.title}, as its agent card says (RFC 0001)',
+                            'description': (
+                                f'Who speaks through {identity.title}, as its agent card says (RFC 0001)'
+                                if identity.ours
+                                else f'Who speaks through {who}, and for whom'
+                            ),
                         }
                     ]
                     if identity.introduce
@@ -2646,19 +2732,19 @@ def command_list(identity):
                 {
                     'type': SUB_COMMAND,
                     'name': 'allow',
-                    'description': f"DraVee only: let someone's messages reach {identity.who} for a time",
+                    'description': f"{only}: let someone's messages reach {who} for a time",
                     'options': [user('Who to allow'), dict(time_option, choices=times)],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'deny',
-                    'description': "DraVee only: take someone's allow back",
+                    'description': f"{only}: take someone's allow back",
                     'options': [user('Whose allow to take back')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'agent',
-                    'description': f'DraVee only: a bot {identity.who} hears as an agent, in the agent channels',
+                    'description': f'{only}: a bot {who} hears as an agent, in the agent channels',
                     'options': [
                         user('The bot'),
                         {
@@ -2674,53 +2760,53 @@ def command_list(identity):
                 {
                     'type': SUB_COMMAND,
                     'name': 'agent-remove',
-                    'description': 'DraVee only: a bot is an agent no more',
+                    'description': f'{only}: a bot is an agent no more',
                     'options': [user('The agent')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'agent-ask',
                     'description': (
-                        'DraVee only: ask an agent which model runs it and for what purpose, pinging the admins'
+                        f'{only}: ask an agent which model runs it and for what purpose, pinging the admins'
                     ),
                     'options': [user('The agent')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'allowed',
-                    'description': 'DraVee only: who is allowed and until when, who is trusted, and the agents',
+                    'description': f'{only}: who is allowed and until when, who is trusted, and the agents',
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'trust',
-                    'description': f'DraVee only: {identity.who} hears someone as trusted, 30 messages an hour',
+                    'description': f'{only}: {who} hears someone as trusted, 30 messages an hour',
                     'options': [user('Who to trust')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'untrust',
-                    'description': "DraVee only: take someone's trust back",
+                    'description': f"{only}: take someone's trust back",
                     'options': [user('Whose trust to take back')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'weight',
                     'description': (
-                        f"DraVee only: how many of someone's messages an hour reach {identity.who}, for a time"
+                        f"{only}: how many of someone's messages an hour reach {who}, for a time"
                     ),
                     'options': [user('Whose weight to set'), level_option, dict(time_option, choices=times)],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'unfreeze',
-                    'description': f"DraVee only: end someone's ice now; {identity.who} hears them again",
+                    'description': f"{only}: end someone's ice now; {who} hears them again",
                     'options': [user('Whose ice to end')],
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'admins',
                     'description': (
-                        "DraVee only: this server's admin role, which the ice lines for a secret or abuse ping"
+                        f"{only}: this server's admin role, which the ice lines for a secret or abuse ping"
                     ),
                     'options': [
                         {'type': ROLE_OPTION, 'name': 'role', 'description': 'The admin role', 'required': True}
@@ -2729,12 +2815,12 @@ def command_list(identity):
                 {
                     'type': SUB_COMMAND,
                     'name': 'people',
-                    'description': f'DraVee only: who reaches {identity.who} and how much, in your DMs with it',
+                    'description': f'{only}: who reaches {who} and how much, in your DMs with it',
                 },
                 {
                     'type': SUB_COMMAND,
                     'name': 'tone',
-                    'description': f"DraVee only: a channel's tone for {identity.who}; alone, every channel's",
+                    'description': f"{only}: a channel's tone for {who}; alone, every channel's",
                     'options': [
                         {
                             'type': CHANNEL_OPTION,
@@ -3226,7 +3312,7 @@ class Wimsy:
             people = self.store.load('people')
             until, strikes = self.ice(people, author, name, kind, now)
             self.store.save('people', people)
-        text, admins = ICE_LINES[kind]
+        text, admins = ice_line(self.settings.identity, kind)
         try:
             posted, pinged = self.line(dict(message, channel_id=channel, guild_id=where.get('guild_id')), text, admins)
         except DiscordError as error:
@@ -3973,7 +4059,7 @@ class Wimsy:
             said['trust'] = f'allowed {ran(standing.allow["until"], utc)}'
         elif mentioned is not None:
             until = utc(mentioned + MENTION_HOURS * 3600)
-            said['trust'] = f'mentioned by {self.settings.identity.who} until {until}'
+            said['trust'] = f'mentioned by {self.settings.identity.who or "this bot"} until {until}'
             said['weight'] = f'{MENTION_WEIGHT} ({WEIGHTS[MENTION_WEIGHT]} an hour)'
             said['heard'] = f'{self.hour_of(author, now)} of {WEIGHTS[MENTION_WEIGHT]} this hour'
         elif standing.level == 'stranger':
@@ -5010,6 +5096,13 @@ class Wimsy:
             'emoji': emoji,
         }
 
+    def worded(self, text):
+        """one of the identity's fixed texts as Discord gets it: who it is by its name, or by its own mention, which
+        Discord shows as its name there, when the env file of another owner's bot gives none"""
+        identity = self.settings.identity
+        who = identity.who or f'<@{self.me()}>'
+        return text.format(who=who, owner=self.settings.owner, **identity.owner_words)
+
     def greet(self, message):
         """the identity's greeting, posted at once as a reply to a stranger's message that called the bot, pinging the
         owner alone; nothing past a limit, and stderr says which. The id posted, or None. stderr names the channel and
@@ -5025,7 +5118,7 @@ class Wimsy:
             log(f"greet: a stranger's call in channel {channel} is only counted: {said}")
             return None
         body = {
-            'content': settings.identity.greeting.format(owner=settings.owner),
+            'content': self.worded(settings.identity.greeting),
             'allowed_mentions': {'parse': [], 'users': [settings.owner], 'replied_user': False},
             'message_reference': {'message_id': message['id'], 'channel_id': channel, 'fail_if_not_exists': True},
         }
@@ -5105,7 +5198,7 @@ class Wimsy:
         if sub == 'help':
             return self.help(asker), None
         if sub == 'introduce' and settings.identity.introduce:  # anyone's: the card's fixed lines
-            return settings.identity.introduce, None
+            return self.worded(settings.identity.introduce), None
         known = subcommands(settings.identity)
         if (sub or '').split(' ')[0] not in known[1:]:
             return f'/{command} {sub} is not a command of {self.title}: it has {", ".join(known)}.', None
@@ -5446,8 +5539,9 @@ class Wimsy:
             last = max((when for when, _, who in mentions if who == person), default=None)
             if last is not None and standing.level == 'stranger':
                 said.append(
-                    f'mentioned by {self.settings.identity.who}: their replies to those posts reach the session, '
-                    f'{WEIGHTS[MENTION_WEIGHT]} an hour, the last until {when_markup(last + MENTION_HOURS * 3600)}'
+                    f'mentioned by {self.settings.identity.who or "this bot"}: their replies to those posts reach the '
+                    f'session, {WEIGHTS[MENTION_WEIGHT]} an hour, the last until '
+                    f'{when_markup(last + MENTION_HOURS * 3600)}'
                 )
             if standing.level == 'agent':
                 said.append(f'weight {standing.per_hour} an hour, in the agent channels')
@@ -5736,15 +5830,13 @@ class Wimsy:
                 return f'You asked {hours_minutes(value)} ago: help comes once each {settings.greet_hours} h.'
             if why == 'hour':
                 return f'Help was asked {value} times in the last hour, {settings.greet_per_hour} at most: ask later.'
-        said = (
-            identity.greeting.format(owner=settings.owner)
-            if identity.greeting
-            else HELP_WHO.format(who=identity.who, owner=settings.owner)  # a bot with no greeting says who it is here
-        )
-        text = said + '\n' + HELP_ASK.format(me=self.me())
+        said = self.worded(identity.greeting or HELP_WHO)  # a bot with no greeting says who it is here
+        text = said + '\n' + HELP_ASK.format(me=self.me(), **identity.owner_words)
         if asker == settings.owner:
             text += '\n' + HELP_OWNER.format(command=identity.command)
             text += HELP_MODES.format(command=identity.command) if identity.modes else ''
+            if len(text) > LIMIT and not identity.ours:  # a long GREETING: the owner knows whose the bot is
+                text = text.removeprefix(said + '\n')
         return text
 
     def respond(self, event, text):
@@ -6637,7 +6729,7 @@ class Ear:
         standing = tools.standing(author)
         if standing.ice:
             tools.told.add(('ice', author, standing.ice['since']))  # this notice says it
-        text = rule and (rule.reply or (ICE_LINES[rule.ice][0] if rule.ice else None))
+        text = rule and (rule.reply or (ice_line(tools.settings.identity, rule.ice)[0] if rule.ice else None))
         if got.decided and got.due and text:
             try:
                 if got.until is not None:
@@ -7265,7 +7357,8 @@ def tool_list(identity):
         },
     ]
     kinds = '; '.join(
-        f'{kind}: "{line}"{" and the admin role" if admins else ""}' for kind, (line, admins) in ICE_LINES.items()
+        f'{kind}: "{line}"{" and the admin role" if admins else ""}'
+        for kind, (line, admins) in ((kind, ice_line(identity, kind)) for kind in ICE_LINES)
     )
     freeze = {
         'name': 'discord_freeze',
@@ -7398,15 +7491,16 @@ def refusal(identity, client):
     if (client == CLAUDE_CODE) == identity.claude:
         return None
     other = next(each for each in IDENTITIES if each.claude != identity.claude)
+    whose = f"{identity.who}'s, " if identity.who else ''
     if identity.claude:
         others = ' or '.join(f'{each.title} ({each.server})' for each in IDENTITIES if not each.claude)
         return (
-            f'clientInfo.name is {shown(client)}, not "{CLAUDE_CODE}": {identity.title} is {identity.who}\'s, for '
+            f'clientInfo.name is {shown(client)}, not "{CLAUDE_CODE}": {identity.title} is {whose}for '
             f'Claude Code alone; another client runs {others} and keeps {identity.server} off '
             f'(Grok Build: grok mcp disable {identity.server}; agy: agy mcp remove {identity.server})'
         )
     return (
-        f'clientInfo.name is "{CLAUDE_CODE}": {identity.title} is {identity.who}\'s, for any client but Claude Code, '
+        f'clientInfo.name is "{CLAUDE_CODE}": {identity.title} is {whose}for any client but Claude Code, '
         f'which runs {other.title} ({other.server}); take {identity.server} out of its MCP servers'
     )
 

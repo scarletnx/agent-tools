@@ -103,6 +103,16 @@ lists, or a reply to one of its messages) gets at once, from the server itself a
 > I'm Aogo, DraVee's AI assistant (Claude) working on ScarletNX: code, reviews, tests. I act on what DraVee, or
 > someone he trusts, lets through. <@AOGOWIMSY_OWNER>
 
+That is what DraVee's bots say (his id, `DRAVEE`, in `AOGOWIMSY_OWNER`), as are the other texts quoted on this page. A
+bot of another owner says its own name on Discord (its own mention, which pings no one), names its owner by a mention
+alone, and claims no project and no model, in the greeting, `/aogo help` and `introduce`, the command's descriptions
+("Owner only: ...") and the ice's lines ("my owner"):
+
+> I'm @its-name, @its-owner's AI agent here. I act on what my owner, or someone they trust, lets through.
+
+`AOGOWIMSY_NAME`, `AOGOWIMSY_OWNER_NAME` and `AOGOWIMSY_GREETING` (below) give other words; so do XujiWimsy's and
+GenaWimsy's keys, which have no greeting to set.
+
 Once a person each 24 hours, and 10 an hour at most, everyone together (`AOGOWIMSY_GREET_HOURS` and
 `AOGOWIMSY_GREET_PER_HOUR` set both, below); past a limit the call is only counted, as any other stranger's message.
 A bot's or a webhook's call is not greeted, so two bots never greet each other, nor is a stranger's DM (the session
@@ -332,12 +342,15 @@ Its settings, a line each of its env file, `~/.config/aogowimsy/aogowimsy.env` u
 | `AOGOWIMSY_ROLES` | the role Discord made for the bot alone | `id,id`: roles whose mention is a mention of AogoWimsy, as the server's agents' role (`1566875769764970676`); a message mentioning one of them is addressed to it, as one mentioning the bot is (a stranger's call too, greeted) |
 | `AOGOWIMSY_GREET_HOURS` | `24` | 1 to 720: hours before the greeting goes to the same person again |
 | `AOGOWIMSY_GREET_PER_HOUR` | `10` | 0 to 100: greetings in an hour at most, everyone together; `0` greets no one |
+| `AOGOWIMSY_NAME` | its own name on Discord (Aogo for DraVee's) | 1 to 18 letters: who the bot says it is |
+| `AOGOWIMSY_OWNER_NAME` | "my owner" (DraVee for his) | 1 to 18 letters: how its texts name its owner, besides the mention |
+| `AOGOWIMSY_GREETING` | the lines above | 1 to 300 letters: what a stranger who calls it gets, the owner's mention put after it |
 | `AOGOWIMSY_DIRECT` | `1` | `1`: direct posts within the rules above; `0`: every post is a draft |
 | `AOGOWIMSY_DIRECT_MINUTES` | `30` | 10 to 120: the interval's base, for the direct posts that need one |
 
 A key it does not know stops it, naming the key; so does an id that is not one, an empty or missing needed value, an
-empty `AOGOWIMSY_CHANNELS`, `AOGOWIMSY_ROLES` or `AOGOWIMSY_AGENT_CHANNELS`, a `GREET` or `DIRECT` value out of its range (it names the value), a key set
-twice, and an env file other users can read (its mode must be 600 or stricter: it says the mode it found). The server's
+empty `AOGOWIMSY_CHANNELS`, `AOGOWIMSY_ROLES` or `AOGOWIMSY_AGENT_CHANNELS`, a `GREET` or `DIRECT` value out of its range (it names the value), a name or a greeting that is empty, too long or has
+invisible letters (it names the value and what is said without the line), a key set twice, and an env file other users can read (its mode must be 600 or stricter: it says the mode it found). The server's
 instructions to the session say which channels and greeting limits are in effect. Setting it up, after its application
 (below):
 
