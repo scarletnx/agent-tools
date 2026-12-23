@@ -249,6 +249,11 @@ S
 # also gives the workstation room: it has none while $FAKE/wsfull is there)
 cat > "$F/bin/ssh" <<'S'
 #!/bin/bash
+# git push's: the commit goes to the other clone
+case ${!#} in git-receive-pack*)
+  [ "${FAKE_SSH_DIES:-}" != all ] || { echo "ssh: connect to host far port 22: Connection refused" >&2; exit 255; }
+  exec sh -c "${!#}" ;;
+esac
 # the script ends at its last line; what follows on stdin is the line that the run holds, which goes on to the shell
 script=; while IFS= read -r l; do script+=$l$'\n'; [ "$l" = "# the end" ] && break; done
 case ${FAKE_SSH_DIES:-} in
@@ -259,7 +264,7 @@ exec setsid sh -s < <(printf '%s' "$script"; exec cat 2> /dev/null)
 S
 chmod +x "$F/bin/"* "$F/lock.sh"
 R=$T/area/xspe; mkdir -p "$R/tools/ci" "$R/tests/golden"
-echo old > "$R/tests/golden/good1.txt"
+echo old > "$R/tests/golden/good1.txt"; echo 'build-*/' > "$R/.gitignore"
 # FAKE_HOLD=NAME: a batch says so in $FAKE/holding and waits for $FAKE/release-NAME (two minutes at most);
 # --accept writes each test's golden in the checkout it runs from
 cat > "$R/tools/ci/run-tests.py" <<'S'
@@ -336,10 +341,36 @@ FT="python3 -I $TOOLS/shared-test.py --hosts ws,far"
 out=$($FT HEAD good1 good2 gpu1 2>&1) rc=$?
 check "two hosts, one through ssh: all pass, the GPU test on the GPU host" '[ $rc = 0 ] && has "$(printf "gpu1\tpass\tws")" "$(cat "$T"/archive/*/*/report.tsv)" && has "far: ready" "$out"'
 out=$(FAKE_SSH_DIES=all $FT HEAD good1 good2 2>&1) rc=$?
-check "an unreachable host is said, its units run elsewhere, exit 3" '[ $rc = 3 ] && has "HOST ERROR far: ssh far failed: ssh: connect to host far port 22: Connection refused" "$out" && has "the other hosts take its share" "$out" && has "2 pass" "$out" && has "host errors:" "$out"'
+check "an unreachable host is said, its units run elsewhere, exit 3" '[ $rc = 3 ] && has "HOST ERROR far: git push of $(git -C "$R" rev-parse HEAD | cut -c1-10) to far:$R failed: ssh: connect to host far port 22: Connection refused" "$out" && has "the other hosts take its share" "$out" && has "2 pass" "$out" && has "host errors:" "$out"'
 touch "$F/wsfull"
 out=$(FAKE_SSH_DIES=run $FT HEAD good1 good2 2>&1) rc=$?
 check "a host lost during a batch: its units go back to the queue and run on the other" '[ $rc = 3 ] && has "far b1:" "$out" && has "units back to the queue, host dropped" "$out" && grep -qE "^ +ws +ready +1 batches, +2 tests" <<<"$out" && has "2 pass" "$out"'
+
+# lock.sh with a line: this machine asks for its turn, for what only it can run
+touch "$F/wsfull"; : > "$F/lock.log"
+out=$(timeout 60 $ST HEAD good1 good2 gpu1 2>&1) rc=$?
+check "a line at lock.sh: a run on this machine alone waits its turn there and runs" '[ $rc = 0 ] && has "3 pass" "$out" && has "ws: 2 tests that no other host can run wait their turn in lock.sh" "$out" && grep -q "^build " "$F/lock.log" && grep -q "^gpu-shared " "$F/lock.log"'
+: > "$F/lock.log"
+out=$(timeout 60 $FT HEAD good1 good2 gpu1 2>&1) rc=$?
+check "... with another host in the run it asks for the GPU test alone, the rest goes there" '[ $rc = 0 ] && has "3 pass" "$out" && has "ws: 1 tests that no other host can run" "$out" && [ "$(cut -d" " -f1 "$F/lock.log")" = gpu-shared ] && grep -qE "^ +far +ready +[12] batches, +2 tests" <<<"$out"'
+rm "$F/wsfull"
+
+# a commit that is on this machine alone, and a host whose build folder is in its checkout
+git clone -q "$R" "$T/area/far-xspe"; git -C "$T/area/far-xspe" remote set-url origin "$T/nowhere"
+python3 - "$T/hosts.json" "$T/hosts-p.json" "$T/area" <<'J'
+import json, sys
+d = json.load(open(sys.argv[1])); a = sys.argv[3]
+d['hosts']['far'].update(repo=a + '/far-xspe', src=a + '/farp-src', build='{src}/build-{machine}', build_kept=a + '/build/farp-{machine}')
+json.dump(d, open(sys.argv[2], 'w'))
+J
+git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -q --allow-empty -m "not pushed"
+P="python3 -I $TOOLS/shared-test.py --hosts far --hosts-file $T/hosts-p.json"
+out=$($P HEAD good1 2>&1) rc=$?
+check "a commit that is on no server goes to the other machine by ssh" '[ $rc = 0 ] && has "1 pass" "$out" && [ "$(git -C "$T/area/far-xspe" rev-parse refs/shared-test/slot-1)" = "$(git -C "$R" rev-parse HEAD)" ]'
+check "{src} in \"build\": the build tree is in the slot's checkout, and stays there" '[ -d "$T/area/farp-src/build-ps3/Testing/run-tests" ] && [ ! -e "$T/area/build/farp-ps3" ]'
+mv "$T/area/farp-src/build-ps3" "$T/area/build/farp-ps3"; rm -r "$T/area/build/farp-ps3/Testing"
+out=$($P HEAD good1 2>&1) rc=$?
+check "\"build_kept\": the tree that a slot has there stays in use" '[ $rc = 0 ] && has "1 pass" "$out" && [ -d "$T/area/build/farp-ps3/Testing/run-tests" ] && [ ! -e "$T/area/farp-src/build-ps3" ]'
 
 out=$($ST HEAD 2>&1) rc=$?
 check "no selection is refused" '[ $rc = 2 ] && has "give one selection" "$out"'
@@ -427,25 +458,14 @@ out=$(cat "$T/c.out"; cat "$T/b.out")
 check "... and both end" '[ $rc = 0 ] && has "slot 1 taken after" "$out"'
 
 # a run whose hosts have no room gives its slot to the line, and runs when one frees
-cat > "$T/full-lock.sh" <<'J'
-#!/bin/sh
-if [ -e "${0%/*}/room-full" ] && [ "${PWD##*/}" = wa ]; then echo "lock: builds 8/8 +1"; else exec "${0%/*}/fake/lock.sh" "$@"; fi
-J
-chmod +x "$T/full-lock.sh"
-python3 - "$T/hosts1.json" "$T/hosts-y.json" "$T/full-lock.sh" <<'J'
-import json, sys
-d = json.load(open(sys.argv[1]))
-d['yield_after'] = 1
-d['hosts'] = {'ws': dict(d['hosts']['ws'], lock=sys.argv[3])}
-json.dump(d, open(sys.argv[2], 'w'))
-J
-touch "$T/room-full"
+sed 's/{/{"yield_after": 1, /' "$T/hosts1.json" | sed '2,$s/{"yield_after": 1, /{/' > "$T/hosts-y.json"
+echo "9.00 9.00 9.00 9/100 1" > "$T/busy"
 rm -f "$T/a.out" "$T/c.out"
-(cd "$T/wa" && SHARED_TEST_HOSTS=$T/hosts-y.json exec $ST HEAD good1) > "$T/a.out" 2>&1 & pa=$!
+(cd "$T/wa" && SHARED_TEST_LOADAVG=$T/busy SHARED_TEST_HOSTS=$T/hosts-y.json exec python3 -I $TOOLS/shared-test.py --hosts far HEAD good1) > "$T/a.out" 2>&1 & pa=$!
 wait_for "$T/a.out" "no room" 1
 (cd "$T/wc" && SHARED_TEST_HOSTS=$T/hosts-y.json exec $ST HEAD good2) > "$T/c.out" 2>&1 & pc=$!
 wait $pc; rc=$?
-rm "$T/room-full"
+cp "$F/loadavg" "$T/busy"
 wait $pa; ra=$?
 out=$(cat "$T/a.out")
 check "a run with no room for yield_after gives its slot to the line, takes one again and runs" '[ $rc = 0 ] && [ $ra = 0 ] && has "goes to the line" "$out" && has "1 pass" "$out"'
@@ -558,7 +578,7 @@ ov2 = st.override_cmake_define(['-DFOO=1'], 'XSPE_CTIL_WORKERS', '2')
 ok('override_cmake_define appends missing define', ov2 == ['-DFOO=1', '-DXSPE_CTIL_WORKERS=2'])
 
 # a kept tree takes the commit's own default of what is built, a host's own setting still wins (real cmake)
-class H: repo = src = build = '/x'; adb = github = ''; guest = False; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
+class H: repo = src = build = '/x'; kept = adb = github = ''; guest = False; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
 script = st.prepare_script(H, 'a' * 40, 'ps2')
 ok('prepare_script forgets the kept build options, quoted, before the settings',
    " -U 'XSPE_BUILD_*' -DXSPE_MACHINE=ps2 -DXSPE_ENABLE_TESTING=ON -DXSPE_BUILD_B=OFF" in script)

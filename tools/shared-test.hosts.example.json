@@ -2,12 +2,12 @@
   "archive": "/srv/archive/shared-test",
   "slots": 3,
   "kit_mem_gb": {"ps3": 4},
-  "cost_data": ["/srv/build-area/build/*/Testing/Temporary/CTestCostData.txt"],
+  "cost_data": ["/srv/build-area/wt/*/build*/Testing/Temporary/CTestCostData.txt"],
   "hosts": {
     "ws": {
       "repo": "/srv/build-area/wt/xspe",
       "src": "/srv/build-area/wt/xspe-shared-test",
-      "build": "/srv/build-area/build/xspe-shared-test-{machine}",
+      "build": "{src}/build-{machine}",
       "cap": 6, "speed": 1.0, "gpu": true,
       "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/opt/llvm/bin/clang",
                     "-DXSPE_CTIL_WORKERS=6",
@@ -18,7 +18,7 @@
     },
     "bsdbox": {
       "ssh": "bsdbox",
-      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "/srv/xspe-work/st-build-{machine}",
+      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "{src}/build-{machine}",
       "cap": 8, "nice": 5, "speed": 0.9,
       "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/cc", "-DXSPE_CTIL_WORKERS=4",
                     "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
@@ -26,7 +26,7 @@
     },
     "quietbox": {
       "ssh": "quietbox",
-      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "/srv/xspe-work/st-build-{machine}",
+      "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "{src}/build-{machine}",
       "cap": 2, "nice": 19, "pin": "0-1", "speed": 0.45, "mem_gb": 4,
       "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/clang", "-DXSPE_CTIL_WORKERS=2",
                     "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
