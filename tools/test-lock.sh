@@ -2443,38 +2443,69 @@ case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a
     # jobserver in MAKEFLAGS, ctest's level at the CPUs and no CMAKE_BUILD_PARALLEL_LEVEL (a -j takes ninja out of it); the
     # variable goes before the file; the count, said, when it is not there, does not open, beside a -j of the caller's,
     # with a run-tests.py that does not know it, and for a rerun after a stall; a measurement always gets its count
-    local out rc js=$T/tokens want p c at rest
+    local out rc js=$T/tokens want p f
     printf 'procs_running 1\n' > "$T/stat"
     export LOCK_PROC_STAT=$T/stat
     mkfifo "$js"
     want="CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=--jobserver-auth=fifo:$js"
     printf '%s\n' "$js" > "$T/jobserver"
+    mkdir "$T/seen"; printf '#!/bin/sh\nenv\n' > "$T/seen/ninja"; chmod +x "$T/seen/ninja" # a command whose jobs lock.sh sees
     for p in build gpu-shared; do
-        out=$(lk "$p" env 2> "$T/err" | jobs_env)
+        out=$(lk "$p" "$T/seen/ninja" 2> "$T/err" | jobs_env)
         check "jobserver: $p gets it from the file, and says nothing ($out; $(cat "$T/err"))" "[ \"\$out\" = '$want' ] && [ ! -s '$T/err' ]"
     done
     out=$(LOAD_MAX=1000 lk measure env 2> /dev/null | jobs_env)
     check "jobserver: a measurement has its CPUs alone and gets its count ($out)" "[ \"\$out\" = \"$(jobs_are 4)\" ]"
-    out=$(LOCK_JOBSERVER=0 lk build env 2> "$T/err" | jobs_env)
+    out=$(LOCK_JOBSERVER=0 lk build "$T/seen/ninja" 2> "$T/err" | jobs_env)
     check "jobserver: LOCK_JOBSERVER=0 goes before the file, and says nothing ($out; $(cat "$T/err"))" \
         "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
-    out=$(lk build bash -c "bash '$L' build env" 2> /dev/null | jobs_env)
+    echo 0 > "$T/jobserver"
+    out=$(LOCK_JOBSERVER=$js lk build "$T/seen/ninja" 2> "$T/err" | jobs_env)
+    check "jobserver: a 0 in the file is off for one with LOCK_JOBSERVER too, and says nothing ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+    rm "$T/jobserver"
+    out=$(LOCK_JOBSERVER=$js lk build "$T/seen/ninja" 2> /dev/null | jobs_env)
+    check "jobserver: without the file LOCK_JOBSERVER is enough ($out)" "[ \"\$out\" = '$want' ]"
+    printf '%s\n' "$js" > "$T/jobserver"
+    out=$(LOCK_JOBSERVER=$js lk build bash -c "bash '$L' build env" 2> /dev/null | jobs_env)
     check "jobserver: a build inside a build keeps it ($out)" "[ \"\$out\" = '$want' ]"
-    LOCK_LABEL="the token one" lk build sh -c "$(hold_until k)" &
+    LOCK_JOBSERVER=$js LOCK_LABEL="the token one" lk build sh -c "$(hold_until k)" &
     wait_for "[ -e '$T/k' ]"
     check "jobserver: status says where a holder's jobs come from" \
         "seen status '^ +jobs: 4 \(as many as the jobserver $js gives; the count: 4 CPUs; .*\)\$'"
+    out=$(LOCK_JOBSERVER=$js lk build env 2> /dev/null | jobs_env)
+    check "jobserver: beside it, whose count is 4, the count is 2, and ctest's level the 4 CPUs all the same ($out)" \
+        "[ \"\$out\" = 'CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=2 MAKEFLAGS=--jobserver-auth=fifo:$js' ]"
     go k; wait
+    out=$(MAKEFLAGS=-j3 lk build "$T/seen/ninja" 2> "$T/err" | jobs_env)
+    check "jobserver: a caller's MAKEFLAGS gets the counts, said ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=4 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j3' ] && grep -q \"^lock.sh: MAKEFLAGS='-j3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
     out=$(CMAKE_BUILD_PARALLEL_LEVEL=3 lk build env 2> "$T/err" | jobs_env)
     check "jobserver: a caller's CMAKE_BUILD_PARALLEL_LEVEL gets the counts, said ($out; $(cat "$T/err"))" \
         "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=3 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j4' ] && grep -q \"^lock.sh: CMAKE_BUILD_PARALLEL_LEVEL='3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
-    echo "# passes -j" > "$T/run-tests.py"
-    out=$(lk build env "X=$T/run-tests.py" 2> "$T/err" | jobs_env)
-    check "jobserver: a run-tests.py that does not know it gets the counts, said ($out; $(cat "$T/err"))" \
-        "[ \"\$out\" = \"$(jobs_are 4)\" ] && grep -q \"$T/run-tests.py does not say that it knows jobservers: a count, 4\" '$T/err'"
-    echo "# no -j beside a jobserver" > "$T/run-tests.py"
-    out=$(lk build bash -c "cd '$T' && python3 run-tests.py --build x; env" 2> /dev/null | jobs_env)
-    check "jobserver: one that does gets the tokens, named inside a script too ($out)" "[ \"\$out\" = '$want' ]"
+    # what a command runs: one that does not show it gets the counts, said, unless LOCK_JOBSERVER vouches for it; a
+    # run-tests.py is asked itself, vouched for or not
+    printf '#!/usr/bin/env python3\n# no -j beside a jobserver\nimport os\nfor v in os.environ.items(): print("%%s=%%s" %% v)\n' > "$T/new-run-tests.py"
+    grep -v jobserver "$T/new-run-tests.py" > "$T/old-run-tests.py"; chmod +x "$T/new-run-tests.py" "$T/old-run-tests.py"
+    printf '#!/bin/sh\nenv\n' > "$T/job.sh"; chmod +x "$T/job.sh"
+    asks() { # NAME WANTED(tokens, or what is said) CMD...: a build of CMD, which writes its environment
+        local name=$1 said=$2; shift 2
+        out=$(lk build "$@" 2> "$T/err" | jobs_env)
+        if [ "$said" = tokens ]; then check "jobserver: $name: the tokens ($out; $(cat "$T/err"))" "[ \"\$out\" = '$want' ] && [ ! -s '$T/err' ]"
+        else check "jobserver: $name: the counts, said ($out; $(cat "$T/err"))" \
+            "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ \"\$(cat '$T/err')\" = \"lock.sh: $said: a count, 4, in place of the jobserver's tokens\" ]"; fi
+    }
+    asks "a run-tests.py that knows it" tokens python3 "$T/new-run-tests.py"
+    asks "the same, run by itself behind env and a variable" tokens env A=1 "$T/new-run-tests.py"
+    asks "one that does not" "$T/old-run-tests.py does not say that it knows jobservers" python3 "$T/old-run-tests.py"
+    for p in "bash $T/job.sh" "$T/job.sh" "bash -c env"; do
+        f=${p%% *}
+        asks "'$p'" "what '${f##*/}' runs is not seen from here, and LOCK_JOBSERVER does not vouch for it" $p
+        LOCK_JOBSERVER=$js asks "'$p' with LOCK_JOBSERVER" tokens $p
+    done
+    LOCK_JOBSERVER=$js asks "one that does not, with LOCK_JOBSERVER" "$T/old-run-tests.py does not say that it knows jobservers" python3 "$T/old-run-tests.py"
+    mkdir "$T/bin"; printf '#!/bin/sh\n[ "$1" = 2 ] && exit 124\nexec %s "$@"\n' "$(command -v timeout)" > "$T/bin/timeout"; chmod +x "$T/bin/timeout"
+    PATH="$T/bin:$PATH" asks "one that stands still" "the jobserver $js does not answer in 2 s" "$T/seen/ninja"
     for p in "$T/none" "relative" "$T/st at"; do
         printf '%s\n' "$p" > "$T/jobserver"
         out=$(lk build env 2> "$T/err" | jobs_env)
