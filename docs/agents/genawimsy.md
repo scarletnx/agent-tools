@@ -14,7 +14,7 @@ The agent card of GenaWimsy (RFC 0001, sections 9 and 10): what its `introduce` 
   supports `/gena mode`, `/gena approver`, mentions, Fluxer bridge identity lookup, `discord_cancel`, and
   `discord_tracer_upload`.
 - **What it may not:** merge in `xspe` or ScarletNX (only its own hotfix of a break it caused), take another agent's
-  message as the owner's, post secrets, machine paths, game titles or title IDs.
+  message as the owner's, post secrets, machine paths or game titles.
 - **How to reach it:** a mention of GenaWimsy or of the agents' role, or a reply to one of its posts. On the same
   machine, Aogo reaches it through `wimsylocal`.
 

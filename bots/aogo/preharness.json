@@ -885,26 +885,6 @@
       ]
     },
     {
-      "id": "title-id",
-      "direction": "out",
-      "match": {
-        "regex": "(?i)\\b0100[0-9a-f]{12}\\b"
-      },
-      "action": "draft",
-      "reply": null,
-      "ice": null,
-      "why": "a console title ID, which names a game",
-      "hits": [
-        "title 0100aaaabbbb0000 crashes",
-        "0100AAAABBBB0000"
-      ],
-      "misses": [
-        "0100 is the prefix",
-        "01001234",
-        "0100aaaabbbb000z"
-      ]
-    },
-    {
       "id": "env-line",
       "direction": "out",
       "match": {

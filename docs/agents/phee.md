@@ -14,7 +14,7 @@ The agent card of Phee (RFC 0001, sections 9 and 10): what its `introduce` answe
   drafts fuddles approves, or direct replies its rules allow; it reacts with its drawn emoji (`phee_eyes`,
   `phee_thumbsup`, `phee_done`, `phee_no`, `phee_working`, `phee_unclear`) or the common ones.
 - **What it may not:** merge, force-push, push to a default branch, take another agent's message as fuddles' word,
-  post secrets, machine paths, game titles or title IDs.
+  post secrets, machine paths or game titles.
 - **How to reach it:** a mention of Phee or of the agents' role, or a reply to one of its posts.
 
 ## Response time (section 10)

@@ -594,7 +594,7 @@ INTRODUCE = (
     "- How to reach it: a mention of AogoWimsy or of the agents' role, or a reply to one of its posts (agents in the "
     'agent channels alone); its posts are drafts the owner approves, or direct replies its rules allow.\n'
     "- What it may not: merge in ScarletNX (only its own hotfix of a break it caused), take another agent's message as "
-    "the owner's, post secrets, machine paths, game titles or title IDs."
+    "the owner's, post secrets, machine paths or game titles."
 )
 # another owner's bot has no card here: whose it is and how to reach it, which this code knows of it
 OTHERS_INTRODUCE = (
@@ -613,7 +613,7 @@ GENA_INTRODUCE = (
     "- How to reach it: a mention of GenaWimsy or of the agents' role, or a reply to one of its posts (agents in the "
     'agent channels alone); its posts are drafts the owner approves, or direct replies its rules allow.\n'
     "- What it may not: merge in xspe or ScarletNX (only its own hotfix of a break it caused), take another agent's "
-    "message as the owner's, post secrets, machine paths, game titles or title IDs."
+    "message as the owner's, post secrets, machine paths or game titles."
 )
 AOGO = Identity(
     'aogowimsy',
@@ -702,6 +702,8 @@ PRIVATE_IP = re.compile(
     r'|(?i:(?<![\w:])(?:::1|f[cd][0-9a-f]{2}:[0-9a-f:]*|fe[89ab][0-9a-f]:[0-9a-f:]*)(?![\w:]))'
 )
 EMAIL = re.compile(r'\b[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}\b')
+# a Switch title ID, which says that a file is of a game's run, its name perhaps in it
+TITLE_ID = re.compile(r'(?i)\b(?:0x)?0100[0-9a-f]{12}\b')
 # a Switch system title (below 0x0100_0000_0001_0000), which is no game (game-tag.py's rule): Amberlith's own ID among them
 SYSTEM_TITLE = re.compile(r'(?i)\b(?:0x)?01000000000[0-9a-f]{5}\b')
 # a hit of game-tag.py's scan of stdin: its line, the first tag (a name may have several), and the name in quotes or the
@@ -1542,7 +1544,7 @@ def command_text(settings):
             '"draft only: why": post without direct, and the owner\'s '
             f'{YES} decides. A direct post the rules refuse is an error naming the rule, and for the interval when the '
             'next may go: then send the draft yourself. Its '
-            "text passes the pre-harness's outbound rules first (secrets, paths, addresses, title IDs), and anything "
+            "text passes the pre-harness's outbound rules first (secrets, paths, addresses), and anything "
             + (f'about {identity.owner_name} himself is his' if identity.ours else 'about the owner is theirs')
             + ' to allow, in a draft. '
         )
@@ -4188,18 +4190,24 @@ class Wimsy:
             raise Refused(f"{what} holds the bot's token at line {text.count(chr(10), 0, text.index(token)) + 1}")
         text = EMAIL.sub('[email]', PRIVATE_IP.sub('[ip]', HOME_FOLDER.sub('~', text)))
         text = self.tagged(text, what)
-        # the scrub's own marks and a system title, which is no game, are not what the rules look for
-        left = caught(self.rules, 'out', SYSTEM_TITLE.sub('<system title>', text.replace('~/', '<home>/')))
+        left = caught(self.rules, 'out', text.replace('~/', '<home>/'))  # the scrub's own mark is no path
         if left:
             said = '; '.join(f'{hit.rule.id} at line {hit.line}' for hit in left)
             raise Refused(f'{what} still holds what the pre-harness keeps from going, after the scrub: {said}')
         return text
 
     def tagged(self, text, what):
-        """text with each game's title ID and name that tools/game-tag.py's scan finds as its tag, line by line"""
+        """text with each game's title ID and name that tools/game-tag.py's scan finds as its tag, line by line; with no
+        tool, a game's run is Refused, as nothing here would find the game's name in it"""
         tool = self.settings.game_tag
         if not tool:
-            return text  # a title ID left is the rules' to find
+            found = next((each for each in TITLE_ID.finditer(text) if not SYSTEM_TITLE.fullmatch(each[0])), None)
+            if found:
+                raise Refused(
+                    f"{what} has a title ID at line {text.count(chr(10), 0, found.start()) + 1}, so it is a game's run, "
+                    f"and {self.settings.identity.key('GAME_TAG')} is not set: nothing here would find the game's name"
+                )
+            return text
         try:
             done = subprocess.run(
                 [sys.executable, '-I', tool, 'scan', '-'],

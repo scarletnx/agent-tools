@@ -10,8 +10,6 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   (excluding `gen/`) for near-duplicate 8-gram token runs across areas (leads to read, not verdicts). Gate test
   `tools/test-dup-scan.sh`.
 - `tools/test-bots.sh` runs the unit test suites of every package in `bots/` (`aogo`, `gena`, `xuji`, `local`).
-- `tools/test-no-title-ids.sh` refuses any real-shaped title ID in tracked files (allowing only the made-up test ID
-  `0100aaaabbbb0000`).
 
 ## Git and GitHub
 
@@ -19,6 +17,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   or falls back to a plain-token config (`GH_CONFIG_DIR=~/.config/gh-plain`) when headless; `--env` prints shell exports.
 - `tools/ready-after-tests.sh PR TREE NAMES [--wait FILE PATTERN]... [--body FILE] [--repo OWNER/REPO]` waits for a
   build/test run to finish green and then marks a draft pull request Ready for review (for repos without GitHub CI).
+  When it is not green it comments what failed, unless the comment names a game (a title ID may go out). Gate test
+  `tools/test-ready-after-tests.sh`.
 
 ## The machine
 

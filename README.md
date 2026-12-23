@@ -15,10 +15,9 @@ Each one runs on any machine that builds ScarletNX, and each has a gate test bes
 
 - **No machine in the code.** A path comes from a variable or an argument, never from a home folder. The build area
   is `SNX_AREA`.
-- **No game names.** A game is named by its tag (ScarletNX's `tools/game-tag.py`), never by its title, nickname or
-  title ID, in code, tests, commits and pull requests; a test that needs an ID-shaped name uses the made-up
-  `0100aaaabbbb0000` (`tools/test-no-title-ids.sh` refuses any other). The tables of games a tool plays stay on each
-  machine: this repository carries their format and an example.
+- **No game names.** A game's title or nickname stays out of code, tests, commits and pull requests. Its title ID, with
+  the machine it is of, is fine, and so is its tag (ScarletNX's `tools/game-tag.py`), which nothing asks for. The tables
+  of games a tool plays stay on each machine: this repository carries their format and an example.
 - **Errors show.** A refused value is named with the one in effect. Nothing falls back quietly.
 - **A fix ships its test**, which fails without the fix.
 
@@ -28,8 +27,7 @@ Each one runs on any machine that builds ScarletNX, and each has a gate test bes
 for t in tools/test-*.sh; do bash "$t" || echo "FAILED: $t"; done
 ```
 
-This includes `tools/test-bots.sh` (all unit suites in `bots/`) and `tools/test-no-title-ids.sh`. The CI runs the same
-loop on every pull request. A pull request merges on green, by rebase.
+This includes `tools/test-bots.sh` (all unit suites in `bots/`). The CI runs the same loop on every pull request. A pull request merges on green, by rebase.
 
 ## License
 

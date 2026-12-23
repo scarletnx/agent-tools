@@ -59,8 +59,9 @@ WebSocket of its own: heartbeats, resume after a drop, a fresh session when Disc
 folder (`/home/<user>`, `/root`) as `~`, a private address as `[ip]`, an e-mail address as `[email]`, and each game's
 title ID and name as its tag, as the ScarletNX workspace's `tools/game-tag.py` scan finds and tags them
 (`AOGOWIMSY_GAME_TAG`, its path); a file is refused when the bot's token is in it, or when an outbound rule still finds
-something after the scrub, naming the rule and the line, never the text (a system title, which is no game, and the
-scrub's own `~/` pass). 60 an hour at most (Tracer takes 100 of an agent's), the next one's time said past them. Tracer answers in the channel: a report per run, its build marked, or why it made none (wimsy-core's `docs/TRACER.md`, "An agent's run of a build"). Returns `status`, `build`, `files`, `link`, `message`, `channel` and `left`, the uploads left this hour; AogoWimsy alone |
+something after the scrub, naming the rule and the line, never the text (the scrub's own `~/` passes), or when it has a
+game's title ID and no `AOGOWIMSY_GAME_TAG` is set, as nothing would find the game's name in it (a system title is no
+game's). 60 an hour at most (Tracer takes 100 of an agent's), the next one's time said past them. Tracer answers in the channel: a report per run, its build marked, or why it made none (wimsy-core's `docs/TRACER.md`, "An agent's run of a build"). Returns `status`, `build`, `files`, `link`, `message`, `channel` and `left`, the uploads left this hour; AogoWimsy alone |
 
 `from` (a list of ids, each the owner, someone he trusts or one he allowed; anyone else is an error naming the id, and
 someone muted or iced one naming why) narrows read and wait to those authors: the others join the count of the left
@@ -236,7 +237,7 @@ the tests run them too. Adding a rule is adding a block with its examples.
   never the text. The last 500 messages that reached it are kept for that, in memory: an edit after a restart is not
   told.
 - Out, on a direct post's text: Discord, GitHub, `sk-` and AWS keys, private key blocks, long secrets after `key=`,
-  `token=` or `password=`, this machine's paths, private and loopback addresses, e-mail addresses, title IDs, the env
+  `token=` or `password=`, this machine's paths, private and loopback addresses, e-mail addresses, the env
   file's lines, and the bot's own token: a hit is an error naming the rule, its line and letter, never the text, and
   the session sends a draft the owner sees.
 
@@ -337,7 +338,7 @@ Its settings, a line each of its env file, `~/.config/aogowimsy/aogowimsy.env` u
 | `AOGOWIMSY_TRACER_CHANNEL` | none: no upload | Tracer's channel, where `discord_tracer_upload` posts a run's files |
 | `AOGOWIMSY_BRIDGE_URL` | none: a webhook's message is a bot's, dropped | `http://host:port`, the Fluxer bridge's links service (scarletnx/wimsy-core, `docs/FLUXCORD.md`, "Who wrote a bridged message"), asked who wrote each webhook's message addressed to AogoWimsy, and each one `discord_read`, `discord_wait` and `discord_attachments` give; 6 s at most, and for 30 s after a failure the next are answered by it, unasked |
 | `AOGOWIMSY_BRIDGE_SECRET` | none; needed with `AOGOWIMSY_BRIDGE_URL` | the absolute path of a file, 600 or stricter, holding the secret (32 letters or more) the requests and the answers are signed with, the same as the service's `fluxcord_link_secret` |
-| `AOGOWIMSY_GAME_TAG` | none: a file with a game's title ID is refused | the absolute path of the ScarletNX workspace's `tools/game-tag.py`, whose scan tags each game's title ID and name in an uploaded run |
+| `AOGOWIMSY_GAME_TAG` | none: a file with a game's title ID is refused, as nothing would find the game's name | the absolute path of the ScarletNX workspace's `tools/game-tag.py`, whose scan tags each game's title ID and name in an uploaded run |
 | `AOGOWIMSY_ADMIN_ROLE` | `1558904297293353020` (the server's moderators) | the role that question pings besides the agent; it must let anyone mention it (Server Settings, Roles), or the bot have Mention Everyone, or the post goes and pings no one of it |
 | `AOGOWIMSY_ROLES` | the role Discord made for the bot alone | `id,id`: roles whose mention is a mention of AogoWimsy, as the server's agents' role (`1566875769764970676`); a message mentioning one of them is addressed to it, as one mentioning the bot is (a stranger's call too, greeted) |
 | `AOGOWIMSY_GREET_HOURS` | `24` | 1 to 720: hours before the greeting goes to the same person again |
