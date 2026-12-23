@@ -2497,6 +2497,9 @@ case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a
     }
     asks "a run-tests.py that knows it" tokens python3 "$T/new-run-tests.py"
     asks "the same, run by itself behind env and a variable" tokens env A=1 "$T/new-run-tests.py"
+    asks "as shared-test.py starts it, by its name in the tree" tokens env -u DISPLAY -u WAYLAND_DISPLAY python3 new-run-tests.py --build x
+    asks "an old one started so" "old-run-tests.py does not say that it knows jobservers" env -u DISPLAY python3 old-run-tests.py
+    asks "a script behind env -u" "what 'job.sh' runs is not seen from here, and LOCK_JOBSERVER does not vouch for it" env -u DISPLAY "$T/job.sh"
     asks "one that does not" "$T/old-run-tests.py does not say that it knows jobservers" python3 "$T/old-run-tests.py"
     for p in "bash $T/job.sh" "$T/job.sh" "bash -c env"; do
         f=${p%% *}
