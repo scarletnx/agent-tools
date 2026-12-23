@@ -5835,7 +5835,7 @@ class Wimsy:
         if asker == settings.owner:
             text += '\n' + HELP_OWNER.format(command=identity.command)
             text += HELP_MODES.format(command=identity.command) if identity.modes else ''
-            if len(text) > LIMIT and not identity.ours:  # a long GREETING: the owner knows whose the bot is
+            if len(text) > LIMIT:  # Discord would refuse it, and the owner knows whose the bot is
                 text = text.removeprefix(said + '\n')
         return text
 

@@ -308,9 +308,7 @@ class FakeDiscord:
             return 400, {'code': 50035, 'message': 'Invalid Form Body', 'errors': {'attachments': {}}}, {}
         content = body.get('content', '')
         if len(content) > 2000:
-            message = 'Must be 2000 or fewer in length.'
-            errors = {'content': {'_errors': [{'code': 'BASE_TYPE_MAX_LENGTH', 'message': message}]}}
-            return 400, {'code': 50035, 'errors': errors, 'message': 'Invalid Form Body'}, {}
+            return too_long('content')
         reference = body.get('message_reference')
         if reference and not self.find(channel, reference['message_id']):
             return 400, {'code': 50035, 'message': 'Invalid Form Body', 'errors': {}}, {}
@@ -399,8 +397,17 @@ class FakeDiscord:
             return 401, {'message': 'Invalid interaction token', 'code': 50027}, {}
         if number in self.answers:
             return 400, {'message': 'Interaction has already been acknowledged.', 'code': 40060}, {}
+        if len(body['data'].get('content', '')) > 2000:
+            return too_long('data')
         self.answers[number] = body
         return 204, None, {}
+
+
+def too_long(field):
+    """Discord's refusal of a text over its 2,000 letters"""
+    message = 'Must be 2000 or fewer in length.'
+    errors = {field: {'_errors': [{'code': 'BASE_TYPE_MAX_LENGTH', 'message': message}]}}
+    return 400, {'code': 50035, 'errors': errors, 'message': 'Invalid Form Body'}, {}
 
 
 def form_body(kind, raw):
@@ -3186,13 +3193,27 @@ class Commands(Owned):
     def test_help_answers_anyone_alone_with_the_greetings_line_and_how_to_ask_the_owner_with_his_commands(self):
         self.assertEqual(self.use(STRANGER, 'help'), f'{LINE}\n{HELP_TEXT}')
         self.assertEqual(self.use(FRIEND, 'help'), f'{LINE}\n{HELP_TEXT}')
-        self.assertEqual(self.use(OWNER, 'help'), f'{LINE}\n{HELP_TEXT}\n{OWNERS_HELP}')
+        # with the greeting's line it is over the 2,000 letters Discord takes, so the owner's goes without it
+        self.assertGreater(len(f'{LINE}\n{HELP_TEXT}\n{OWNERS_HELP}'), aw.LIMIT)
+        self.assertEqual(self.use(OWNER, 'help'), f'{HELP_TEXT}\n{OWNERS_HELP}')
         answers = [r for r in self.fake.requests if r[1].startswith('/interactions/')]
         self.assertEqual(len(answers), 3)  # answered without the bot's token: the fake refuses one that has it
         self.assertEqual(self.pushes, [])  # the session hears nothing of a help
         self.assertEqual(self.logs[-1], f'commands: /aogo help answered in channel {GENERAL}')
         self.assertNotIn(STRANGER, ' '.join(self.logs))
         self.assertFalse(any('token-' in line for line in self.logs))
+
+    def test_every_help_of_our_bots_is_within_what_discord_takes(self):
+        """the owner's and anyone's, for each of the three, with an id as long as Discord may give one"""
+        for identity in aw.IDENTITIES:
+            self.bot.settings = self.settings._replace(identity=identity)
+            self.bot.known['me'] = '9' * 20
+            for asker in (OWNER, FRIEND):
+                with self.subTest(identity=identity.title, asker=asker):
+                    told = self.bot.help(asker)
+                    self.assertLessEqual(len(told), aw.LIMIT)
+                    self.assertIn(f'mention <@{"9" * 20}> with what you need', told)
+                    self.assertEqual(f'/{identity.command} untrust user' in told, asker == OWNER)
 
     def test_help_for_a_stranger_keeps_the_greetings_limits_apart_from_the_greeting(self):
         self.heard(GENERAL, STRANGER, '<@1000000000000000001> hi', mentions=[BOT])  # greeted: help is counted apart
@@ -3205,7 +3226,7 @@ class Commands(Owned):
             self.use(CALLERS[9], 'help'), 'Help was asked 10 times in the last hour, 10 at most: ask later.'
         )
         for _ in range(3):  # the owner and the listed users are never held back
-            self.assertEqual(self.use(OWNER, 'help'), f'{LINE}\n{HELP_TEXT}\n{OWNERS_HELP}')
+            self.assertEqual(self.use(OWNER, 'help'), f'{HELP_TEXT}\n{OWNERS_HELP}')
             self.assertEqual(self.use(FRIEND, 'help'), f'{LINE}\n{HELP_TEXT}')
         self.now += 24 * 3600
         self.assertEqual(self.use(STRANGER, 'help'), f'{LINE}\n{HELP_TEXT}')
