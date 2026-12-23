@@ -151,9 +151,6 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   clock every 30 s. The person's word (`set present|away`, for HOURS, by default 2 for present and 12 for away) wins
   over the signals until it ends; it lives in `PRESENCE_STATE_DIR/state` (`~/.local/state/presence` by default). Gate
   test `tools/test-presence.sh` (a fake /proc, /sys and clock: `PRESENCE_PROC`, `PRESENCE_SYS`, `PRESENCE_NOW`).
-- `tools/replace-live.sh NEW TARGET` replaces a running script atomically by rename on the same filesystem so running
-  shells keep the old inode; refuses symlinks, non-regular files and cross-filesystem moves. Gate test
-  `tools/test-replace-live.sh`.
 - `tools/shared-test.py SHA [NAME... | --tests-from-file F | -R RE | --range A..B] [--hosts NAME,NAME...]
   [--machine M] [--dry-run] [--timeout S] [--no-wait] [--accept | --accept-into DIR]` one queue of xspe tests at one commit, run on every machine at once (this
   one included). The selection is resolved here, in this machine's tree configured at SHA (xspe's
