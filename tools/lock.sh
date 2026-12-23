@@ -123,6 +123,17 @@
 # LOCK_JOBS, which records none, for 1). A variable of the four the caller set (not empty) is kept, said in one line
 # with N; LOCK_JOBS so set is the count (a whole number from 1 to 999; any other value stops the call). A request inside
 # another keeps what that one gave. status shows each holder's jobs under its command.
+# LOCK_JOBSERVER (or the file jobserver in the lock folder, for every request at once: one line, the same values): the jobs
+# of a build and of a gpu-shared test come from a GNU make jobserver that the whole machine shares, a token a job, asked for
+# as each job starts, in place of a count guessed once. 1 is /dev/steve (Gentoo's dev-build/steve, which takes back the
+# tokens of a process that died; a plain fifo loses them), an absolute path another one, 0 or empty none; the variable goes
+# before the file, and any other value in it stops the call. The command then gets MAKEFLAGS=--jobserver-auth=fifo:PATH,
+# which make, ninja, ctest and cargo take, CTEST_PARALLEL_LEVEL = the CPUs (ctest without it runs one test at a time), the
+# count N in LOCK_JOBS alone, for what asks no jobserver, and no CMAKE_BUILD_PARALLEL_LEVEL, for a -j takes ninja out of
+# it. Each program has one job of its own besides, so up to one more a request runs. The slots, the gates, the stall watch,
+# measure, gpu and device are as without it. A request gets its count as ever, and says why in one line, when PATH is no
+# jobserver or does not open, when its caller set MAKEFLAGS or CMAKE_BUILD_PARALLEL_LEVEL, when it runs again after a
+# stall, and when its command names a run-tests.py from before that knew jobservers, which would give ninja every CPU.
 # The stall watch (DraVee, 2026-12-15): while a build or a gpu-shared test is in its command's first LOCK_STALL_WINDOW
 # (minutes, default 3, 0 off), its lock.sh looks at the machine each second. Once it has stalled for LOCK_STALL_FOR
 # seconds (default 15) in a row (procs_running past 2 x the CPUs, the cpu pressure's some avg10 at 90% or more, or the
@@ -900,6 +911,7 @@ gate_given() { # LOCK_RUNNABLE_MAX in rmax (default 1.5 x the CPUs, 0 off), LOCK
             "from the CPUs free as the command starts" >&2
         return 2
     fi
+    jobserver_given || return 2
     agap=${LOCK_ADMIT_GAP-10}
     if ! [[ $agap =~ ^[0-9]{1,4}$ ]]; then
         echo "lock.sh: LOCK_ADMIT_GAP='$agap' is not whole seconds from 0 to 9999; unset, it is 10" >&2
@@ -1028,9 +1040,38 @@ jobs_used() { # REQ: in jused what the other requests whose command runs count f
         jused=$((jused + w)) jheld=$((jheld + 1))
     done
 }
-jobs_grant() { # REQ MODE: in jenv the assignments that give request REQ's command its jobs (those the caller set left
+jobserver_given() { # in js the jobserver's path from LOCK_JOBSERVER, else from the file jobserver; empty for none. 2 when the
+    # variable is no such value, named; what the file says is looked at as each command starts (jobserver_not), so that a
+    # slip of the pen in it stops nobody's build
+    js=
+    if [ -n "${LOCK_JOBSERVER+set}" ]; then js=$LOCK_JOBSERVER
+    elif [ -e "$LOCKDIR/jobserver" ]; then read -r js < "$LOCKDIR/jobserver"; fi
+    case $js in
+        ''|0) js= ;;
+        1) js=/dev/steve ;;
+        *[[:space:]]*|[!/]*)
+            [ -n "${LOCK_JOBSERVER+set}" ] || return 0
+            echo "lock.sh: LOCK_JOBSERVER='$js' is not 1 (/dev/steve), 0 (none) or an absolute path with no blank; unset," \
+                "the file $LOCKDIR/jobserver says it, and without one there is no jobserver" >&2
+            return 2 ;;
+    esac
+}
+jobserver_not() { # CMD...: in jnot why this request's jobs do not come from the jobserver $js, empty when they do
+    local a f
+    jnot=
+    if ! [[ $js =~ ^/[^[:space:]]*$ ]] || ! { [ -c "$js" ] || [ -p "$js" ]; }; then jnot="there is no jobserver at '$js'"; return; fi
+    { : <> "$js"; } 2>/dev/null || { jnot="the jobserver $js does not open for $(id -un)"; return; }
+    [ -z "${MAKEFLAGS:-}" ] || { jnot="MAKEFLAGS='$MAKEFLAGS' given"; return; }
+    [ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ] || { jnot="CMAKE_BUILD_PARALLEL_LEVEL='$CMAKE_BUILD_PARALLEL_LEVEL' given"; return; }
+    for a; do
+        [[ $a =~ ([^[:space:]\'\"\;=]*run-tests\.py) ]] || continue
+        f=${BASH_REMATCH[1]}
+        grep -q jobserver "$f" 2>/dev/null || { jnot="$f does not say that it knows jobservers"; return; }
+    done
+}
+jobs_grant() { # REQ MODE [CMD...]: in jenv the assignments that give request REQ's command its jobs (those the caller set left
     # out, said in one line beside the count computed), and REQ's jobs mark written. 2 when the CPU count cannot be read
-    local v given= gnames= n j w how run used room share s c o
+    local v given= gnames= n j w how run used room share s c o js= jnot=
     jenv=()
     slots_auto || return 2
     case $2 in
@@ -1055,12 +1096,24 @@ jobs_grant() { # REQ MODE: in jenv the assignments that give request REQ's comma
             # stopped by the stall watch: it runs again with the half it was given, whatever the room
             started "$1"
             if read -r s c o 2>/dev/null < "$P/$1.jobcap" && [ -n "$since" ] && [ "$s" = "$since" ]; then
-                how="a rerun after a stall, half of $o; the room gave $n: $how" n=$c
+                how="a rerun after a stall, half of $o; the room gave $n: $how" n=$c jnot="a rerun after a stall"
+            fi
+            jobserver_given || return 2
+            if [ -n "$js" ]; then
+                [ -n "$jnot" ] || jobserver_not "${@:3}"
+                if [ -n "$jnot" ]; then echo "lock.sh: $jnot: a count, $n, in place of the jobserver's tokens" >&2; js=
+                else how="as many as the jobserver $js gives; the count: $how"; fi
             fi ;;
     esac
     for v in LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS; do
         if [ -n "${!v:-}" ]; then given="$given${given:+, }$v='${!v}'" gnames="$gnames${gnames:+,}$v"; continue; fi
-        if [ "$v" = MAKEFLAGS ]; then jenv+=("MAKEFLAGS=-j$n"); else jenv+=("$v=$n"); fi
+        case ${js:+js-}$v in
+            js-MAKEFLAGS) jenv+=("MAKEFLAGS=--jobserver-auth=fifo:$js") ;;
+            js-CTEST_PARALLEL_LEVEL) jenv+=("$v=$ncpu") ;;
+            js-CMAKE_BUILD_PARALLEL_LEVEL) ;;
+            MAKEFLAGS) jenv+=("MAKEFLAGS=-j$n") ;;
+            *) jenv+=("$v=$n") ;;
+        esac
     done
     [ -z "$given" ] || echo "lock.sh: $given given, kept over the computed $n jobs ($how)" >&2
     j=${LOCK_JOBS:-$n}
@@ -1139,6 +1192,7 @@ stall_stop() { # STREAK: the stall has lasted since STREAK (us): under the stall
     mys=$since0
     if requeue_one "$best" "$bl" "the machine stalled" "$note" > /dev/null 2>&1; then
         printf '%s %s %s\n' "${EPOCHREALTIME/[.,]/}" "$best" "$bl" > "$STALLED.$$" && mv -f "$STALLED.$$" "$STALLED"
+        printf '%(%F %T)T\t%s\t%s\t%s\n' -1 "$bj" "$sw" "$bl" >> "$LOCKDIR/stalls" # kept, to count them by day
         exec {sfd}>&-; return 0
     fi
     rm -f "$P/$best.jobcap"
@@ -3006,7 +3060,7 @@ case $mode in
         req=${LOCK_RUN_FOR:-}
         run_for || exit 2
         nice19
-        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
+        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build "$@" || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
         hide_dri
         exec "${nodri[@]}" "${nice19[@]}" "$@" ;;
@@ -3020,7 +3074,7 @@ case $mode in
         run_for || exit 2
         cpu_holders
         nice19
-        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build || exit 2; fi
+        if [ -n "$req" ] && [ -z "$(outer_of "$req")" ]; then jobs_grant "$req" build "$@" || exit 2; fi
         [ "${#jenv[@]}" = 0 ] || export "${jenv[@]}"
         hide_dri
         if [ "$hx" = 1 ]; then exec "${nodri[@]}" taskset -c "$BC" "${nice19[@]}" "$@"; else exec "${nodri[@]}" "${nice19[@]}" "$@"; fi ;;
@@ -3040,7 +3094,7 @@ case $mode in
         while :; do
             # This process holds both locks: a signal goes on to the command, and the GPU stays locked until it ends.
             # The slot stays with this process, never with the command
-            if [ "$mode" = gpu-shared ] && [ -z "$inner" ]; then jobs_grant $$ gpu-shared || exit 2; fi
+            if [ "$mode" = gpu-shared ] && [ -z "$inner" ]; then jobs_grant $$ gpu-shared "$@" || exit 2; fi
             if [ "$mode" = gpu-shared ] && [ -n "$BC" ]; then
                 cpu_holders
                 nice19

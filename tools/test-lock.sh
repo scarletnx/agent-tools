@@ -13,7 +13,7 @@ export LC_ALL=C
 # Run under lock.sh itself, as every test is: the label and level it was given are not the cases'.
 unset LOCK_LABEL LOCK_PRIORITY LOCK_PATIENCE LOCK_RETRY LOCK_DRAIN LOCK_LOAD_WAIT LOCK_BUILD_SLOTS LOCK_WATCHED LOCK_NICE \
     LOCK_PROC_LOADAVG LOCK_ELASTIC_IDLE LOCK_PREEMPT_AFTER LOCK_STAGE LOCK_AGE_STEP LOCK_CPUS LOCK_ADMIT_GAP LOCK_PROC_STAT \
-    LOCK_JOBS CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE \
+    LOCK_JOBS LOCK_JOBSERVER CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS LOCK_STALL_FOR LOCK_PROC_PRESSURE \
     LOCK_IO_MAX LOCK_PROC_IO \
     LOCK_MEASURE_REQUEUE_AFTER LOCK_MEASURE_REQUEUE_QUEUE LOCK_MEASURE_REQUEUE_UTIL LOCK_MEASURE_CPU_BUSY
 # The count unset is 0.8 x the CPUs: the cases take 4 (3 slots) on every machine, and no slot past the count nor a
@@ -2439,6 +2439,71 @@ case_jobs() { # the jobs (DraVee, 2026-12-15): a build, a gpu-shared test and a 
         "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
 }
 
+case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a build and a gpu-shared test get the machine's
+    # jobserver in MAKEFLAGS, ctest's level at the CPUs and no CMAKE_BUILD_PARALLEL_LEVEL (a -j takes ninja out of it); the
+    # variable goes before the file; the count, said, when it is not there, does not open, beside a -j of the caller's,
+    # with a run-tests.py that does not know it, and for a rerun after a stall; a measurement always gets its count
+    local out rc js=$T/tokens want p c at rest
+    printf 'procs_running 1\n' > "$T/stat"
+    export LOCK_PROC_STAT=$T/stat
+    mkfifo "$js"
+    want="CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=--jobserver-auth=fifo:$js"
+    printf '%s\n' "$js" > "$T/jobserver"
+    for p in build gpu-shared; do
+        out=$(lk "$p" env 2> "$T/err" | jobs_env)
+        check "jobserver: $p gets it from the file, and says nothing ($out; $(cat "$T/err"))" "[ \"\$out\" = '$want' ] && [ ! -s '$T/err' ]"
+    done
+    out=$(LOAD_MAX=1000 lk measure env 2> /dev/null | jobs_env)
+    check "jobserver: a measurement has its CPUs alone and gets its count ($out)" "[ \"\$out\" = \"$(jobs_are 4)\" ]"
+    out=$(LOCK_JOBSERVER=0 lk build env 2> "$T/err" | jobs_env)
+    check "jobserver: LOCK_JOBSERVER=0 goes before the file, and says nothing ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ ! -s '$T/err' ]"
+    out=$(lk build bash -c "bash '$L' build env" 2> /dev/null | jobs_env)
+    check "jobserver: a build inside a build keeps it ($out)" "[ \"\$out\" = '$want' ]"
+    LOCK_LABEL="the token one" lk build sh -c "$(hold_until k)" &
+    wait_for "[ -e '$T/k' ]"
+    check "jobserver: status says where a holder's jobs come from" \
+        "seen status '^ +jobs: 4 \(as many as the jobserver $js gives; the count: 4 CPUs; .*\)\$'"
+    go k; wait
+    out=$(CMAKE_BUILD_PARALLEL_LEVEL=3 lk build env 2> "$T/err" | jobs_env)
+    check "jobserver: a caller's CMAKE_BUILD_PARALLEL_LEVEL gets the counts, said ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=3 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j4' ] && grep -q \"^lock.sh: CMAKE_BUILD_PARALLEL_LEVEL='3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
+    echo "# passes -j" > "$T/run-tests.py"
+    out=$(lk build env "X=$T/run-tests.py" 2> "$T/err" | jobs_env)
+    check "jobserver: a run-tests.py that does not know it gets the counts, said ($out; $(cat "$T/err"))" \
+        "[ \"\$out\" = \"$(jobs_are 4)\" ] && grep -q \"$T/run-tests.py does not say that it knows jobservers: a count, 4\" '$T/err'"
+    echo "# no -j beside a jobserver" > "$T/run-tests.py"
+    out=$(lk build bash -c "cd '$T' && python3 run-tests.py --build x; env" 2> /dev/null | jobs_env)
+    check "jobserver: one that does gets the tokens, named inside a script too ($out)" "[ \"\$out\" = '$want' ]"
+    for p in "$T/none" "relative" "$T/st at"; do
+        printf '%s\n' "$p" > "$T/jobserver"
+        out=$(lk build env 2> "$T/err" | jobs_env)
+        check "jobserver: with '$p' in the file, no jobserver, the counts, said once ($out; $(cat "$T/err"))" \
+            "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ \"\$(cat '$T/err')\" = \"lock.sh: there is no jobserver at '$p': a count, 4, in place of the jobserver's tokens\" ]"
+    done
+    if [ "$(id -u)" != 0 ]; then # root opens it whatever its mode
+        chmod 000 "$js"
+        out=$(LOCK_JOBSERVER=$js lk build env 2> "$T/err" | jobs_env)
+        check "jobserver: one that may not be opened, the counts, said once ($out; $(cat "$T/err"))" \
+            "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ \"\$(wc -l < '$T/err')\" = 1 ] && grep -q 'the jobserver $js does not open for ' '$T/err'"
+        chmod 600 "$js"
+    fi
+    out=$(LOCK_JOBSERVER=steve lk build true 2>&1); rc=$?
+    check "jobserver: LOCK_JOBSERVER=steve is refused, its value said (exit $rc): $out" \
+        "[ $rc = 2 ] && grep -qF \"LOCK_JOBSERVER='steve' is not 1 (/dev/steve), 0 (none) or an absolute path\" <<< \"\$out\""
+    # a stall: the run stops as any other, and runs again with half its count, outside the jobserver
+    export LOCK_STALL_WINDOW=3 LOCK_STALL_FOR=2 LOCK_PROC_PRESSURE=$T/psi LOCK_JOBSERVER=$js
+    mkdir -p "$T/psi"
+    LOCK_LABEL="the stalled one" lkl build sh -c "echo \"\$LOCK_JOBS \$MAKEFLAGS\" >> '$T/s.jobs'; $(hold_until s)" 2> "$T/s.err" &
+    wait_for "[ -e '$T/s' ]"; printf 'procs_running 40\n' > "$T/stat"
+    wait_for "[ \"\$(wc -l < '$T/s.jobs')\" = 2 ]"; printf 'procs_running 1\n' > "$T/stat"
+    go s; wait
+    check "jobserver: a run that stalled the machine runs again with half its count ($(paste -sd';' "$T/s.jobs"))" \
+        "[ \"\$(paste -sd';' '$T/s.jobs')\" = '4 --jobserver-auth=fifo:$js;2 -j2' ]"
+    check "jobserver: the stop is kept in the file stalls, for a count by day ($(cat "$T/stalls"))" \
+        "[ \"\$(wc -l < '$T/stalls')\" = 1 ] && grep -qP '^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\t4\\tprocs_running = 39, limit 8\\tthe stalled one\$' '$T/stalls'"
+}
+
 jrun() { echo "echo \$LOCK_JOBS >> '$T/$1.jobs'; $(hold_until "$1")"; } # NAME: hold_until NAME, its jobs added to T/NAME.jobs
 case_stall() { # the stall watch (DraVee, 2026-12-15): a stall that lasts LOCK_STALL_FOR stops the newest build still in
     # its first LOCK_STALL_WINDOW whose jobs lock.sh gave, says so in its output with the measure, its limit and the jobs
@@ -2655,7 +2720,7 @@ cases="device nosplit before wait_free share gpu_basic yield disk misc leftover 
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared
-    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs stall"
+    requeue slots_auto elastic preempt measure_requeue stage age urgent_age infra young preempt_limits build_kill option gate io_gate multiline_line jobs jobserver stall"
 cases=${LOCK_TEST_CASES:-$cases} # a mutant pass runs the cases it reaches
 for c in $cases; do declare -F "case_$c" > /dev/null || { echo "FAIL no case named '$c' (LOCK_TEST_CASES)"; fail=1; }; done
 # All 96 at once were 24 a CPU on GitHub's runner: there a check of 110 s failed in one case at most, and one of 160 s, on a
