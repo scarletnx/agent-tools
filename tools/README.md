@@ -243,8 +243,12 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   after the tests that run. A batch that ends early keeps the results of the tests that had finished, and `shared-test.py`
   runs the rest again. A phone whose address changes is found again by its own number. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
   `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
-- `tools/github-tests.py list|prepare|run|watch|probe` xspe's evaluator tests on GitHub's machines. What can go there is what a
-  phone can run. `run` packs the list of tests (1,400 fit in one request), deals them out to at most `--jobs` machines of 4
+- `tools/github-tests.py list|prepare|run|watch|probe` xspe's tests on GitHub's machines. Every test goes there but those that the
+  public repository's file `tests-not-there` names, each with its reason (a card of ours, two cards, a sound device). What a phone
+  can run needs `ctil` alone; the others go to machines that configure a build tree of the commit for the asked machine
+  (`XSPE_MACHINE`), begin with main's kept build and build what their tests read, about 1,200 CPU s of tests each, those of
+  one fixture together. A test that such a tree skips, or does not have, is `notrun` with the reason, and `shared-test.py`
+  gives it to a host of ours. `list` prints those that cannot go (`@@NOT NAME WHY`). `run` packs the list of tests (1,400 fit in one request), deals them out to at most `--jobs` machines of 4
   CPUs, about 240 s of work each, starts the public repository's workflow `tests.yml` once, looks at it every 30 s through
   GraphQL, and reads its one artifact: three REST requests in all. ctil is built there once for the same sources. The
   repository and its logs are public, so a commit that github.com does not have is refused, and so is a list with this

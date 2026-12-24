@@ -181,14 +181,17 @@ ok('room: the lanes other runs hold count before the load shows them', st.room_o
 ok('room: ... and are not counted twice once it does', st.room_of(st.parse_probe('load 3\nrun 3\nncpu 8\n'), 4, 3) == 1)
 ok('room: held past the cap is no room', st.room_of(st.parse_probe('load 0\nrun 0\nncpu 8\n'), 2, held=4) == 0)
 import types
-far = types.SimpleNamespace(cap=2, gpu=False)
+far = types.SimpleNamespace(cap=2, gpu=False, github='')
 lanes, kinds, why = st.host_room(far, st.parse_probe('load 0\nrun 0\nncpu 4\n'), None, 2, ['slot 1: 2'])
 ok('host room: a host whose cap other runs hold has none, said', lanes == 0 and kinds == (False,)
    and '2 lanes held by other runs (slot 1: 2)' in why)
-wsh = types.SimpleNamespace(cap=6, gpu=True)
+wsh = types.SimpleNamespace(cap=6, gpu=True, github='')
 lanes, kinds, why = st.host_room(wsh, st.parse_probe('load 0\nrun 0\nncpu 12\n'), 'cpu free | builds 1/10 | gpu free', 6)
 ok('host room: under lock.sh, a free build slot is one lane at least (lock.sh gives the jobs)', lanes == 1
    and kinds == (False, True))
+gh = types.SimpleNamespace(cap=10, gpu=False, github='o/n')
+ok("host room: GitHub's machines draw on their CPUs: the tests that want the GPU go there too",
+   st.host_room(gh, st.parse_probe('load 0\nrun 0\nncpu 10\n'), None)[1] == (False, True))
 ok('slot paths: {slot} replaced', st.slot_path('/w/st-src-{slot}', 1) == '/w/st-src-1'
    and st.slot_path('/w/b-{slot}-x', 3) == '/w/b-3-x')
 ok('slot paths: slot 1 keeps the configured path, the others get -sK', st.slot_path('/w/st-src', 1) == '/w/st-src'
