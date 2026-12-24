@@ -30,7 +30,7 @@ GitHub; this side remembers for KEEP days which it has seen built, so that only 
 Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not do it (a part that died: what the others gave
 counts), 4 GitHub takes no request now, nothing was started, and the last line is "@@LATER T", when it does again (seconds since
 1970); `watch` 9 when there is no answer. Results that are ready are waited for past such a time."""
-import argparse, base64, contextlib, datetime, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket
+import argparse, base64, contextlib, datetime, fcntl, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket
 import subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -45,6 +45,8 @@ CPUS = 4        # of a machine there
 PART = 240      # seconds of work, at this machine's speed, that a part gets before there is another
 TREE = 600      # the same for a part with a build tree, in seconds of one CPU: it takes four to six minutes to begin
 LOOK = float(os.environ.get('GITHUB_TESTS_LOOK', 30))  # seconds between two looks; the variable: the gate test's
+PUBLIC_TTL = float(os.environ.get('GITHUB_TESTS_PUBLIC_TTL', 600))     # seconds to keep tests-not-there cached (0: off)
+SHA_TTL = float(os.environ.get('GITHUB_TESTS_SHA_TTL', 7 * 86400))     # seconds to keep confirmed-public SHAs cached (0: off)
 KEEP = 6        # days: GitHub drops a cache that nobody used for seven
 OLD = 2         # hours: a round that needs a build tree asks for main's kept build anew when the last was begun before that
 LIMIT = 65000   # letters of a workflow's inputs, all together
@@ -97,9 +99,36 @@ def graphql(query, **values):
     return json.loads(gh('api', 'graphql', '-f', 'query=' + query, *args))['data']
 
 
+def parse_rules(text):
+    rules = []
+    for line in text.splitlines():
+        if line.strip() and not line.startswith('#'):
+            rx, _, why = line.partition(' ')
+            rules.append((re.compile(rx), why.strip()))
+    return rules
+
+
+def public_cache_path():
+    return os.path.join(os.path.dirname(memory()), 'public.json')
+
+
 def public(sha, repo):
     """does github.com have the commit SHA of xspe? One that is only here is refused: another machine cannot fetch it. Then the
-    rules of REPO's file tests-not-there: [(regex, reason)]"""
+    rules of REPO's file tests-not-there: [(regex, reason)]. Confirmed-public SHAs are cached for SHA_TTL (7d) and
+    tests-not-there for PUBLIC_TTL (10m); negative results (unpushed commits) are never cached."""
+    now = time.time()
+    cpath = public_cache_path()
+    cache = {}
+    if PUBLIC_TTL > 0 or SHA_TTL > 0:
+        with contextlib.suppress(OSError, ValueError):
+            cache = json.load(open(cpath))
+        shas = cache.get('shas') or {}
+        rules_map = cache.get('rules') or {}
+        sha_ok = SHA_TTL > 0 and now - float(shas.get(sha, 0)) < SHA_TTL
+        r_entry = rules_map.get(repo)
+        rules_ok = PUBLIC_TTL > 0 and isinstance(r_entry, list) and len(r_entry) == 2 and now - float(r_entry[0]) < PUBLIC_TTL
+        if sha_ok and rules_ok:
+            return parse_rules(r_entry[1])
     owner, name = XSPE.split('/')
     o2, n2 = repo.split('/')
     d = graphql('query($o:String!,$n:String!,$s:GitObjectID!,$p:String!,$q:String!){repository(owner:$o,name:$n){object(oid:$s){oid}} '
@@ -109,12 +138,20 @@ def public(sha, repo):
     text = ((d.get('there') or {}).get('object') or {}).get('text')
     if text is None:
         raise NoAnswer('%s has no file tests-not-there, which says what cannot run on its machines' % repo)
-    rules = []
-    for line in text.splitlines():
-        if line.strip() and not line.startswith('#'):
-            rx, _, why = line.partition(' ')
-            rules.append((re.compile(rx), why.strip()))
-    return rules
+    if PUBLIC_TTL > 0 or SHA_TTL > 0:
+        shas = {k: t for k, t in (cache.get('shas') or {}).items() if SHA_TTL > 0 and now - float(t) < SHA_TTL}
+        rules_map = dict(cache.get('rules') or {})
+        if SHA_TTL > 0:
+            shas[sha] = now
+        if PUBLIC_TTL > 0:
+            rules_map[repo] = [now, text]
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(cpath), exist_ok=True)
+            tmp = '%s.%d' % (cpath, os.getpid())
+            with open(tmp, 'w') as f:
+                json.dump({'shas': shas, 'rules': rules_map}, f)
+            os.replace(tmp, cpath)
+    return parse_rules(text)
 
 
 # ---------------------------------------------------------------- the tests
@@ -319,34 +356,136 @@ def keep_fresh(repo):
         print("github: whether main's kept build is old is not known, and none was asked for (%s)" % e, flush=True)
 
 
+def parse_suite(suite, url):
+    if not suite:
+        raise NoAnswer('GitHub knows no run at %s' % url)
+    return suite['status'].lower(), (suite['conclusion'] or '').lower(), {
+        n['name']: (n['status'].lower(), (n['conclusion'] or '').lower()) for n in suite['checkRuns']['nodes']}
+
+
 def look(url):
     """(status, conclusion, {job: (status, conclusion)}) of the run at URL"""
     d = graphql('query($u:URI!){resource(url:$u){... on WorkflowRun{checkSuite{status conclusion '
                 'checkRuns(first:40){nodes{name status conclusion}}}}}}', u=url)
-    s = (d.get('resource') or {}).get('checkSuite')
-    if not s:
+    return parse_suite((d.get('resource') or {}).get('checkSuite'), url)
+
+
+def look_many(urls):
+    """fetch (status, conclusion, jobs) for multiple run URLs in a single GraphQL query"""
+    if len(urls) == 1:
+        return {urls[0]: look(urls[0])}
+    params = ','.join('$u%d:URI!' % i for i in range(len(urls)))
+    body = ' '.join(
+        'r%d:resource(url:$u%d){... on WorkflowRun{checkSuite{status conclusion '
+        'checkRuns(first:40){nodes{name status conclusion}}}}}' % (i, i)
+        for i in range(len(urls))
+    )
+    vals = {'u%d' % i: u for i, u in enumerate(urls)}
+    d = graphql('query(%s){%s}' % (params, body), **vals)
+    out = {}
+    for i, u in enumerate(urls):
+        suite = (d.get('r%d' % i) or {}).get('checkSuite')
+        if suite:
+            out[u] = parse_suite(suite, u)
+    return out
+
+
+def _pid_alive(pid):
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except (OSError, TypeError, ValueError):
+        return False
+
+
+@contextlib.contextmanager
+def watch_state():
+    path = os.path.join(os.path.dirname(memory()), 'watch.json')
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path + '.lock', 'a+') as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        d = {'active': {}, 'cache': {}}
+        with contextlib.suppress(OSError, ValueError):
+            got = json.load(open(path))
+            if isinstance(got, dict):
+                d = {'active': dict(got.get('active') or {}), 'cache': dict(got.get('cache') or {})}
+        now = time.time()
+        d['active'] = {u: v for u, v in d['active'].items() if _pid_alive(v.get('pid')) and now - float(v.get('at', 0)) < 21600}
+        d['cache'] = {u: v for u, v in d['cache'].items() if now - float(v.get('at', 0)) < 3600}
+        yield d
+        tmp = '%s.%d' % (path, os.getpid())
+        with open(tmp, 'w') as f:
+            json.dump(d, f)
+        os.replace(tmp, path)
+
+
+def look_shared(url, max_age, min_at=0.0):
+    """look up URL using a shared multi-slot batched GraphQL state cache"""
+    now = time.time()
+    with watch_state() as d:
+        cached = d['cache'].get(url)
+        cat = float(cached.get('at', 0)) if cached else 0.0
+        if cached and cat >= min_at and now - cat < max_age:
+            return cached['status'], cached['conclusion'], {k: tuple(v) for k, v in cached['jobs'].items()}
+        urls = sorted(set(d['active']) | {url})[:15]
+    fetched = look_many(urls)
+    now = time.time()
+    with watch_state() as d:
+        for u, (st, conc, jobs) in fetched.items():
+            d['cache'][u] = {'at': now, 'status': st, 'conclusion': conc, 'jobs': {k: list(v) for k, v in jobs.items()}}
+    if url not in fetched:
         raise NoAnswer('GitHub knows no run at %s' % url)
-    return s['status'].lower(), (s['conclusion'] or '').lower(), {
-        n['name']: (n['status'].lower(), (n['conclusion'] or '').lower()) for n in s['checkRuns']['nodes']}
+    return fetched[url]
 
 
-def wait(url, limit, said=lambda jobs: None):
-    """the conclusion of the run at URL, looked at each LOOK seconds, or what SAID answers to a look, when that is something;
+def poll_interval(poll_idx):
+    """progressive polling interval: LOOK (30s) -> 1.5*LOOK (45s) -> 2*LOOK (60s)"""
+    if poll_idx <= 3:
+        return LOOK
+    if poll_idx <= 7:
+        return 1.5 * LOOK
+    return 2.0 * LOOK
+
+
+def wait(url, limit, said=lambda jobs: None, initial_wait=None):
+    """the conclusion of the run at URL, looked at with INITIAL_WAIT then progressive backoff (30 -> 45 -> 60s),
+    batched across concurrent github-tests.py runs; or what SAID answers to a look, when that is something;
     NoAnswer after LIMIT seconds or ten looks without one"""
-    end, lost = time.time() + limit, 0
-    while time.time() < end:
-        time.sleep(LOOK)
-        try:
-            status, conclusion, jobs = look(url)
-            lost = 0
-        except (NoAnswer, ValueError, KeyError) as e:
-            lost += 1
-            if lost >= 10:
-                raise NoAnswer('ten looks without an answer; last: %s' % e)
-            continue
-        enough = said(jobs)
-        if status == 'completed' or enough:
-            return conclusion or enough
+    started = time.time()
+    end, lost, poll_idx = started + limit, 0, 0
+    first_sleep = LOOK if initial_wait is None else max(0.0, float(initial_wait))
+    with contextlib.suppress(OSError):
+        with watch_state() as d:
+            d['active'][url] = {'pid': os.getpid(), 'at': started}
+    try:
+        while time.time() < end:
+            poll_idx += 1
+            step = first_sleep if poll_idx == 1 else poll_interval(poll_idx - 1)
+            rem = end - time.time()
+            if rem <= 0:
+                break
+            time.sleep(min(step, rem))
+            try:
+                max_age = max(0.0, min(LOOK, step) * 0.8)
+                status, conclusion, jobs = look_shared(url, max_age, min_at=started)
+                lost = 0
+            except (NoAnswer, ValueError, KeyError) as e:
+                lost += 1
+                if lost >= 10:
+                    raise NoAnswer('ten looks without an answer; last: %s' % e)
+                continue
+            enough = said(jobs)
+            if status == 'completed' or enough:
+                return conclusion or enough
+    finally:
+        with contextlib.suppress(OSError):
+            with watch_state() as d:
+                if (d['active'].get(url) or {}).get('pid') == os.getpid():
+                    d['active'].pop(url, None)
     raise NoAnswer('%s is not through after %d s' % (url, limit))
 
 
@@ -429,7 +568,9 @@ def cmd_run(a):
             print('%4.0f s  %s' % (time.time() - began, line), flush=True)
             last[0] = line
         return 'every part is done' if len(done) == len(parts) + len(in_trees) else ''
-    conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress)
+    # Smart initial wait scaled by LOOK (default 30s -> 60s kept / 120s ctil-build / 180s tree)
+    initial_wait = (6 if in_trees else 2 if kept else 4) * LOOK
+    conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress, initial_wait=initial_wait)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             while True:
