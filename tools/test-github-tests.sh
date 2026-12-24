@@ -145,7 +145,10 @@ if os.path.exists(F + '/limit') and a[:2] != ['api', 'graphql']:  # the requests
     if a[:2] == ['api', '-i']:
         print('HTTP/2.0 403 Forbidden\r\nX-Ratelimit-Remaining: 0\r\nX-Ratelimit-Reset: %d\r\n' % (time.time() + 3)); os.unlink(F + '/limit')
     sys.exit('HTTP 403: API rate limit exceeded for user ID 1. If you reach out to GitHub Support, ...')
-if a[:2] == ['workflow', 'run']:
+if a[:3] == ['workflow', 'run', 'tree.yml']: sys.exit(1 if os.path.exists(F + '/notree') else 0)
+elif a[0] == 'api' and '/tree.yml/runs' in a[1]:
+    print(json.dumps({'workflow_runs': [{'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600 * float(os.environ['BEGAN'])))}] if os.environ.get('BEGAN') else []}))
+elif a[:2] == ['workflow', 'run']:
     d = json.load(sys.stdin); json.dump(d, open(F + '/sent.json', 'w')); os.makedirs(F + '/results', exist_ok=True)
     for f in os.listdir(F + '/results'): os.unlink(F + '/results/' + f)
     for k in json.loads(d['parts']):
@@ -218,6 +221,11 @@ touch "$T/dies"; out=$(echo '{"good": 900, "wrong": 1}' > "$T/w.json"; $RUN --we
 check "run: a part that died: exit 3, the others' results kept" '[ $rc = 3 ] && has "1 of 2 tests have no result" "$out" && has "\"wrong\"" "$(cat "$T/out/github.xml")"'
 out=$($GT watch https://github.com/o/r/actions/runs/77 2>&1); rc=$?
 check "watch: the run's end, by looks alone" '[ $rc = 0 ] && [ "$out" = "completed success" ]'
+asked() { : > "$T/gh.log"; out=$(BEGAN=$1 $RUN "$2" 2>&1); rc=$?; [ "$(grep -c "^workflow run tree.yml" "$T/gh.log")" = "$3" ]; }
+check "run: with tests for a build tree, main's kept build is asked for when the last is old or there is none, and only then" 'asked 1 pc 0 && ! has "kept build" "$out" &&
+    asked 3 pc 1 && has "kept build was begun 3 h ago; asked for a new one" "$out" && asked "" pc 1 && has "was never made" "$out" && asked 3 good 0'
+touch "$T/notree"; asked 3 pc 1; rm "$T/notree"
+check "run: ... and when that cannot be asked for, it is said, and the round goes on" '[ $rc = 0 ] && has "none was asked for" "$out" && has "1 passed, 0 did not" "$out"'
 
 mkdir -p "$T/out/got"; echo old > "$T/out/got/old.github"; : > "$T/gh.log"; touch "$T/limit"; out=$($RUN good 2>&1); rc=$?
 check "run: the account's requests are used up: exit 4 and until when, asked for once, and no older output is left" \
