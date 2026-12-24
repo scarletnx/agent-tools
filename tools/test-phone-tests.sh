@@ -118,6 +118,21 @@ check "list: a test of many processors only for a phone with the lanes" 'has "wi
 check "list: the tests a phone can run, by their own commands" '[ "$($PT list --build $T/build | tr "\n" " ")" = "bare exit3 good hold sleep wrong " ]'
 out=$($RUN gen 2>&1) rc=$?
 check "a test that reads a generated file is refused, the file named" '[ $rc = 2 ] && has "gen: reads $T/build/gen/plans.lisp" "$out"'
+cat > "$T/inside.py" <<'E'
+import importlib.util, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('pt', sys.argv[1])
+pt = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pt)
+def why(inp, opts=''):
+    c = ['cmake', '-DCTIL=/w/x/build-nx/tools/ctil/ctil', '-DMODE=--eval', '-DINPUT=' + inp, '-P', '/w/x/tests/golden.cmake']
+    return pt.why_not({'name': 'x', 'command': c}, '/w/x/build-nx', '/w/x', opts=opts) or 'can go'
+print(why('/w/x/tests/a.lisp;/w/x/build-nx/gen/b.lisp'), why('/w/x/tests/a.lisp', '--gpu-cal /w/x/build-nx/gen/c'),
+      why('/w/x/tests/a.lisp;/w/x/build-nxt/d.lisp', '--gpu-cal /w/x/tests/c'), sep='; ')
+E
+out=$(python3 -I "$T/inside.py" "$TOOLS/phone-tests.py")
+check "a build folder inside the source tree: what is in it is generated, a test's file or an option's" \
+    '[ "$out" = "reads /w/x/build-nx/gen/b.lisp, no file of the source tree; its option /w/x/build-nx/gen/c names a file outside the source tree; can go" ]'
 out=$($PT prepare $W 2>&1) rc=$?
 check "no ctil for the phone yet: refused" '[ $rc = 2 ] && has "no ctil for the phone" "$out"'
 out=$($PT ctil --build $T/build $CT 2>&1) rc=$?

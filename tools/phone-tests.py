@@ -117,7 +117,8 @@ def wide(test):
 
 def why_not(test, build, src, search='', opts=None, lanes=1):
     """'' when a phone of LANES lanes can run TEST (an entry of ctest's json), else why not. OPTS: the text of its ctil
-    options' response file (read when None)"""
+    options' response file (read when None). BUILD may lie in SRC: what is in it is generated, and not the commit's"""
+    ours = lambda f: f.startswith(src + '/') and not f.startswith(build + '/')
     c = test.get('command') or []
     if not any(a.endswith('/tests/golden.cmake') for a in c):
         return 'no golden.cmake test'
@@ -131,7 +132,7 @@ def why_not(test, build, src, search='', opts=None, lanes=1):
             return 'has the property %s' % p['name']
         if p['name'] == 'PROCESSORS' and p['value'] > 1 and lanes < WIDE:
             return 'asks for %d processors, and the phone has %d lane(s), not %d' % (p['value'], lanes, WIDE)
-    out = [f for f in cmake_arg(c, 'INPUT').split(';') if not f.startswith(src + '/')]
+    out = [f for f in cmake_arg(c, 'INPUT').split(';') if not ours(f)]
     if out:
         return 'reads %s, no file of the source tree' % out[0]
     if opts is None:
@@ -142,7 +143,7 @@ def why_not(test, build, src, search='', opts=None, lanes=1):
             return 'its options %s are not written' % f
     for w in rsp_words(opts):
         v = w.split('=', 1)[-1]
-        if v.startswith('/') and not v.startswith(src + '/') and w != 'search-cache=' + search:
+        if v.startswith('/') and not ours(v) and w != 'search-cache=' + search:
             return 'its option %s names a file outside the source tree' % w
     return ''
 
