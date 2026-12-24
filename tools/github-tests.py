@@ -19,8 +19,9 @@ each part gives back. With tests for a build tree it asks for main's kept build 
 hours old. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A test that skips itself
 there (no device) or that the tree there lacks has not run: `notrun` in github.xml.
 
-R is public, and so is its log: a commit that github.com does not have is refused (push it first), and so is a list with
-this machine's name, its user or a folder of it in it. Nothing else of this machine is sent.
+R is public, and so is its log: a commit that github.com does not have is refused (push it first). A NAME that `tests-not-there`
+has, that the tree lacks, or whose options have this machine's name, its user or a folder of it is left out, said with the reason
+and `notrun` in github.xml; the others run. Nothing else of this machine is sent.
 
 GitHub counts requests, 5,000 an hour of each kind: a run costs one to start, one or two for the kept build and a few for its
 results (REST), and a look each LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by
@@ -235,6 +236,23 @@ def leaks(text, tree):
     return sorted(w for w in own if len(w) > 2 and w.lower() in text.lower())
 
 
+def left_out(tree, alone, trees, never, names, timeout):
+    """{name: why} of the NAMES that are not sent, so that the others are: NEVER has it (the repository's list, which may have
+    changed since a round began), the tree lacks it, or what GitHub would read of it names this machine"""
+    out = {}
+    for n in names:
+        if n in alone:
+            try:
+                own = leaks(the_list(tree, alone, [n], [], timeout), tree)
+                if own:
+                    out[n] = 'it names this machine (%s), and the repository is public' % ', '.join(own)
+            except pt.Refused as e:
+                out[n] = str(e)
+        elif n not in trees:
+            out[n] = never.get(n, 'the tree has no such test')
+    return out
+
+
 def packed(text):
     return base64.b64encode(lzma.compress(text.encode(), preset=9 | lzma.PRESET_EXTREME)).decode()
 
@@ -367,11 +385,18 @@ def cmd_run(a):
     sha = tree.commit()
     alone, trees, never = sorted_out(tree, public(sha, a.repo))
     tests = {**alone, **trees}
-    lack = [n for n in a.names if n not in tests]
-    if lack:
-        raise pt.Refused('%s cannot go there: %s' % (lack[0], never.get(lack[0], 'the tree has no such test')))
+    out = left_out(tree, alone, trees, never, a.names, a.timeout)
+    for n in sorted(out):
+        print('github: %s is left out: %s' % (n, out[n]))
+    results, took = {n: ('notrun', 0.0, why) for n, why in out.items()}, {}
+    os.makedirs(a.out, exist_ok=True)
+    if len(results) == len(set(a.names)):
+        with open(os.path.join(a.out, 'github.xml'), 'w') as f:
+            f.write(pt.junit(results))
+        print('0 passed, 0 did not, %d did not run: nothing was sent' % len(results))
+        return 1
     weights = {**(json.load(open(a.weights)) if a.weights else {}), **times()}
-    first, second = [n for n in a.names if n in alone], [n for n in a.names if n in trees]
+    first, second = [n for n in a.names if n in alone and n not in out], [n for n in a.names if n in trees]
     parts = deal(first, weights, {n for n in first if pt.wide(tests[n])}, a.jobs) if first else []
     in_trees = deal_trees(second, {t['name']: t for t in tree.tests()}, weights, a.jobs) if second else []
     text = the_list(tree, tests, first, parts, a.timeout, in_trees)
@@ -381,12 +406,12 @@ def cmd_run(a):
     word, key = packed(text), ctil_key(tree.src)
     if len(word) > LIMIT:
         raise pt.Refused('the list of %d tests is %d letters packed, over the %d that a workflow takes: fewer at once' % (
-            len(a.names), len(word), LIMIT))
+            len(first) + len(second), len(word), LIMIT))
     kept = built(a.repo, key)
     said = gh('workflow', 'run', 'tests.yml', '--repo', a.repo, '--json', tries=1, data=json.dumps({
         'sha': sha, 'list': word, 'parts': json.dumps(list(range(len(parts)))), 'trees': json.dumps(list(range(len(in_trees)))),
         'machine': machine(tree), 'ctil': 'kept' if kept else 'build',
-        'tag': 'shared-test, %d tests' % len(a.names)}))
+        'tag': 'shared-test, %d tests' % (len(first) + len(second))}))
     m = re.search(r'https://github\.com/\S+/actions/runs/(\d+)', said)
     if not m:
         raise NoAnswer('gh started a run and did not say which: %s' % said.strip()[-200:])
@@ -405,7 +430,6 @@ def cmd_run(a):
             last[0] = line
         return 'every part is done' if len(done) == len(parts) + len(in_trees) else ''
     conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress)
-    results, took = {}, {}
     with tempfile.TemporaryDirectory() as tmp:
         try:
             while True:
@@ -431,10 +455,9 @@ def cmd_run(a):
                     os.makedirs(os.path.join(a.out, 'got'), exist_ok=True)
                     with open(os.path.join(a.out, 'got', n + '.github'), 'w') as g:
                         g.write(output)
-    os.makedirs(a.out, exist_ok=True)
     with open(os.path.join(a.out, 'github.xml'), 'w') as f:
         f.write(pt.junit(results))
-    if results:
+    if took:
         built(a.repo, key, time.time())
         times(took)
     gone = [n for n in a.names if n not in results]

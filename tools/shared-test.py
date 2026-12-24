@@ -81,7 +81,7 @@ kill) stops a run as Ctrl-C does, its children too.
 
 A phone and GitHub say at the start how many of the selected tests they cannot run, and why. The report's second line and the
 last one printed say what the run proves: GREEN when every selected test has a result and none failed, RED when one failed, NOT PROVED
-when tests did not run, with how many did.
+when tests did not run, with how many did; the report's last lines name those that did not, by reason.
 
 Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run, or failed on GitHub alone; 2 on a refused
 argument (named, with the value given); 3 when every test passed but a host failed (said in the report); 4 when not one of the
@@ -137,6 +137,7 @@ class Unit:
         self.serial = serial        # a RUN_SERIAL test in it: a GPU, audio or window test
         self.known = known          # how many of its tests had a past time
         self.excluded = set()       # hosts that refused it
+        self.why = {}               # and in what words, where one gave them
         self.tries = 0
         self.max_test = 0.0         # its heaviest test, seconds at speed 1
         self.wide = False           # a test in it asks for more than one processor
@@ -251,14 +252,14 @@ def capable(unit, host, timeout):
     """'' when HOST (a dict: name, gpu, speed, registered: a set of names or None for not known yet) can run UNIT,
     else why not"""
     if host['name'] in unit.excluded:
-        return 'refused it before'
+        return unit.why.get(host['name'], 'refused it before')
     if unit.serial and not host.get('gpu') and not host.get('mixed'):
         return 'a RUN_SERIAL test (GPU, audio, window) and no GPU'
     reg = host.get('registered')
     if reg is not None:
         lack = [n for n in unit.names if n not in reg]
         if lack:
-            return 'not registered there: %s' % ' '.join(lack[:5])
+            return host.get('reasons', {}).get(lack[0]) or 'not registered there: %s' % ' '.join(lack[:5])
     if too_big(unit.mem, host.get('mem', 0)):
         return 'its kit takes %g GB to compile, and the machine has %g GB, not twice that' % (unit.mem, host['mem'])
     if timeout and unit.max_test / host.get('speed', 1.0) > 0.8 * timeout:
@@ -563,6 +564,7 @@ class Host:
         self.configure = list(cfg.get('configure', []))
         self.state = 'preparing'
         self.registered = None
+        self.reasons = {}  # test: why it cannot go there, as far as a guest's list says it
         self.ncpu = 0
         self.full = False  # no room at its last look
         self.empty = False  # no batch at its last look
@@ -595,7 +597,7 @@ class Host:
                 'min_work': float(self.cfg.get('min_work', 0)),
                 # a workflow's input takes the list of about 1,650 tests (github-tests.py, LIMIT)
                 'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
-                'lanes': self.cap or self.ncpu or 1, 'full': self.full}
+                'lanes': self.cap or self.ncpu or 1, 'full': self.full, 'reasons': self.reasons}
 
     def sh(self, script, log=None, timeout=None):
         """run SCRIPT with sh here, or with ssh on the host; (exit status, stdout bytes). LOG takes the output when
@@ -1339,7 +1341,8 @@ class Run:
                     if rc != 0 and h.github:  # GitHub has not the commit, or gave no answer
                         raise HostError('%s: its tests are not known (%d): %s' % (h.name, rc, self.tail(log)))
                     can = names_after('@@NAMES', out) or set()
-                    lack = cannot(h.name, self.units, can, reasons_in(out))
+                    h.reasons = reasons_in(out)
+                    lack = cannot(h.name, self.units, can, h.reasons)
                     if lack:
                         say(lack)
                     with self.cond:
@@ -1527,6 +1530,16 @@ class Run:
                 say('%s b%d: GitHub takes no request till %s: %d tests back to the queue' % (
                     h.name, n, time.strftime('%H:%M:%S', time.localtime(h.later)), len(names)))
                 return
+            refused = re.search(r'^github-tests: refused: (.+)$', text, re.M) if h.github and err is None and code == 2 else None
+            if refused:  # a rule against this batch and no fault of the host, which takes the next one
+                for u in batch:
+                    u.excluded.add(h.name)
+                    u.why[h.name] = refused[1]
+                self.queue.extend(batch)
+                self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
+                self.cond.notify_all()
+                say('%s b%d: refused, %d tests back to the queue for a host of ours: %s' % (h.name, n, len(names), refused[1]))
+                return
             cut = h.guest and err is None and code == 3
             if cut:  # the phone could not go on: what had finished counts, the rest goes back and may come to it again
                 done = [u for u in batch if all(x in got for x in u.names)]
@@ -1565,7 +1578,7 @@ class Run:
                     bad_there = {x: got[x] for x in u.names if got.get(x, ('',))[0] in ('fail', 'timeout', 'notrun')}
                     if bad_there and u not in again and any(not capable(u, v, self.a.timeout) for v in ours):
                         u.excluded.add(h.name)
-                        self.there.update({x: (h.name,) + g for x, g in bad_there.items()})
+                        self.there.update({x: (h.name,) + g for x, g in bad_there.items() if g[0] != 'notrun'})  # that is no result
                         again.append(u)
             for u in again:
                 u.tries += 1
@@ -1765,6 +1778,8 @@ def report(run, path_txt, path_tsv, sha, started):
             st, host, t, b, _ = res[n]
             lines.append('  %-8s %-40s %-8s %7.1f s  b%d' % (st.upper(), n, host, t, b))
         for n in bad:
+            if res[n][1] == '-':
+                continue  # no host had it: the last lines say why
             out = [l for l in res[n][4].splitlines() if l.strip()][:20]
             lines.append('--- %s (%s, %s):' % (n, res[n][0], res[n][1]))
             lines += ['    ' + l for l in out] or ['    (no output)']
@@ -1787,6 +1802,13 @@ def report(run, path_txt, path_tsv, sha, started):
     if run.errors:
         lines.append('host errors:')
         lines += ['  ' + e for e in run.errors]
+    idle = {}
+    for n in sorted(res):
+        if res[n][0] in ('notrun', 'missing'):
+            idle.setdefault((res[n][4].strip() or 'no reason is known').split('\n')[0][:200], []).append(n)
+    if idle:
+        lines.append('did not run, %d of %d:' % (sum(map(len, idle.values())), len(res)))
+        lines += ['  %4d  %s: %s' % (len(v), why, ' '.join(v)) for why, v in sorted(idle.items(), key=lambda x: -len(x[1]))]
     text = '\n'.join(lines) + '\n'
     open(path_txt, 'w').write(text)
     return text, bool(bad or differ), bool(run.errors), verdict(res)
