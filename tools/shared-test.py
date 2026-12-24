@@ -728,8 +728,10 @@ def quiet(h):
 def cmake_args_for(machine):
     """what every tree is configured with. A kept tree's cache holds each option's default of the day it was made: -U
     forgets what is built, so that the commit's own default counts (XSPE_BUILD_XCC became ON, and older trees went on
-    without xcc's tests, reported as not registered). A -D after it still wins."""
-    return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON']
+    without xcc's tests, reported as not registered). A -D after it still wins.
+    XSPE_ACCEPT is said each time: a kept tree that somebody left at ON wrote the goldens anew instead of comparing, and
+    30 tests passed so (2026-12-24)."""
+    return ['-G', 'Ninja', '-U', 'XSPE_BUILD_*', '-DXSPE_MACHINE=' + machine, '-DXSPE_ENABLE_TESTING=ON', '-DXSPE_ACCEPT=OFF']
 
 
 def github_script(h, verb, *more):

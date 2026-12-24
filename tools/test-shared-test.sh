@@ -581,7 +581,7 @@ ok('override_cmake_define appends missing define', ov2 == ['-DFOO=1', '-DXSPE_CT
 class H: repo = src = build = '/x'; kept = adb = github = ''; guest = False; lock = False; nice = 0; pin = ''; configure = ['-DXSPE_BUILD_B=OFF']
 script = st.prepare_script(H, 'a' * 40, 'ps2')
 ok('prepare_script forgets the kept build options, quoted, before the settings',
-   " -U 'XSPE_BUILD_*' -DXSPE_MACHINE=ps2 -DXSPE_ENABLE_TESTING=ON -DXSPE_BUILD_B=OFF" in script)
+   " -U 'XSPE_BUILD_*' -DXSPE_MACHINE=ps2 -DXSPE_ENABLE_TESTING=ON -DXSPE_ACCEPT=OFF -DXSPE_BUILD_B=OFF" in script)
 cmake = next((c for c in ('/usr/bin/cmake', '/usr/local/bin/cmake') if os.access(c, os.X_OK)), None)
 if cmake is None:
     print('skip  no real cmake here: the kept option default is not tried')
