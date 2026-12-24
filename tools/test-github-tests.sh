@@ -200,6 +200,13 @@ ST="env SHARED_TEST_HOSTS=$T/hosts.json SHARED_TEST_LOADAVG=$T/loadavg python3 -
 tsv() { cat "$(ls -td "$T"/archive/*/*/ | head -1)report.tsv"; }
 out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf "good\tpass\tgh")" "$(tsv)"'
+check "shared-test: all ran and passed: GREEN on the second line and the last" '[[ $(tail -1 <<<"$out") == *"GREEN: 1 of 1 tests ran, 0 failed" ]] && sed -n 2p "$(ls -td "$T"/archive/*/*/ | head -1)report.txt" | grep -q "^GREEN"'
+out=$($ST HEAD good pc --hosts gh 2>&1); rc=$?
+check "shared-test: at the start it says which tests cannot go to GitHub, and why" 'has "gh: 1 of 2 tests cannot go there" "$out" && has "1  needs a build tree: pc" "$out" &&
+    [ "$(grep -n "cannot go there" <<<"$out" | cut -d: -f1)" -lt "$(grep -n "gh b1" <<<"$out" | head -1 | cut -d: -f1)" ]'
+check "shared-test: a run of which a part did not run is not green, exit 1" '[ $rc = 1 ] && [[ $(tail -1 <<<"$out") == *"NOT PROVED: 1 of 2 tests ran, 0 failed; 1 DID NOT RUN"* ]] && ! has GREEN "$out"'
+out=$($ST HEAD pc --hosts gh 2>&1); rc=$?
+check "shared-test: nothing ran at all: exit 4, said" '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") == *"NOTHING RAN: not one of 1 tests"* ]]'
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
 check "shared-test: the output that is not the golden's is kept with the report" 'grep -q "^odd" "$(ls -td "$T"/archive/*/*/ | head -1)got/gh/odd.github"'
 check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
@@ -210,7 +217,7 @@ touch "$T/private"; out=$($ST HEAD good 2>&1); rc=$?; rm "$T/private"
 check "shared-test: a commit that is not on GitHub leaves GitHub out, said, and is no error" '[ $rc = 0 ] && has "gh: left out, ${SHA:0:10} is not on GitHub" "$out" && has "$(printf "good\tpass\tws")" "$(tsv)"'
 touch "$T/dies"; sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?
 rm "$T/dies"; sed -i 's/ "most": 1,//' "$T/hosts.json"
-check "shared-test: when no host is left, the tests that no batch had yet are counted too" '[ $rc = 1 ] && has "3 tests, 3 notrun" "$out"'
+check "shared-test: when no host is left, the tests that no batch had yet are counted too" '[ $rc = 4 ] && has "3 tests, 3 notrun" "$out"'
 sed -i 's/"cap": 4/"cap": 4, "speed": 0.01/' "$T/hosts.json"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"
 late() { # the machine here is full until GitHub has been asked
     : > "$T/gh.log"; echo "99.00 0.00 0.00 99/100 1" > "$T/loadavg"

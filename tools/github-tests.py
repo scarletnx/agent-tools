@@ -3,6 +3,7 @@
 """github-tests.py: xspe's evaluator tests on GitHub's machines, through a public repository of workflows.
 
   github-tests.py probe   --jobs N                                    the room there, as shared-test.py's load probe
+  github-tests.py list    --build B --repo R                          the tests it can take, and why the others cannot
   github-tests.py prepare --build B --repo R                          is B's commit public? Then the tests it can take
   github-tests.py run     --build B --repo R --out DIR [--jobs N] [--timeout S] [--weights F] NAME...
   github-tests.py watch   URL                                         waits for a run: "completed success", exit 0, 1 or 9
@@ -231,6 +232,26 @@ def cmd_probe(a):
     return 0
 
 
+def cause(why):
+    """WHY of phone-tests.py's why_not as a few words that many tests share"""
+    for start, said in (('no golden.cmake', 'needs a build tree'), ('runs another program', 'needs a build tree'), ('reads ', 'reads a generated file'),
+                        ('its option', 'reads a generated file'), ('has the property', why)):
+        if why.startswith(start):
+            return said
+    return why
+
+
+def cmd_list(a):
+    tree = pt.Tree(a.build)
+    why = {t['name']: pt.why_not(t, tree.build, tree.src, tree.search, lanes=CPUS) for t in tree.tests()}
+    for n in sorted(why):
+        if why[n]:
+            print('@@NOT %s %s' % (n, cause(why[n])))
+    print('@@NAMES')
+    print('\n'.join(n for n in sorted(why) if not why[n]))
+    return 0
+
+
 def cmd_prepare(a):
     tree = pt.Tree(a.build)
     public(tree.commit())
@@ -327,13 +348,14 @@ def main(argv):
     build, jobs = ('--build', dict(required=True)), ('--jobs', dict(type=int, default=10))
     repo = ('--repo', dict(required=True, help='the public repository of the workflows, OWNER/NAME'))
     add('probe', jobs)
+    add('list', build, repo)
     add('prepare', build, repo)
     add('run', build, repo, jobs, ('--out', dict(required=True)), ('--timeout', dict(type=int, default=1800)),
         ('--weights', dict(default='', help='a json of past seconds: {test: seconds}')), ('names', dict(nargs='+')))
     add('watch', ('url', dict()), ('--limit', dict(type=int, default=3600)))
     a = ap.parse_args(argv)
     try:
-        return {'probe': cmd_probe, 'prepare': cmd_prepare, 'run': cmd_run, 'watch': cmd_watch}[a.cmd](a)
+        return {'probe': cmd_probe, 'list': cmd_list, 'prepare': cmd_prepare, 'run': cmd_run, 'watch': cmd_watch}[a.cmd](a)
     except pt.Refused as e:
         print('github-tests: refused: %s' % e, file=sys.stderr)
         return 2

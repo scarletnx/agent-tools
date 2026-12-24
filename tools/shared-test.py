@@ -79,8 +79,13 @@ report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*
 what each test on a phone or on GitHub said that is not its golden (NAME.out.got, NAME.github). SIGTERM (timeout,
 kill) stops a run as Ctrl-C does, its children too.
 
+A phone and GitHub say at the start how many of the selected tests they cannot run, and why. The report's second line and the
+last one printed say what the run proves: GREEN when every selected test has a result and none failed, RED when one failed, NOT PROVED
+when tests did not run, with how many did.
+
 Exit 0 when every selected test passed or was skipped; 1 when one failed, timed out or did not run, or failed on GitHub alone; 2 on a refused
-argument (named, with the value given); 3 when every test passed but a host failed (said in the report)."""
+argument (named, with the value given); 3 when every test passed but a host failed (said in the report); 4 when not one of the
+selected tests ran, on any host."""
 import argparse, concurrent.futures, contextlib, fcntl, glob, hashlib, http.client, http.server, io, json, math, os, re
 import shlex, shutil, signal, socket, statistics, struct, subprocess, sys, tarfile, tempfile, threading, time
 import urllib.parse
@@ -732,7 +737,7 @@ def github_script(h, verb, *more):
     words = [sys.executable, os.path.join(HERE, 'github-tests.py'), verb]
     if verb in ('probe', 'run'):
         words += ['--jobs', str(h.cfg.get('jobs', 10))]
-    if verb in ('prepare', 'run'):
+    if verb in ('list', 'prepare', 'run'):
         words += ['--build', h.tree.build, '--repo', h.github]
     return script(' '.join(shlex.quote(str(w)) for w in words + list(more)))
 
@@ -869,9 +874,11 @@ $Q ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; prin
 def peek_script(h, sha):
     """the host's test list when its tree is already at SHA (for --dry-run: nothing is changed)"""
     q = shlex.quote
+    if h.github:
+        return github_script(h, 'list')
     if h.guest:
         return 'echo @@NAMES\n' + script(' '.join(q(w) for w in (
-            sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(4 if h.github else h.cfg.get('lanes', 1)))))
+            sys.executable, os.path.join(HERE, 'phone-tests.py'), 'list', '--build', h.tree.build, '--lanes', str(h.cfg.get('lanes', 1)))))
     return script(f'''S={q(h.src)}
 {build_there(h)}
 [ "$(git -C "$S" rev-parse HEAD 2>/dev/null)" = {sha} ] && [ -f "$B/CTestTestfile.cmake" ] || {{ echo @@NOTREADY; exit 0; }}
@@ -914,6 +921,11 @@ def names_after(marker, text):
     if marker not in text:
         return None
     return set(l.strip() for l in text.split(marker, 1)[1].splitlines() if l.strip())
+
+
+def reasons_in(text):
+    """{test: why it cannot go there} from the lines "@@NOT TEST WHY" of a guest's list"""
+    return {n: why for n, why in re.findall(r'^@@NOT (\S+) (.+)$', text, re.M)}
 
 
 def prepare(h, sha, machine, logdir):
@@ -1313,7 +1325,11 @@ class Run:
                 if h.guest:  # its tests, and a phone's ctil's C, come from this machine's tree
                     self.ready.wait()
                     rc, out = h.sh(peek_script(h, self.sha), timeout=120)
-                    can = names_after('@@NAMES', out.decode(errors='replace')) or set()
+                    out = out.decode(errors='replace')
+                    can = names_after('@@NAMES', out) or set()
+                    lack = cannot(h.name, self.units, can, reasons_in(out))
+                    if lack:
+                        say(lack)
                     with self.cond:
                         if not any(all(x in can for x in u.names) and not u.serial for u in self.units):
                             h.state, h.registered = 'unused', can
@@ -1666,6 +1682,32 @@ def write_plan(path, units, sim=None, left=None):
                 f.write('nowhere: %s\n' % u.label())
 
 
+def verdict(res):
+    """what the results RES prove, in one line: a run whose tests mostly did not run must not read like a green one"""
+    ran = [r[0] for r in res.values() if r[0] not in ('notrun', 'missing')]
+    failed, lack = sum(st in FAILED for st in ran), len(res) - len(ran)
+    if not ran:
+        return 'NOTHING RAN: not one of %d tests; this proves nothing' % len(res)
+    said = '%d of %d tests ran, %d failed' % (len(ran), len(res), failed)
+    if lack:
+        said += '; %d DID NOT RUN and nothing is known of them' % lack
+    return '%s: %s' % ('RED' if failed else 'NOT PROVED' if lack else 'GREEN', said)
+
+
+def cannot(name, units, can, reasons):
+    """what a guest host NAME says at the start of the tests of UNITS that it cannot run ('' when it can run all): CAN are the names it
+    can, REASONS {name: why} of the others, as far as it knows"""
+    every = [n for u in units for n in u.names]
+    lack = {n for u in units if not all(n in can for n in u.names) for n in u.names}  # a unit goes whole or not at all
+    if not lack:
+        return ''
+    groups = {}
+    for n in sorted(lack):
+        groups.setdefault(reasons.get(n) or ('goes with one that cannot' if n in can else 'cannot run there'), []).append(n)
+    return '%s: %d of %d tests cannot go there:\n%s' % (name, len(lack), len(every), '\n'.join('    %4d  %s: %s%s' % (
+        len(v), why, ' '.join(v[:6]), ' ...' if len(v) > 6 else '') for why, v in sorted(groups.items(), key=lambda x: -len(x[1]))))
+
+
 def report(run, path_txt, path_tsv, sha, started):
     res = run.results
     count = {}
@@ -1694,12 +1736,13 @@ def report(run, path_txt, path_tsv, sha, started):
             k, why = run.lost[h.name]
             why = re.sub(r'^%s(: | )(prepare failed \(\d+\): )?' % re.escape(h.name), '', why).split('\n')[0]
             lines[0] += '; %s %s: %s' % (h.name.upper(), 'DEAD' if h.state == 'dead' else 'DEAD in slot %d' % k, why[:160])
+    lines.append(verdict(res))  # on a line of its own: scripts read the counts of the first
     if run.stop and waiting:
         lines.append('  stopped: %d tests more had not begun' % len(waiting))
     for h in run.hosts:
         mine = [r for r in res.values() if r[1] == h.name]
-        lines.append('  %-8s %-9s %3d batches, %4d tests, %6.0f s busy, %d not passed' % (
-            h.name, h.state, h.batches, len(mine), h.busy, sum(r[0] in FAILED for r in mine)))
+        lines.append('  %-8s %-9s %3d batches, %4d tests of %d, %6.0f s busy, %d of its own not passed' % (
+            h.name, h.state, h.batches, len(mine), len(res), h.busy, sum(r[0] in FAILED for r in mine)))
         did = used(h.use, look_use(h)) if h.use and h.batches else ''
         if did:
             lines.append('           the machine meanwhile, everybody\'s work: ' + did)
@@ -1734,7 +1777,7 @@ def report(run, path_txt, path_tsv, sha, started):
         lines += ['  ' + e for e in run.errors]
     text = '\n'.join(lines) + '\n'
     open(path_txt, 'w').write(text)
-    return text, bool(bad or differ), bool(run.errors)
+    return text, bool(bad or differ), bool(run.errors), verdict(res)
 
 
 def default_hosts_file():
@@ -2008,7 +2051,12 @@ def main(argv):
                     continue
                 if h is not ws:
                     rc, o = h.sh(peek_script(h, sha), timeout=120)
-                    h.registered = names_after('@@NAMES', o.decode(errors='replace'))
+                    o = o.decode(errors='replace')
+                    h.registered = names_after('@@NAMES', o)
+                    if h.guest and h.registered is not None:
+                        lack = cannot(h.name, units, h.registered, reasons_in(o))
+                        if lack:
+                            say(lack)
                     if h.registered is None:
                         say('%s: its tree is not at %s yet: assumed to register what %s does' % (
                             h.name, sha[:10], ws.name))
@@ -2101,7 +2149,7 @@ def main(argv):
             run.stop = True
             stop_all(hosts)
             say('stopped: the report has what finished; a remote run ends at its next line of output')
-        text, bad, herr = report(run, os.path.join(outdir, 'report.txt'), os.path.join(outdir, 'report.tsv'),
+        text, bad, herr, proved = report(run, os.path.join(outdir, 'report.txt'), os.path.join(outdir, 'report.tsv'),
                                  sha, started)
         print(text, end='')
         say('report: %s' % os.path.join(outdir, 'report.txt'))
@@ -2109,9 +2157,10 @@ def main(argv):
             st_sum = lan_srv.store.summary()
             lan_srv.stop()
             say('lan-cache: %s' % st_sum)
+        say(proved)
         if run.stop:
             return 130
-        return 1 if bad else 3 if herr else 0
+        return 4 if proved.startswith('NOTHING') else 1 if bad else 3 if herr else 0
     except Refused as e:
         if lan_srv is not None:
             lan_srv.stop()
