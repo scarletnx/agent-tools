@@ -31,12 +31,15 @@ echo other > "$R/tests/golden/wrong.out"; echo 'src/core/a.lisp' > "$R/tools/cti
 printf '#!/bin/bash\ngrep -q home "$1" && echo opts; for f in "${@:2}"; do echo "$f"; [ -z "${ODD:-}" ] || [[ $f != *odd* ]] || echo odd; done\n' > "$T/ctil"; chmod +x "$T/ctil"; cp "$T/ctil" "$T/build/tools/ctil/ctil"
 gitc() { git -C "$R" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
 cat > "$R/tools/ci/run-tests.py" <<'S'
-import os, sys, types
+import os, sys, time, types
 class Refused(Exception): pass
 at = types.SimpleNamespace(GATE_FIXTURES=set())
 if __name__ == '__main__':
     b = sys.argv[sys.argv.index('--build') + 1]; os.path.exists(b + '/dies') and sys.exit(3); os.makedirs(b + '/Testing/run-tests', exist_ok=True)
     names = [x for x in sys.argv[1:] if not x.startswith('-') and x != b and not x.isdigit()]
+    for i in range(600 if os.path.exists(b + '/slow') else 0):  # this machine is slower than GitHub's answer about the commit
+        if 'graphql' in open(b + '/../gh.log').read(): time.sleep(2); break
+        time.sleep(0.1)
     open(b + '/Testing/run-tests/pc.xml', 'w').write('<testsuite>%s</testsuite>' % ''.join(
         '<testcase name="%s" time="1" status="run"/>' % n if n != 'wrong' else
         '<testcase name="wrong" time="1" status="fail"><failure message="Failed"/></testcase>' for n in names))
@@ -213,7 +216,7 @@ check "shared-test: with no host of ours, a failure there is a failure" '[ $rc =
 : > "$T/gh.log"; touch "$T/limit"; out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone, its requests used up: it waits till they are back, then runs, with no error" \
     '[ $rc = 0 ] && has "GitHub takes no request till" "$out" && ! has "HOST ERROR" "$out" && [ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ]'
-touch "$T/private"; out=$($ST HEAD good 2>&1); rc=$?; rm "$T/private"
+: > "$T/gh.log"; touch "$T/private" "$T/build/slow"; out=$($ST HEAD good 2>&1); rc=$?; rm "$T/private" "$T/build/slow"
 check "shared-test: a commit that is not on GitHub leaves GitHub out, said, and is no error" '[ $rc = 0 ] && has "gh: left out, ${SHA:0:10} is not on GitHub" "$out" && has "$(printf "good\tpass\tws")" "$(tsv)"'
 touch "$T/dies"; sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?
 rm "$T/dies"; sed -i 's/ "most": 1,//' "$T/hosts.json"
