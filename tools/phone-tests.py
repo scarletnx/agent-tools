@@ -631,7 +631,7 @@ def junit(results):
         text = re.sub('[^\t\n\r\x20-\ud7ff\ue000-\ufffd]', '?', text)[-60000:]
         fail = {'fail': '<failure message="Failed"/>', 'timeout': '<failure message="Timeout"/>'}.get(st, '')
         out.append('<testcase name=%s time="%.3f" status="%s">%s<system-out>%s</system-out></testcase>' % (
-            sax.quoteattr(n), s, 'fail' if fail else 'run', fail, sax.escape(text)))
+            sax.quoteattr(n), s, 'fail' if fail else 'notrun' if st == 'notrun' else 'run', fail, sax.escape(text)))
     return '\n'.join(out) + '\n</testsuite>\n'
 
 

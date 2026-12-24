@@ -42,8 +42,8 @@ is not connected is said and left out, unless --hosts names it. A run whose host
 hosts file's "phone_slots" (numbers above "slots"; default none), which have a line of their own.
 
 A host with "github" (OWNER/NAME of a public repository of workflows) is GitHub's machines: github-tests.py starts one
-workflow for a batch and reads its one result. It takes the tests that a phone can, at a commit that is public, and with
-"min_work" no batch of less work than that many seconds while another host can do it. A test that does not pass there runs
+workflow for a batch and reads its one result. It takes every test but those that the repository's file tests-not-there
+names, RUN_SERIAL ones too (there is a drawn GPU there, no card), at a commit that is public, and with "min_work" no batch of less work than that many seconds while another host can do it. A test that does not pass there runs
 again on a host of ours, and while GitHub takes no request (the account's are used up) the tests are for the other hosts, or
 wait. When one passes here, the report has a section with what it said on GitHub, and the exit is 1.
 
@@ -252,7 +252,7 @@ def capable(unit, host, timeout):
     else why not"""
     if host['name'] in unit.excluded:
         return 'refused it before'
-    if unit.serial and not host.get('gpu'):
+    if unit.serial and not host.get('gpu') and not host.get('mixed'):
         return 'a RUN_SERIAL test (GPU, audio, window) and no GPU'
     reg = host.get('registered')
     if reg is not None:
@@ -330,7 +330,7 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
     # the budget may be the sum of these same weights in another order: its rounding must not leave the last one for a batch of its own
     batch, used, count = [first], first.weight, len(first.names)
     for u in mine:
-        if u is first or u.serial != first.serial or leave(u):
+        if u is first or (u.serial != first.serial and not me.get('mixed')) or leave(u):
             continue
         if used + u.weight <= budget * (1 + 1e-9) and count + len(u.names) <= me.get('most', 1e9):
             batch.append(u)
@@ -585,7 +585,8 @@ class Host:
             self.build = self.kept
 
     def view(self):
-        return {'name': self.name, 'gpu': self.gpu, 'min_work': float(self.cfg.get('min_work', 0)),
+        return {'name': self.name, 'gpu': self.gpu, 'mixed': bool(self.github),  # its list says which RUN_SERIAL tests run there, on a drawn GPU
+                'min_work': float(self.cfg.get('min_work', 0)),
                 # a workflow's input takes the list of about 1,650 tests (github-tests.py, LIMIT)
                 'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full}
@@ -969,7 +970,7 @@ def host_room(h, probe, line, held=0, by=()):
     """(lanes, kinds, why): the room host H (cap, gpu) has now, from its PROBE, lock.sh LINE (None: no lock.sh) and
     the HELD lanes other runs' batches hold there (BY: whose)"""
     lanes = room_of(probe, h.cap, held)
-    kinds = (False, True) if h.gpu else (False,)
+    kinds = (False, True) if h.gpu or h.github else (False,)
     why = 'load %.2f, %d running, %d CPUs' % (probe['load'], probe['run'], probe['ncpu'])
     if held:
         why += ', %d lanes held by other runs (%s)' % (held, ', '.join(by))
@@ -1326,14 +1327,17 @@ class Run:
             try:
                 if h.guest:  # its tests, and a phone's ctil's C, come from this machine's tree
                     self.ready.wait()
-                    rc, out = h.sh(peek_script(h, self.sha), timeout=120)
-                    out = out.decode(errors='replace')
+                    log = os.path.join(self.logdir, '%s-list.log' % h.name)
+                    rc, _ = h.sh(peek_script(h, self.sha), log=log, timeout=300)
+                    out = open(log, errors='replace').read()
+                    if rc != 0 and h.github:  # GitHub has not the commit, or gave no answer
+                        raise HostError('%s: its tests are not known (%d): %s' % (h.name, rc, self.tail(log)))
                     can = names_after('@@NAMES', out) or set()
                     lack = cannot(h.name, self.units, can, reasons_in(out))
                     if lack:
                         say(lack)
                     with self.cond:
-                        if not any(all(x in can for x in u.names) and not u.serial for u in self.units):
+                        if not any(all(x in can for x in u.names) and (h.github or not u.serial) for u in self.units):
                             h.state, h.registered = 'unused', can
                             self.finished()  # with no other host its tests are reported not run
                             self.cond.notify_all()
@@ -1457,7 +1461,7 @@ class Run:
 
     def run_batch(self, h, n, batch, lanes):
         names = [x for u in batch for x in u.names]
-        serial = batch[0].serial
+        serial = batch[0].serial and not h.github
         w = sum(u.weight for u in batch)
         label = ((os.environ.get('LOCK_LABEL', '') + ' ') if os.environ.get('LOCK_LABEL') else '') + \
             'shared-test s%d %s b%d %d tests' % (self.slots.k, self.sha[:8], n, len(names))
@@ -1552,7 +1556,7 @@ class Run:
             if h.github:  # its CPUs and system are nobody's here: what fails there runs again on a host of ours, if one can
                 ours = [x.view() for x in self.live() if not x.github]
                 for u in batch:
-                    bad_there = {x: got[x] for x in u.names if got.get(x, ('',))[0] in ('fail', 'timeout')}
+                    bad_there = {x: got[x] for x in u.names if got.get(x, ('',))[0] in ('fail', 'timeout', 'notrun')}
                     if bad_there and u not in again and any(not capable(u, v, self.a.timeout) for v in ours):
                         u.excluded.add(h.name)
                         self.there.update({x: (h.name,) + g for x, g in bad_there.items()})
@@ -2060,8 +2064,8 @@ def main(argv):
                         if lack:
                             say(lack)
                     if h.registered is None:
-                        say('%s: its tree is not at %s yet: assumed to register what %s does' % (
-                            h.name, sha[:10], ws.name))
+                        say('%s: %s' % (h.name, 'its tests are not known, assumed to be %s\'s' % ws.name if h.guest else
+                                        'its tree is not at %s yet: assumed to register what %s does' % (sha[:10], ws.name)))
                 lanes = lanes or max(1, h.cap or 1)
                 rooms[h.name] = lanes
                 say('%s: speed %.2f, %d lanes (%s)%s, %s tests registered' % (

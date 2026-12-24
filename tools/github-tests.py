@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""github-tests.py: xspe's evaluator tests on GitHub's machines, through a public repository of workflows.
+"""github-tests.py: xspe's tests on GitHub's machines, through a public repository of workflows.
 
   github-tests.py probe   --jobs N                                    the room there, as shared-test.py's load probe
-  github-tests.py list    --build B --repo R                          the tests it can take, and why the others cannot
-  github-tests.py prepare --build B --repo R                          is B's commit public? Then the tests it can take
+  github-tests.py list    --build B --repo R                          is B's commit public? The tests it can take, why not the others
+  github-tests.py prepare --build B --repo R                          the same
   github-tests.py run     --build B --repo R --out DIR [--jobs N] [--timeout S] [--weights F] NAME...
   github-tests.py watch   URL                                         waits for a run: "completed success", exit 0, 1 or 9
 
-What can go there is what a phone can run (phone-tests.py's rule, read from each test's own command): golden.cmake over the
-tree's ctil on the tree's own files, nothing generated, no kit, no GPU. A machine there has CPUS CPUs and a model that
-varies, so nothing timed goes there. `run` deals the tests out to parts of about PART seconds of work, N at most, starts R's
-workflow tests.yml once with the whole list, and reads the one file it gives back. R's run-list.py runs each test as xspe
-registers it, the comparison too. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's.
+Every test of the tree can go there but those that R's file `tests-not-there` names: a line "REGEX REASON" each, for what needs
+a card, a console, somebody's file or a CPU that GitHub does not always give. A machine there has CPUS CPUs and a model that varies.
+What a phone can run (phone-tests.py's rule, read from each test's own command: golden.cmake over the tree's ctil on the tree's
+own files) needs ctil alone there: a "part", in R's run-list.py, about PART seconds of work each. Every other test needs a build
+tree: a "tree" part, about TREE seconds of work, in R's run-tree.py, which configures the tree for B's XSPE_MACHINE, builds what
+its tests read and runs them through xspe's own run-tests.py. A fixture's setup and the tests that need it stay in one part. `run`
+deals the tests out, N parts of each kind at most, starts R's workflow tests.yml once with the whole list, and reads the one file it
+gives back. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A test that skips itself there
+(no device) or that the tree there lacks has not run: `notrun` in github.xml.
 
 R is public, and so is its log: a commit that github.com does not have is refused (push it first), and so is a list with
 this machine's name, its user or a folder of it in it. Nothing else of this machine is sent.
@@ -37,6 +41,7 @@ GH = os.environ.get('GITHUB_TESTS_GH') or os.path.join(HERE, 'gh.sh')
 XSPE = 'scarletnx/xspe'
 CPUS = 4        # of a machine there
 PART = 240      # seconds of work, at this machine's speed, that a part gets before there is another
+TREE = 1200     # the same for a part with a build tree, in seconds of one CPU: it takes two minutes to begin
 LOOK = float(os.environ.get('GITHUB_TESTS_LOOK', 30))  # seconds between two looks; the variable: the gate test's
 KEEP = 6        # days: GitHub drops a cache that nobody used for seven
 LIMIT = 65000   # letters of a workflow's inputs, all together
@@ -89,12 +94,51 @@ def graphql(query, **values):
     return json.loads(gh('api', 'graphql', '-f', 'query=' + query, *args))['data']
 
 
-def public(sha):
-    """does github.com have the commit SHA of xspe? One that is only here is refused: another machine cannot fetch it"""
+def public(sha, repo):
+    """does github.com have the commit SHA of xspe? One that is only here is refused: another machine cannot fetch it. Then the
+    rules of REPO's file tests-not-there: [(regex, reason)]"""
     owner, name = XSPE.split('/')
-    d = graphql('query($o:String!,$n:String!,$s:GitObjectID!){repository(owner:$o,name:$n){object(oid:$s){oid}}}', o=owner, n=name, s=sha)
+    o2, n2 = repo.split('/')
+    d = graphql('query($o:String!,$n:String!,$s:GitObjectID!,$p:String!,$q:String!){repository(owner:$o,name:$n){object(oid:$s){oid}} '
+                'there:repository(owner:$p,name:$q){object(expression:"HEAD:tests-not-there"){... on Blob{text}}}}', o=owner, n=name, s=sha, p=o2, q=n2)
     if not (d.get('repository') or {}).get('object'):
         raise pt.Refused('%s is not on github.com/%s: push it first' % (sha[:12], XSPE))
+    text = ((d.get('there') or {}).get('object') or {}).get('text')
+    if text is None:
+        raise NoAnswer('%s has no file tests-not-there, which says what cannot run on its machines' % repo)
+    rules = []
+    for line in text.splitlines():
+        if line.strip() and not line.startswith('#'):
+            rx, _, why = line.partition(' ')
+            rules.append((re.compile(rx), why.strip()))
+    return rules
+
+
+# ---------------------------------------------------------------- the tests
+
+def prop(test, name, other=None):
+    return next((p['value'] for p in test.get('properties', []) if p['name'] == name), other)
+
+
+def sorted_out(tree, rules):
+    """({name: test} that ctil alone runs, {name: test} for a build tree, {name: why} that cannot go there) of TREE by RULES"""
+    alone, trees, never = {}, {}, {}
+    for t in tree.tests():
+        n = t['name']
+        why = next((w for rx, w in rules if rx.fullmatch(n)), '')
+        if why:
+            never[n] = why
+        elif pt.why_not(t, tree.build, tree.src, tree.search, lanes=CPUS):
+            trees[n] = t
+        else:
+            alone[n] = t
+    return alone, trees, never
+
+
+def machine(tree):
+    """the XSPE_MACHINE of TREE"""
+    m = re.search(r'^XSPE_MACHINE:[A-Z]+=(.*)$', open(os.path.join(tree.build, 'CMakeCache.txt'), errors='replace').read(), re.M)
+    return m[1] if m and m[1] else 'ps3'
 
 
 # ---------------------------------------------------------------- the list
@@ -122,8 +166,47 @@ def deal(names, weights, wide, jobs):
     return [p for p in parts if p]
 
 
-def the_list(tree, tests, names, parts, timeout):
-    """run-list.py's json for NAMES of TREE"""
+def deal_trees(names, tests, weights, jobs):
+    """NAMES in at most JOBS parts for build trees, about TREE seconds of one CPU each. TESTS: every test of the tree. Those that share
+    the setup of a fixture stay together, and a setup counts with them: it runs in each part that needs it. The gate's fixture
+    (xspe_ctest_scope) holds nothing together"""
+    setups, up = {}, {n: n for n in tests}
+    for n, t in tests.items():
+        for f in prop(t, 'FIXTURES_SETUP', []):
+            setups.setdefault(f, []).append(n)
+
+    def root(n):
+        while up[n] != n:
+            up[n] = up[up[n]]
+            n = up[n]
+        return n
+
+    def needs(n):
+        seen, todo = set(), [n]
+        while todo:
+            x = todo.pop()
+            if x not in seen:
+                seen.add(x)
+                todo += [s for f in prop(tests[x], 'FIXTURES_REQUIRED', []) if f != 'xspe_ctest_scope' for s in setups.get(f, [])]
+        return seen
+    groups = {}
+    for n in names:
+        for x in needs(n):
+            up[root(x)] = root(n)
+    for n in names:
+        groups.setdefault(root(n), set()).update(needs(n))
+    cost = {k: sum(weights.get(x, 5.0) * min(CPUS, prop(tests[x], 'PROCESSORS', 1)) for x in g) for k, g in groups.items()}
+    k = max(1, min(jobs, len(groups), math.ceil(sum(cost.values()) / TREE)))
+    parts, load, wanted = [[] for _ in range(k)], [0.0] * k, set(names)
+    for g in sorted(groups, key=lambda g: (-cost[g], g)):
+        i = load.index(min(load))
+        parts[i] += sorted(wanted & groups[g])
+        load[i] += cost[g]
+    return [p for p in parts if p]
+
+
+def the_list(tree, tests, names, parts, timeout, trees=()):
+    """run-list.py's json for NAMES of TREE, with TREES, the parts of run-tree.py"""
     files, out = {}, {}
     for n in sorted(names):  # in the order of their names the list packs best
         c = tests[n]['command']
@@ -140,7 +223,8 @@ def the_list(tree, tests, names, parts, timeout):
         out[n] = [opts, pt.cmake_arg(c, 'MODE'), ranges(reads), want[len(tree.src) + 1:], pt.cmake_arg(c, 'GOT') or n + '.out',
                   pt.seconds_for(tests[n], timeout, 0.5), pt.wide(tests[n])]
     at = {n: i for i, n in enumerate(out)}
-    return json.dumps({'files': list(files), 'tests': out, 'parts': [[at[n] for n in p] for p in parts]}, separators=(',', ':'))
+    return json.dumps({'files': list(files), 'tests': out, 'parts': [[at[n] for n in p] for p in parts],
+                       'tree': {'timeout': timeout, 'parts': trees}}, separators=(',', ':'))
 
 
 def leaks(text, tree):
@@ -232,33 +316,15 @@ def cmd_probe(a):
     return 0
 
 
-def cause(why):
-    """WHY of phone-tests.py's why_not as a few words that many tests share"""
-    for start, said in (('no golden.cmake', 'needs a build tree'), ('runs another program', 'needs a build tree'), ('reads ', 'reads a generated file'),
-                        ('its option', 'reads a generated file'), ('has the property', why)):
-        if why.startswith(start):
-            return said
-    return why
-
-
 def cmd_list(a):
     tree = pt.Tree(a.build)
-    why = {t['name']: pt.why_not(t, tree.build, tree.src, tree.search, lanes=CPUS) for t in tree.tests()}
-    for n in sorted(why):
-        if why[n]:
-            print('@@NOT %s %s' % (n, cause(why[n])))
+    alone, trees, never = sorted_out(tree, public(tree.commit(), a.repo))
+    for n in sorted(never):
+        print('@@NOT %s %s' % (n, never[n]))
+    print('github: %s is public, %d tests with ctil alone, %d in a build tree, %d cannot go there' % (
+        tree.commit()[:10], len(alone), len(trees), len(never)))
     print('@@NAMES')
-    print('\n'.join(n for n in sorted(why) if not why[n]))
-    return 0
-
-
-def cmd_prepare(a):
-    tree = pt.Tree(a.build)
-    public(tree.commit())
-    names = sorted(pt.selectable(tree, CPUS))
-    print('github: %s is public, %d tests' % (tree.commit()[:10], len(names)))
-    print('@@NAMES')
-    print('\n'.join(names))
+    print('\n'.join(sorted([*alone, *trees])))
     return 0
 
 
@@ -267,14 +333,17 @@ def cmd_run(a):
         os.unlink(os.path.join(a.out, 'github.xml'))
     shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
     tree, began = pt.Tree(a.build), time.time()
-    sha, tests = tree.commit(), pt.selectable(tree, CPUS)
+    sha = tree.commit()
+    alone, trees, never = sorted_out(tree, public(sha, a.repo))
+    tests = {**alone, **trees}
     lack = [n for n in a.names if n not in tests]
     if lack:
-        raise pt.Refused('%s cannot go there, or the tree has no such test' % lack[0])
-    public(sha)
+        raise pt.Refused('%s cannot go there: %s' % (lack[0], never.get(lack[0], 'the tree has no such test')))
     weights = json.load(open(a.weights)) if a.weights else {}
-    parts = deal(a.names, weights, {n for n in a.names if pt.wide(tests[n])}, a.jobs)
-    text = the_list(tree, tests, a.names, parts, a.timeout)
+    first, second = [n for n in a.names if n in alone], [n for n in a.names if n in trees]
+    parts = deal(first, weights, {n for n in first if pt.wide(tests[n])}, a.jobs) if first else []
+    in_trees = deal_trees(second, {t['name']: t for t in tree.tests()}, weights, a.jobs) if second else []
+    text = the_list(tree, tests, first, parts, a.timeout, in_trees)
     own = leaks(text, tree)
     if own:
         raise pt.Refused('the list names this machine (%s), and the repository is public: nothing sent' % ', '.join(own))
@@ -284,22 +353,24 @@ def cmd_run(a):
             len(a.names), len(word), LIMIT))
     kept = built(a.repo, key)
     said = gh('workflow', 'run', 'tests.yml', '--repo', a.repo, '--json', tries=1, data=json.dumps({
-        'sha': sha, 'list': word, 'parts': json.dumps(list(range(len(parts)))), 'ctil': 'kept' if kept else 'build',
+        'sha': sha, 'list': word, 'parts': json.dumps(list(range(len(parts)))), 'trees': json.dumps(list(range(len(in_trees)))),
+        'machine': machine(tree), 'ctil': 'kept' if kept else 'build',
         'tag': 'shared-test, %d tests' % len(a.names)}))
     m = re.search(r'https://github\.com/\S+/actions/runs/(\d+)', said)
     if not m:
         raise NoAnswer('gh started a run and did not say which: %s' % said.strip()[-200:])
-    print('github: %d tests in %d parts, ctil %s: %s' % (len(a.names), len(parts), 'kept there' if kept else 'to be built', m[0]), flush=True)
+    print('github: %d tests with ctil alone in %d parts, ctil %s; %d in a build tree in %d parts: %s' % (
+        len(first), len(parts), 'kept there' if kept else 'to be built', len(second), len(in_trees), m[0]), flush=True)
     last = ['']
 
     def progress(jobs):
-        done = [n for n, (s, _) in jobs.items() if n.startswith('part') and s == 'completed']
-        line = '%d of %d parts done%s' % (len(done), len(parts), '; '.join([''] + ['%s: %s' % (n, c) for n, (s, c) in jobs.items()
+        done = [n for n, (s, c) in jobs.items() if n.startswith(('part', 'tree')) and s == 'completed' and c != 'skipped']
+        line = '%d of %d parts done%s' % (len(done), len(parts) + len(in_trees), '; '.join([''] + ['%s: %s' % (n, c) for n, (s, c) in jobs.items()
                                                                                if s == 'completed' and c not in ('success', 'skipped')]))
         if line != last[0]:
             print('%4.0f s  %s' % (time.time() - began, line), flush=True)
             last[0] = line
-    conclusion = wait(m[0], a.timeout + 1800, progress)
+    conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress)
     results = {}
     with tempfile.TemporaryDirectory() as tmp:
         try:
@@ -316,9 +387,9 @@ def cmd_run(a):
             d = json.load(open(os.path.join(tmp, f)))
             print('%s: %d tests on %d CPUs, %s' % (f[:-5], len(d['tests']), d['cpus'], d['cpu']))
             for n, (st, secs, words, output) in d['tests'].items():
-                if n not in tests or st not in ('pass', 'fail', 'timeout'):
+                if n not in tests or st not in ('pass', 'fail', 'timeout', 'skip'):
                     raise NoAnswer('%s: a result that is none: %s %s' % (f, n, st))
-                results[n] = (st, secs, words)
+                results[n] = ('notrun' if st == 'skip' else st, secs, words)
                 if output:
                     os.makedirs(os.path.join(a.out, 'got'), exist_ok=True)
                     with open(os.path.join(a.out, 'got', n + '.github'), 'w') as g:
@@ -330,8 +401,10 @@ def cmd_run(a):
         built(a.repo, key, time.time())
     gone = [n for n in a.names if n not in results]
     bad = sorted(n for n, r in results.items() if r[0] != 'pass')
-    print('%d passed, %d did not%s; %.0f s from the request' % (
-        len(results) - len(bad), len(bad), ': ' + ' '.join(bad) if bad else '', time.time() - began))
+    idle = [n for n in bad if results[n][0] == 'notrun']
+    print('%d passed, %d did not%s%s; %.0f s from the request' % (
+        len(results) - len(bad), len(bad) - len(idle), ''.join([': ' * (len(bad) > len(idle)), ' '.join(n for n in bad if n not in idle)]),
+        ', %d did not run: %s' % (len(idle), ' '.join(idle)) if idle else '', time.time() - began))
     if gone:
         raise NoAnswer('%d of %d tests have no result (%s): %s' % (len(gone), len(a.names), conclusion, m[0]))
     return 1 if bad else 0
@@ -355,7 +428,7 @@ def main(argv):
     add('watch', ('url', dict()), ('--limit', dict(type=int, default=3600)))
     a = ap.parse_args(argv)
     try:
-        return {'probe': cmd_probe, 'list': cmd_list, 'prepare': cmd_prepare, 'run': cmd_run, 'watch': cmd_watch}[a.cmd](a)
+        return {'probe': cmd_probe, 'list': cmd_list, 'prepare': cmd_list, 'run': cmd_run, 'watch': cmd_watch}[a.cmd](a)
     except pt.Refused as e:
         print('github-tests: refused: %s' % e, file=sys.stderr)
         return 2

@@ -54,7 +54,10 @@ def t(name, **p):
     return {'name': name, 'properties': [{'name': k, 'value': v} for k, v in p.items()], 'command': [cmake, '-DCTIL=%s/build/tools/ctil/ctil' % T,
         '-DCTIL_OPTS=@%s/build/opts/a.rsp' % T, '-DMODE=--eval', '-DINPUT=%s/tests/%s.lisp' % (R, name), '-DEXPECTED=%s/tests/golden/%s.out' % (R, name),
         '-DGOT=%s.out' % name, '-DSRC=' + R, '-DBIN=%s/build' % T, '-P', R + '/tests/golden.cmake']}
-json.dump({'tests': [t('good'), t('odd'), t('wrong'), {'name': 'pc', 'command': ['/bin/true'], 'properties': []}]}, open(T + '/build/tests.json', 'w'))
+def pc(name, **p):  # a test that needs a build tree
+    return {'name': name, 'command': ['/bin/true'], 'properties': [{'name': k, 'value': v} for k, v in p.items()]}
+json.dump({'tests': [t('good'), t('odd'), t('wrong'), pc('pc'), pc('card_hw', RUN_SERIAL=True), pc('screen', RUN_SERIAL=True), pc('nodevice'),
+    pc('make', FIXTURES_SETUP=['fix']), pc('use1', FIXTURES_REQUIRED=['fix']), pc('use2', FIXTURES_REQUIRED=['fix'])]}, open(T + '/build/tests.json', 'w'))
 E
 printf '#!/bin/sh\ncat "$2/tests.json"\n' > "$T/bin/ctest"
 cat > "$T/run-list.py" <<'S'
@@ -149,10 +152,16 @@ if a[:2] == ['workflow', 'run']:
         if os.path.exists(F + '/dies') and k == 0: continue
         subprocess.run([sys.executable, F + '/run-list.py', '--part', str(k), '--out', '%s/results/result-%d.json' % (F, k), '--src', F + '/xspe', '--ctil', F + '/ctil'],
                        env=dict(os.environ, LIST=d['list'], ODD='1'), stdout=subprocess.DEVNULL, check=True)
+    import base64, lzma
+    tree = json.loads(lzma.decompress(base64.b64decode(d['list'])))['tree']  # run-tree.py's part: every test passes, but one that finds no device
+    for k in json.loads(d['trees']):
+        json.dump({'cpu': 'x', 'cpus': 4, 'tests': {n: ['skip', 0.1, 'no device', ''] if n == 'nodevice' else ['pass', 0.1, '', ''] for n in tree['parts'][k]}},
+                  open(F + '/results/result-tree-%d.json' % k, 'w'))
     print('https://github.com/o/r/actions/runs/77')
 elif a[:2] == ['api', 'graphql']:
     q = ' '.join(a)
-    if 'object(oid' in q: print(json.dumps({'data': {'repository': {'object': None if os.path.exists(F + '/private') else {'oid': 'x'}}}}))
+    if 'object(oid' in q: print(json.dumps({'data': {'repository': {'object': None if os.path.exists(F + '/private') else {'oid': 'x'}},
+                                               'there': {'object': None if os.environ.get('NORULES') else {'text': '# a comment\n.*_hw needs a card\n'}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
                                                                 'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}}}}))
 elif a[:2] == ['run', 'download']: shutil.copytree(F + '/results', a[a.index('-D') + 1], dirs_exist_ok=True)
@@ -160,7 +169,10 @@ S
 chmod +x "$T/bin/"*; export PATH=$T/bin:$PATH
 GT="python3 -I $TOOLS/github-tests.py"; RUN="$GT run --build $T/build --repo o/r --out $T/out"
 out=$($GT prepare --build $T/build --repo o/r 2>&1); rc=$?
-check "prepare: a public commit, the tests that are ctil on the tree's files" '[ $rc = 0 ] && [ "$(sed "1,/@@NAMES/d" <<<"$out" | tr "\n" " ")" = "good odd wrong " ]'
+check "prepare: a public commit, every test but those that the repository's list names, with the reason" '[ $rc = 0 ] &&
+    [ "$(sed "1,/@@NAMES/d" <<<"$out" | tr "\n" " ")" = "good make nodevice odd pc screen use1 use2 wrong " ] && has "@@NOT card_hw needs a card" "$out"'
+out=$(NORULES=1 $GT prepare --build $T/build --repo o/r 2>&1); rc=$?
+check "prepare: a repository without that list is an error, not taken for one that runs all" '[ $rc = 3 ] && has "has no file tests-not-there" "$out"'
 touch "$T/private"; out=$($GT prepare --build $T/build --repo o/r 2>&1); rc=$?; out2=$($RUN good 2>&1); rm "$T/private"
 check "a commit that is not public is refused, with a word; nothing is sent" '[ $rc = 2 ] && has "push it first" "$out" && has "push it first" "$out2" && [ ! -e "$T/sent.json" ]'
 out=$($RUN good wrong 2>&1); rc=$?
@@ -179,6 +191,23 @@ check "run: one request to start, one for the results" '[ "$(grep -c "^workflow 
 rm "$T/sent.json"; printf -- '--set "who=%s"\n' "$(id -un)-secret" > "$T/build/opts/a.rsp"; out=$($RUN good 2>&1); rc=$?
 printf -- '--set "search-cache=/pc/search"\n' > "$T/build/opts/a.rsp"
 check "run: a list with this machine's user in it is refused, and not sent" '[ $rc = 2 ] && has "names this machine" "$out" && [ ! -e "$T/sent.json" ]'
+out=$($RUN good pc screen nodevice use1 use2 2>&1); rc=$?
+check "run: tests that need a build tree go in parts of their own, beside the others, for the tree's machine" '[ $rc = 1 ] && has "1 tests with ctil alone in 1 parts" "$out" &&
+    has "5 in a build tree in 1 parts" "$out" && grep -q "\"machine\": \"ps3\"" "$T/sent.json" && grep -q "\"trees\": \"\[0\]\"" "$T/sent.json"'
+check "run: one that finds no device there has not run: no pass, and said" 'has "5 passed, 0 did not, 1 did not run: nodevice" "$out" && grep -q "name=\"nodevice\"[^>]*status=\"notrun\"" "$T/out/github.xml"'
+out=$($RUN card_hw 2>&1); rc=$?
+check "run: one that the repository's list names is refused, with the reason" '[ $rc = 2 ] && has "card_hw cannot go there: needs a card" "$out"'
+out=$(python3 -I - "$TOOLS" <<'E'
+import importlib.util, sys
+s = importlib.util.spec_from_file_location('g', sys.argv[1] + '/github-tests.py'); sys.dont_write_bytecode = True; g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
+t = lambda **p: {'properties': [{'name': k, 'value': v} for k, v in p.items()]}
+tests = {'make': t(FIXTURES_SETUP=['f']), 'a': t(FIXTURES_REQUIRED=['f']), 'b': t(FIXTURES_REQUIRED=['f']), 'c': t(FIXTURES_REQUIRED=['xspe_ctest_scope']),
+         'd': t(FIXTURES_REQUIRED=['xspe_ctest_scope']), 'xspe': t(FIXTURES_SETUP=['xspe_ctest_scope'])}
+print(sorted(''.join(sorted(p)) for p in g.deal_trees(list('abcd'), tests, {n: 5000 for n in tests}, 10)),
+      [''.join(sorted(p)) for p in g.deal_trees(list('abcd'), tests, {n: 5 for n in tests}, 10)])
+E
+)
+check "the tests of one fixture stay in one part, the gate's fixture holds nothing together, little work is one part" 'has "ab" "$out" && [ "$(tr -d "\047 " <<<"$out")" = "[ab,c,d][abcd]" ]'
 touch "$T/dies"; out=$(echo '{"good": 900, "wrong": 1}' > "$T/w.json"; $RUN --weights "$T/w.json" good wrong 2>&1); rc=$?; rm "$T/dies"
 check "run: a part that died: exit 3, the others' results kept" '[ $rc = 3 ] && has "1 of 2 tests have no result" "$out" && has "\"wrong\"" "$(cat "$T/out/github.xml")"'
 out=$($GT watch https://github.com/o/r/actions/runs/77 2>&1); rc=$?
@@ -204,11 +233,14 @@ tsv() { cat "$(ls -td "$T"/archive/*/*/ | head -1)report.tsv"; }
 out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone runs what it can" '[ $rc = 0 ] && has "$(printf "good\tpass\tgh")" "$(tsv)"'
 check "shared-test: all ran and passed: GREEN on the second line and the last" '[[ $(tail -1 <<<"$out") == *"GREEN: 1 of 1 tests ran, 0 failed" ]] && sed -n 2p "$(ls -td "$T"/archive/*/*/ | head -1)report.txt" | grep -q "^GREEN"'
-out=$($ST HEAD good pc --hosts gh 2>&1); rc=$?
-check "shared-test: at the start it says which tests cannot go to GitHub, and why" 'has "gh: 1 of 2 tests cannot go there" "$out" && has "1  needs a build tree: pc" "$out" &&
+out=$($ST HEAD good card_hw --hosts gh 2>&1); rc=$?
+check "shared-test: at the start it says which tests cannot go to GitHub, and why" 'has "gh: 1 of 2 tests cannot go there" "$out" && has "1  needs a card: card_hw" "$out" &&
     [ "$(grep -n "cannot go there" <<<"$out" | cut -d: -f1)" -lt "$(grep -n "gh b1" <<<"$out" | head -1 | cut -d: -f1)" ]'
 check "shared-test: a run of which a part did not run is not green, exit 1" '[ $rc = 1 ] && [[ $(tail -1 <<<"$out") == *"NOT PROVED: 1 of 2 tests ran, 0 failed; 1 DID NOT RUN"* ]] && ! has GREEN "$out"'
-out=$($ST HEAD pc --hosts gh 2>&1); rc=$?
+out=$($ST HEAD screen nodevice good --hosts gh 2>&1); rc=$?
+check "shared-test: a RUN_SERIAL test goes to GitHub in the same batch; one that skips itself there has not run" '[ $rc = 1 ] && has "$(printf "screen\tpass\tgh")" "$(tsv)" &&
+    has "$(printf "nodevice\tnotrun\tgh")" "$(tsv)" && has "NOT PROVED: 2 of 3" "$out" && has " 1 batches,    3 tests" "$out"'
+out=$($ST HEAD card_hw --hosts gh 2>&1); rc=$?
 check "shared-test: nothing ran at all: exit 4, said" '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") == *"NOTHING RAN: not one of 1 tests"* ]]'
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
 check "shared-test: the output that is not the golden's is kept with the report" 'grep -q "^odd" "$(ls -td "$T"/archive/*/*/ | head -1)got/gh/odd.github"'
