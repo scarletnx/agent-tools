@@ -299,8 +299,9 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
     to it. Then lighter ones of the same kind (serial or
     not; KINDS the kinds it has room for) while the batch's work stays within ROOM lanes of the first unit's length
     (MIN_BATCH seconds a lane at least) and within the host's share of the queue (by speed x lanes), MIN_BATCH at
-    least: a batch costs its build check and ctest's listing, so a short queue is not cut finer than that. HOSTS:
-    the live hosts' dicts (name, speed, lanes, gpu, registered), HOST among them"""
+    least: a batch costs its build check and ctest's listing, so a short queue is not cut finer than that. GitHub's
+    ("mixed") takes its whole share at once, and all that no other host can run. HOSTS: the live hosts' dicts (name,
+    speed, lanes, gpu, registered), HOST among them"""
     me = next(h for h in hosts if h['name'] == host)
     mine = [u for u in queue if u.serial in kinds and not capable(u, me, timeout)]
     if not mine or room < 1:
@@ -327,12 +328,17 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
         return []
     share = total * speed * room / pool
     budget = min(room * max(first.weight, min_batch), max(share, first.weight, min_batch))
+    # GitHub's: a batch waits minutes for its machines, so one holds the whole share, and all that no other host can run
+    far = me.get('mixed')
+    if far:
+        budget = max(share, first.weight, min_batch)
+    only = {id(u) for u in mine if far and not any(h['name'] != host and not capable(u, h, timeout) for h in hosts)}
     # the budget may be the sum of these same weights in another order: its rounding must not leave the last one for a batch of its own
     batch, used, count = [first], first.weight, len(first.names)
     for u in mine:
         if u is first or (u.serial != first.serial and not me.get('mixed')) or leave(u):
             continue
-        if used + u.weight <= budget * (1 + 1e-9) and count + len(u.names) <= me.get('most', 1e9):
+        if (id(u) in only or used + u.weight <= budget * (1 + 1e-9)) and count + len(u.names) <= me.get('most', 1e9):
             batch.append(u)
             used += u.weight
             count += len(u.names)

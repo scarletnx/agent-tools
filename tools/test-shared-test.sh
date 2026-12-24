@@ -126,6 +126,17 @@ u1, u2 = unit('big', 1800.0, 400.0), unit('next', 1500.0, 380.0)
 mid = {'name': 'mid', 'gpu': False, 'speed': 0.9, 'lanes': 4, 'registered': None}
 b = st.pick_batch([u1, u2], 'mid', 4, [{**ws, 'lanes': 6}, mid], 1800)
 ok('pull: a host a little slower takes a big unit rather than leave it behind a busy faster one', b == [u1])
+gh = {'name': 'gh', 'gpu': False, 'mixed': True, 'speed': 1.0, 'lanes': 20, 'registered': None}
+b = st.pick_batch(many, 'gh', 5, [gh], 1800, min_batch=1.0)
+ok('pull: GitHub alone takes the whole queue at once, whatever lanes others hold there', len(b) == 40)
+for x in many[:30]:
+    x.excluded.add('ws')
+b = st.pick_batch(many, 'gh', 10, [gh, {**ws, 'lanes': 20}], 1800, min_batch=1.0)
+ok('pull: ... and beside another host all that only it can run (30), its share being 10 of the 40', [x in b for x in many] == [True] * 30 + [False] * 10)
+for x in many[:30]:
+    x.excluded.clear()
+b = st.pick_batch(many, 'gh', 10, [gh, {**ws, 'lanes': 20}], 1800, min_batch=0.1)
+ok('pull: ... or else its share, not a few of the length of the first', len(b) == 10)
 
 sim, left = st.simulate(list(u), [ws, fast, slow], 1800, 5.0)
 placed = [x for _, _, _, bb in sim for x in bb]
