@@ -162,6 +162,8 @@ elif a[:2] == ['api', 'graphql']:
     q = ' '.join(a)
     if 'object(oid' in q: print(json.dumps({'data': {'repository': {'object': None if os.path.exists(F + '/private') else {'oid': 'x'}},
                                                'there': {'object': None if os.environ.get('NORULES') else {'text': '# a comment\n.*_hw needs a card\n'}}}}))
+    elif os.path.exists(F + '/busy'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
+        {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}, {'name': 'results', 'status': 'QUEUED', 'conclusion': None}]}}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
                                                                 'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}}}}))
 elif a[:2] == ['run', 'download']: shutil.copytree(F + '/results', a[a.index('-D') + 1], dirs_exist_ok=True)
@@ -188,12 +190,16 @@ rc=$?; check "run: what is sent has the commit whole, no folder of this machine,
 out=$($RUN good 2>&1); rc=$?
 check "run: the same ctil is not built again" '[ $rc = 0 ] && has "ctil kept there" "$out" && grep -q "\"ctil\": \"kept\"" "$T/sent.json"'
 check "run: one request to start, one for the results" '[ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ] && [ "$(grep -c "^run download" "$T/gh.log")" = 2 ] && ! grep -q "^run view\|^run list" "$T/gh.log"'
+touch "$T/busy"; out=$(timeout 60 $RUN good 2>&1); rc=$?; rm "$T/busy"
+check "run: every part is done, and the job that only collects them waits for a machine: its results are there" '[ $rc = 0 ] && has "1 passed, 0 did not" "$out"'
 rm "$T/sent.json"; printf -- '--set "who=%s"\n' "$(id -un)-secret" > "$T/build/opts/a.rsp"; out=$($RUN good 2>&1); rc=$?
 printf -- '--set "search-cache=/pc/search"\n' > "$T/build/opts/a.rsp"
 check "run: a list with this machine's user in it is refused, and not sent" '[ $rc = 2 ] && has "names this machine" "$out" && [ ! -e "$T/sent.json" ]'
 out=$($RUN good pc screen nodevice use1 use2 2>&1); rc=$?
 check "run: tests that need a build tree go in parts of their own, beside the others, for the tree's machine" '[ $rc = 1 ] && has "1 tests with ctil alone in 1 parts" "$out" &&
     has "5 in a build tree in 1 parts" "$out" && grep -q "\"machine\": \"ps3\"" "$T/sent.json" && grep -q "\"trees\": \"\[0\]\"" "$T/sent.json"'
+TM=$T/state/github-tests/times.json; [ "$(python3 -c "import json; print(json.load(open('$TM'))['pc'])")" = 0.1 ] && echo '{"pc": 900, "screen": 900}' > "$TM"; out2=$($RUN pc screen nodevice 2>&1)
+check "run: the seconds that a test took there are kept, and deal the parts of the next run" 'has "3 in a build tree in 3 parts" "$out2" && ! grep -q 900 "$TM"'
 check "run: one that finds no device there has not run: no pass, and said" 'has "5 passed, 0 did not, 1 did not run: nodevice" "$out" && grep -q "name=\"nodevice\"[^>]*status=\"notrun\"" "$T/out/github.xml"'
 out=$($RUN card_hw 2>&1); rc=$?
 check "run: one that the repository's list names is refused, with the reason" '[ $rc = 2 ] && has "card_hw cannot go there: needs a card" "$out"'

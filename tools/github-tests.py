@@ -41,7 +41,7 @@ GH = os.environ.get('GITHUB_TESTS_GH') or os.path.join(HERE, 'gh.sh')
 XSPE = 'scarletnx/xspe'
 CPUS = 4        # of a machine there
 PART = 240      # seconds of work, at this machine's speed, that a part gets before there is another
-TREE = 1200     # the same for a part with a build tree, in seconds of one CPU: it takes two minutes to begin
+TREE = 600      # the same for a part with a build tree, in seconds of one CPU: it takes four to six minutes to begin
 LOOK = float(os.environ.get('GITHUB_TESTS_LOOK', 30))  # seconds between two looks; the variable: the gate test's
 KEEP = 6        # days: GitHub drops a cache that nobody used for seven
 LIMIT = 65000   # letters of a workflow's inputs, all together
@@ -271,6 +271,21 @@ def built(repo, key, now=None):
 
 # ---------------------------------------------------------------- a run there
 
+def times(new=None):
+    """{test: seconds} that the tests took there in the runs of this machine. With NEW, those too from now on: a test that is quick here
+    with many CPUs may take ten times as long on CPUS"""
+    path, d = os.path.join(os.path.dirname(memory()), 'times.json'), {}
+    with contextlib.suppress(OSError, ValueError):
+        d = json.load(open(path))
+    if new:
+        d.update({n: round(s, 1) for n, s in new.items() if s > 0})
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open('%s.%d' % (path, os.getpid()), 'w') as f:
+            json.dump(d, f)
+        os.replace('%s.%d' % (path, os.getpid()), path)
+    return d
+
+
 def look(url):
     """(status, conclusion, {job: (status, conclusion)}) of the run at URL"""
     d = graphql('query($u:URI!){resource(url:$u){... on WorkflowRun{checkSuite{status conclusion '
@@ -283,7 +298,8 @@ def look(url):
 
 
 def wait(url, limit, said=lambda jobs: None):
-    """the conclusion of the run at URL, looked at each LOOK seconds; NoAnswer after LIMIT seconds or ten looks without one"""
+    """the conclusion of the run at URL, looked at each LOOK seconds, or what SAID answers to a look, when that is something;
+    NoAnswer after LIMIT seconds or ten looks without one"""
     end, lost = time.time() + limit, 0
     while time.time() < end:
         time.sleep(LOOK)
@@ -295,9 +311,9 @@ def wait(url, limit, said=lambda jobs: None):
             if lost >= 10:
                 raise NoAnswer('ten looks without an answer; last: %s' % e)
             continue
-        said(jobs)
-        if status == 'completed':
-            return conclusion
+        enough = said(jobs)
+        if status == 'completed' or enough:
+            return conclusion or enough
     raise NoAnswer('%s is not through after %d s' % (url, limit))
 
 
@@ -339,7 +355,7 @@ def cmd_run(a):
     lack = [n for n in a.names if n not in tests]
     if lack:
         raise pt.Refused('%s cannot go there: %s' % (lack[0], never.get(lack[0], 'the tree has no such test')))
-    weights = json.load(open(a.weights)) if a.weights else {}
+    weights = {**(json.load(open(a.weights)) if a.weights else {}), **times()}
     first, second = [n for n in a.names if n in alone], [n for n in a.names if n in trees]
     parts = deal(first, weights, {n for n in first if pt.wide(tests[n])}, a.jobs) if first else []
     in_trees = deal_trees(second, {t['name']: t for t in tree.tests()}, weights, a.jobs) if second else []
@@ -370,26 +386,30 @@ def cmd_run(a):
         if line != last[0]:
             print('%4.0f s  %s' % (time.time() - began, line), flush=True)
             last[0] = line
+        return 'every part is done' if len(done) == len(parts) + len(in_trees) else ''
     conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress)
-    results = {}
+    results, took = {}, {}
     with tempfile.TemporaryDirectory() as tmp:
         try:
             while True:
                 try:
-                    gh('run', 'download', m[1], '--repo', a.repo, '-n', 'results', '-D', tmp, timeout=180)
+                    # each part's own: the workflow's last job, which puts them into one, may wait minutes for a machine
+                    gh('run', 'download', m[1], '--repo', a.repo, '-p', 'part-*', '-D', tmp, timeout=180)
                     break
                 except Later as e:  # they ran: their results are worth the wait
                     print('%s; the results are ready there' % e, flush=True)
                     time.sleep(max(1, e.at - time.time()))
         except NoAnswer as e:
             raise NoAnswer('%s ended (%s) with no results: %s' % (m[0], conclusion, e))
-        for f in sorted(os.listdir(tmp)):
-            d = json.load(open(os.path.join(tmp, f)))
-            print('%s: %d tests on %d CPUs, %s' % (f[:-5], len(d['tests']), d['cpus'], d['cpu']))
+        for f in sorted(os.path.join(at, x) for at, _, fs in os.walk(tmp) for x in fs):
+            d = json.load(open(f))
+            print('%s: %d tests on %d CPUs, %s' % (os.path.basename(f)[:-5], len(d['tests']), d['cpus'], d['cpu']))
+            took.update(d.get('setups') or {})
             for n, (st, secs, words, output) in d['tests'].items():
                 if n not in tests or st not in ('pass', 'fail', 'timeout', 'skip'):
                     raise NoAnswer('%s: a result that is none: %s %s' % (f, n, st))
                 results[n] = ('notrun' if st == 'skip' else st, secs, words)
+                took[n] = secs
                 if output:
                     os.makedirs(os.path.join(a.out, 'got'), exist_ok=True)
                     with open(os.path.join(a.out, 'got', n + '.github'), 'w') as g:
@@ -399,6 +419,7 @@ def cmd_run(a):
         f.write(pt.junit(results))
     if results:
         built(a.repo, key, time.time())
+        times(took)
     gone = [n for n in a.names if n not in results]
     bad = sorted(n for n, r in results.items() if r[0] != 'pass')
     idle = [n for n in bad if results[n][0] == 'notrun']
