@@ -14,22 +14,23 @@ What a phone can run (phone-tests.py's rule, read from each test's own command: 
 own files) needs ctil alone there: a "part", in R's run-list.py, about PART seconds of work each. Every other test needs a build
 tree: a "tree" part, about TREE seconds of work, in R's run-tree.py, which configures the tree for B's XSPE_MACHINE, builds what
 its tests read and runs them through xspe's own run-tests.py. A fixture's setup and the tests that need it stay in one part. `run`
-deals the tests out, N parts of each kind at most, starts R's workflow tests.yml once with the whole list, and reads the one file it
-gives back. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A test that skips itself there
-(no device) or that the tree there lacks has not run: `notrun` in github.xml.
+deals the tests out, N parts of each kind at most, starts R's workflow tests.yml once with the whole list, and reads the file that
+each part gives back. With tests for a build tree it asks for main's kept build anew (R's tree.yml) when the last is over OLD
+hours old. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A test that skips itself
+there (no device) or that the tree there lacks has not run: `notrun` in github.xml.
 
 R is public, and so is its log: a commit that github.com does not have is refused (push it first), and so is a list with
 this machine's name, its user or a folder of it in it. Nothing else of this machine is sent.
 
-GitHub counts requests, 5,000 an hour of each kind: a run costs one to start and two for its results (REST), and a look each
-LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by GitHub; this side remembers for
-KEEP days which it has seen built, so that only a new one waits for a build first.
+GitHub counts requests, 5,000 an hour of each kind: a run costs one to start, one or two for the kept build and a few for its
+results (REST), and a look each LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by
+GitHub; this side remembers for KEEP days which it has seen built, so that only a new one waits for a build first.
 
 Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not do it (a part that died: what the others gave
 counts), 4 GitHub takes no request now, nothing was started, and the last line is "@@LATER T", when it does again (seconds since
 1970); `watch` 9 when there is no answer. Results that are ready are waited for past such a time."""
-import argparse, base64, contextlib, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket, subprocess, sys
-import tempfile, time
+import argparse, base64, contextlib, datetime, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket
+import subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 spec = importlib.util.spec_from_file_location('phone_tests', os.path.join(HERE, 'phone-tests.py'))
@@ -44,6 +45,7 @@ PART = 240      # seconds of work, at this machine's speed, that a part gets bef
 TREE = 600      # the same for a part with a build tree, in seconds of one CPU: it takes four to six minutes to begin
 LOOK = float(os.environ.get('GITHUB_TESTS_LOOK', 30))  # seconds between two looks; the variable: the gate test's
 KEEP = 6        # days: GitHub drops a cache that nobody used for seven
+OLD = 2         # hours: a round that needs a build tree asks for main's kept build anew when the last was begun before that
 LIMIT = 65000   # letters of a workflow's inputs, all together
 
 
@@ -286,6 +288,19 @@ def times(new=None):
     return d
 
 
+def keep_fresh(repo):
+    """asks for main's kept build (REPO's tree.yml) when the last is OLD: what is due each hour GitHub starts only a few times a day"""
+    try:
+        d = json.loads(gh('api', 'repos/%s/actions/workflows/tree.yml/runs?branch=main&per_page=1' % repo, tries=1))['workflow_runs']
+        began = datetime.datetime.fromisoformat(d[0]['created_at'].replace('Z', '+00:00')).timestamp() if d else 0
+        if time.time() - began > OLD * 3600:
+            gh('workflow', 'run', 'tree.yml', '--repo', repo, '-f', 'tag=main, for the next rounds', tries=1)
+            print("github: main's kept build %s; asked for a new one, for the next rounds" % (
+                'was begun %.0f h ago' % ((time.time() - began) / 3600) if d else 'was never made'), flush=True)
+    except (Later, NoAnswer, ValueError, LookupError) as e:
+        print("github: whether main's kept build is old is not known, and none was asked for (%s)" % e, flush=True)
+
+
 def look(url):
     """(status, conclusion, {job: (status, conclusion)}) of the run at URL"""
     d = graphql('query($u:URI!){resource(url:$u){... on WorkflowRun{checkSuite{status conclusion '
@@ -377,6 +392,8 @@ def cmd_run(a):
         raise NoAnswer('gh started a run and did not say which: %s' % said.strip()[-200:])
     print('github: %d tests with ctil alone in %d parts, ctil %s; %d in a build tree in %d parts: %s' % (
         len(first), len(parts), 'kept there' if kept else 'to be built', len(second), len(in_trees), m[0]), flush=True)
+    if second:
+        keep_fresh(a.repo)
     last = ['']
 
     def progress(jobs):
