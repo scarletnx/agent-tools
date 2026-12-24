@@ -242,7 +242,7 @@ check "shared-test: ... and through the build line when its time runs out" '[ $r
 out=$($ST HEAD pc good --hosts ws,phone 2>&1; $ST HEAD pc --hosts ws,phone 2>&1) rc=$?
 check "shared-test: a phone that can run none of the tests is left out, before anything is built for it" '[ $rc = 0 ] && has "phone: it can run none of these tests" "$out"'
 out=$($ST HEAD pc --hosts phone 2>&1) rc=$?
-check "shared-test: a test the phone cannot run is not given to it" 'has "1 notrun" "$out" && has "not registered there: pc" "$(cat "$(ls -td "$T"/archive/*/*/ | head -1)report.txt")" && [ $rc = 1 ]'
+check "shared-test: a test the phone cannot run is not given to it, and a run in which none ran exits 4" 'has "1 notrun" "$out" && has "not registered there: pc" "$(cat "$(ls -td "$T"/archive/*/*/ | head -1)report.txt")" && [ $rc = 4 ] && has "phone: 1 of 1 tests cannot go there" "$out"'
 rm -rf "$T/archive"; out=$($ST HEAD pc good exit3 2>&1) rc=$?
 check "shared-test: this machine and the phone together: all pass" '[ $rc = 0 ] && has "3 pass" "$out" && has "$(printf "pc\tpass\tws")" "$(cat "$T"/archive/*/*/report.tsv)"'
 echo 12 > "$T/holds"; rm -f "$T/held"; $ST HEAD exit3 hold --hosts phone > "$T/cut.log" 2>&1 & p=$!

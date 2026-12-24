@@ -198,7 +198,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   build trees lay before: one that a slot has there stays in use), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
   `speed`, `nice`, `pin`, `gpu`, `mem_gb` and `lock`; `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
   and neither a test whose command names the kit nor `build --target kit` goes to a machine with less than twice that; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
-  skipped, 1 one did not, 2 refused, 3 all passed but a host failed. A host with `adb` (an Android phone's own number, its
+  skipped, 1 one did not, 2 refused, 3 all passed but a host failed, 4 not one of the selected tests ran anywhere. The report's
+  second line and the last line printed say what the run proves: `GREEN`, `RED`, `NOT PROVED` (tests did not run: how many) or `NOTHING RAN`. A host with `adb` (an Android phone's own number, its
   `ro.serialno`, which stays when its address changes, or a name `adb devices` shows) in the place of `ssh` runs through `phone-tests.py` (below): its tests are read from this machine's tree and only their
   `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
   the run ends), `ctil_dir` (the phones' `ctil`s and kept searches, here), `build` (the folder of its results, here),
@@ -206,7 +207,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   (its name for `lock.sh device`: its batches, copies and clean-up have the phone shared, and none starts while somebody
   has it alone or waits for that) and `fast`
   (a command for short work, `FAST -t SECONDS -n NAME CMD...`, exit 75 when the time runs out: the `ctil` for the phone
-  goes through it, and through the build line only then). A phone that can run none of a run's tests is left out of it. A
+  goes through it, and through the build line only then). A phone, or GitHub, says at the start how many of
+  the run's tests cannot go there, by reason; one that can run none of them is left out. A
   phone that is not connected is said and left out, unless `--hosts` names it. A host with `github` (OWNER/NAME of a
   public repository of workflows) is GitHub's machines, through `github-tests.py` (below). Its keys: `build` (the folder of
   its results, here), `jobs` (machines at once, default 10), `speed`, and `min_work` (it gets no batch of less work than so
@@ -241,7 +243,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   after the tests that run. A batch that ends early keeps the results of the tests that had finished, and `shared-test.py`
   runs the rest again. A phone whose address changes is found again by its own number. Exit 0 all passed, 1 one did not, 2 refused, 3 the phone could not. Gate test
   `tools/test-phone-tests.sh` (a fake adb whose phone is this machine, then `shared-test.py` with it).
-- `tools/github-tests.py prepare|run|watch|probe` xspe's evaluator tests on GitHub's machines. What can go there is what a
+- `tools/github-tests.py list|prepare|run|watch|probe` xspe's evaluator tests on GitHub's machines. What can go there is what a
   phone can run. `run` packs the list of tests (1,400 fit in one request), deals them out to at most `--jobs` machines of 4
   CPUs, about 240 s of work each, starts the public repository's workflow `tests.yml` once, looks at it every 30 s through
   GraphQL, and reads its one artifact: three REST requests in all. ctil is built there once for the same sources. The
