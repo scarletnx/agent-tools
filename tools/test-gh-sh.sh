@@ -23,4 +23,24 @@ rm -r "$t/proc/13"
 check "no session and no login: refused" $? 2
 echo x > "$t/plain/hosts.yml"
 check "no session: the plain config" "$(./gh.sh pr list)" "unix:path=/nonexistent-bus $t/plain pr list"
+
+# D-Bus cache: hit skips /proc scan, recycled starttime invalidates, dead pid invalidates
+mkdir -p "$t/proc/13"
+echo plasmashell > "$t/proc/13/comm"
+echo "13 (plasmashell) S 1 13 13 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 1001 0 0" > "$t/proc/13/stat"
+printf 'A=1\0DBUS_SESSION_BUS_ADDRESS=unix:path=/cached1\0' > "$t/proc/13/environ"
+export GH_SH_CACHE=$t/dbus.cache
+check "cache miss populates cache and returns bus" "$(./gh.sh --env)" "export DBUS_SESSION_BUS_ADDRESS=unix:path=/cached1"$'\n'"unset GH_CONFIG_DIR"
+check "cache file created with pid and starttime" "$(cut -f2,3,4 "$t/dbus.cache")" $'13\t1001\tunix:path=/cached1'
+# remove environ: a true cache hit never re-reads environ
+rm "$t/proc/13/environ"
+check "cache hit reuses cached bus without reading environ" "$(./gh.sh --env)" "export DBUS_SESSION_BUS_ADDRESS=unix:path=/cached1"$'\n'"unset GH_CONFIG_DIR"
+# recycled PID with new starttime must invalidate cache and read new environ
+echo "13 (plasmashell) S 1 13 13 0 -1 4194304 0 0 0 0 0 0 0 0 20 0 1 0 2002 0 0" > "$t/proc/13/stat"
+printf 'DBUS_SESSION_BUS_ADDRESS=unix:path=/cached2\0' > "$t/proc/13/environ"
+check "recycled pid (new starttime) invalidates cache" "$(./gh.sh --env)" "export DBUS_SESSION_BUS_ADDRESS=unix:path=/cached2"$'\n'"unset GH_CONFIG_DIR"
+# dead PID invalidates cache and falls back to plain config
+rm -r "$t/proc/13"
+check "stale dead pid invalidates cache -> plain config" "$(./gh.sh pr list)" "unix:path=/nonexistent-bus $t/plain pr list"
+check "cache file removed when no plasmashell" "$([ -e "$t/dbus.cache" ] && echo exists || echo gone)" "gone"
 exit $bad
