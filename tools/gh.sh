@@ -22,7 +22,8 @@ case "${1:-}" in
 esac
 bus="" uid=$(id -u)
 for p in "$PROC"/[0-9]*; do
-    [ "$(cat "$p/comm" 2>/dev/null)" = plasmashell ] || continue
+    comm=""; { read -r comm < "$p/comm"; } 2>/dev/null  # no fork: a process for each of a thousand processes takes seconds on a busy machine
+    [ "$comm" = plasmashell ] || continue
     [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
     bus=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)
     [ -n "$bus" ] && break
