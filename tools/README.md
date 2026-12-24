@@ -199,7 +199,8 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `speed`, `nice`, `pin`, `gpu`, `mem_gb` and `lock`; `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
   and neither a test whose command names the kit nor `build --target kit` goes to a machine with less than twice that; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
   skipped, 1 one did not, 2 refused, 3 all passed but a host failed, 4 not one of the selected tests ran anywhere. The report's
-  second line and the last line printed say what the run proves: `GREEN`, `RED`, `NOT PROVED` (tests did not run: how many) or `NOTHING RAN`. A host with `adb` (an Android phone's own number, its
+  second line and the last line printed say what the run proves: `GREEN`, `RED`, `NOT PROVED` (tests did not run: how many) or `NOTHING RAN`; the report's
+  last lines name the tests that did not run, by reason. A batch that GitHub's side refuses counts no strike against that host. A host with `adb` (an Android phone's own number, its
   `ro.serialno`, which stays when its address changes, or a name `adb devices` shows) in the place of `ssh` runs through `phone-tests.py` (below): its tests are read from this machine's tree and only their
   `ctil` runs on the phone. Its keys: `dir` (its folder there, under `/data/local/tmp`; `-sK` for slot K; removed when
   the run ends), `ctil_dir` (the phones' `ctil`s and kept searches, here), `build` (the folder of its results, here),
@@ -253,8 +254,9 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   packs the list of tests (1,400 fit in one request), deals them out to at most `--jobs` machines of 4 CPUs, about 240 s of work
   each, starts the public repository's workflow `tests.yml` once, looks at it every 30 s through GraphQL, and reads each part's
   artifact once the last part is done, a few REST requests in all. ctil is built there once for the same sources. The repository
-  and its logs are public, so a commit that github.com does not have is refused, and so is a list with this machine's name, its
-  user or a folder of it in it. No timing goes there: the CPUs' models vary. `watch URL` waits for any run the same way (0 it
+  and its logs are public, so a commit that github.com does not have is refused. A test that `tests-not-there` names by the time
+  that a batch is sent, or whose options have this machine's name, its user or a folder of it, is left out of the batch by name
+  (`notrun`, with the reason), and the others run. No timing goes there: the CPUs' models vary. `watch URL` waits for any run the same way (0 it
   succeeded, 1 not, 9 no answer). Measured 2026-12-22: 11 tests 92 s from the request to the result, 199 s when ctil had to be
   built; 1,423 tests 649 s on 10 machines. Gate test `tools/test-github-tests.sh` (a fake gh that runs a copy of the workflow's
   script; `RUN_LIST` gives the real one).

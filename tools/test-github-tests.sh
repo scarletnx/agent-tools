@@ -163,8 +163,12 @@ elif a[:2] == ['workflow', 'run']:
     print('https://github.com/o/r/actions/runs/77')
 elif a[:2] == ['api', 'graphql']:
     q = ' '.join(a)
-    if 'object(oid' in q: print(json.dumps({'data': {'repository': {'object': None if os.path.exists(F + '/private') else {'oid': 'x'}},
-                                               'there': {'object': None if os.environ.get('NORULES') else {'text': '# a comment\n.*_hw needs a card\n'}}}}))
+    if 'object(oid' in q:
+        rules, private = '# a comment\n.*_hw needs a card\n', os.path.exists(F + '/private')
+        if os.path.exists(F + '/later'):  # "N RULE": from the third look on, when a round is on its way, the list has RULE too, or the commit is gone
+            n, more = open(F + '/later').read().split(' ', 1); open(F + '/later', 'w').write('%d %s' % (int(n) + 1, more))
+            if int(n) >= 2: rules, private = rules + more, more.startswith('gone')
+        print(json.dumps({'data': {'repository': {'object': None if private else {'oid': 'x'}}, 'there': {'object': None if os.environ.get('NORULES') else {'text': rules}}}}))
     elif os.path.exists(F + '/busy'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
         {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}, {'name': 'results', 'status': 'QUEUED', 'conclusion': None}]}}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
@@ -196,16 +200,22 @@ check "run: one request to start, one for the results" '[ "$(grep -c "^workflow 
 touch "$T/busy"; out=$(timeout 60 $RUN good 2>&1); rc=$?; rm "$T/busy"
 check "run: every part is done, and the job that only collects them waits for a machine: its results are there" '[ $rc = 0 ] && has "1 passed, 0 did not" "$out"'
 rm "$T/sent.json"; printf -- '--set "who=%s"\n' "$(id -un)-secret" > "$T/build/opts/a.rsp"; out=$($RUN good 2>&1); rc=$?
+check "run: a test with this machine's user in its options is left out, said, and with nothing else to run nothing is sent" '[ $rc = 1 ] &&
+    has "good is left out: it names this machine" "$out" && [ ! -e "$T/sent.json" ] && grep -q "name=\"good\"[^>]*status=\"notrun\"" "$T/out/github.xml"'
+out=$($RUN good pc 2>&1); rc=$?
+sent() { python3 -c "import base64, json, lzma; print(lzma.decompress(base64.b64decode(json.load(open('$T/sent.json'))['list'])).decode())"; }
+check "run: ... and what is sent for the others does not have it" '[ $rc = 1 ] && has "1 passed, 0 did not, 1 did not run: good" "$out" && ! has "$(id -un)" "$(sent)" && has pc "$(sent)"'
 printf -- '--set "search-cache=/pc/search"\n' > "$T/build/opts/a.rsp"
-check "run: a list with this machine's user in it is refused, and not sent" '[ $rc = 2 ] && has "names this machine" "$out" && [ ! -e "$T/sent.json" ]'
 out=$($RUN good pc screen nodevice use1 use2 2>&1); rc=$?
 check "run: tests that need a build tree go in parts of their own, beside the others, for the tree's machine" '[ $rc = 1 ] && has "1 tests with ctil alone in 1 parts" "$out" &&
     has "5 in a build tree in 1 parts" "$out" && grep -q "\"machine\": \"ps3\"" "$T/sent.json" && grep -q "\"trees\": \"\[0\]\"" "$T/sent.json"'
 TM=$T/state/github-tests/times.json; [ "$(python3 -c "import json; print(json.load(open('$TM'))['pc'])")" = 0.1 ] && echo '{"pc": 900, "screen": 900}' > "$TM"; out2=$($RUN pc screen nodevice 2>&1)
 check "run: the seconds that a test took there are kept, and deal the parts of the next run" 'has "3 in a build tree in 3 parts" "$out2" && ! grep -q 900 "$TM"'
 check "run: one that finds no device there has not run: no pass, and said" 'has "5 passed, 0 did not, 1 did not run: nodevice" "$out" && grep -q "name=\"nodevice\"[^>]*status=\"notrun\"" "$T/out/github.xml"'
-out=$($RUN card_hw 2>&1); rc=$?
-check "run: one that the repository's list names is refused, with the reason" '[ $rc = 2 ] && has "card_hw cannot go there: needs a card" "$out"'
+out=$($RUN card_hw good nosuch 2>&1); rc=$?; rm "$TM"
+check "run: one that the repository's list names, or that the tree lacks, is left out by name with the reason, and the others run" '[ $rc = 1 ] &&
+    has "card_hw is left out: needs a card" "$out" && has "nosuch is left out: the tree has no such test" "$out" && has "1 passed, 0 did not, 2 did not run: card_hw nosuch" "$out" &&
+    ! has card_hw "$(sent)" && has "needs a card" "$(cat "$T/out/github.xml")"'
 out=$(python3 -I - "$TOOLS" <<'E'
 import importlib.util, sys
 s = importlib.util.spec_from_file_location('g', sys.argv[1] + '/github-tests.py'); sys.dont_write_bytecode = True; g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
@@ -254,6 +264,14 @@ check "shared-test: a run of which a part did not run is not green, exit 1" '[ $
 out=$($ST HEAD screen nodevice good --hosts gh 2>&1); rc=$?
 check "shared-test: a RUN_SERIAL test goes to GitHub in the same batch; one that skips itself there has not run" '[ $rc = 1 ] && has "$(printf "screen\tpass\tgh")" "$(tsv)" &&
     has "$(printf "nodevice\tnotrun\tgh")" "$(tsv)" && has "NOT PROVED: 2 of 3" "$out" && has " 1 batches,    3 tests" "$out"'
+block() { sed -n '/^did not run, /,$p' <<<"$out"; }
+sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; echo '0 (odd|pc) needs a cycle count' > "$T/later"; out=$($ST HEAD good odd pc --hosts gh 2>&1); rc=$?
+check "shared-test: tests that the repository's list takes out while a round is on its way are left out by name; the rest of three batches runs, no strike, exit 1" \
+    '[ $rc = 1 ] && has "$(printf "good\tpass\tgh")" "$(tsv)" && ! has "HOST ERROR" "$out" && ! has DEAD "$out" && has "did not run, 2 of 3:" "$out" &&
+    has "2  needs a cycle count: odd pc" "$(block)" && [[ $(tail -1 <<<"$out") == *"NOT PROVED: 1 of 3 tests ran, 0 failed; 2 DID NOT RUN"* ]]'
+echo '0 gone' > "$T/later"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?; rm "$T/later"; sed -i 's/ "most": 1,//' "$T/hosts.json"
+check "shared-test: a batch that is refused whole counts no strike either, and the last lines say why" '[ $rc = 4 ] && ! has DEAD "$out" && ! has "HOST ERROR" "$out" &&
+    [ "$(grep -c "gh b[123]: refused" <<<"$out")" = 3 ] && has "did not run, 3 of 3:" "$out" && has "push it first" "$(block)" && has "good odd wrong" "$(block)"'
 out=$($ST HEAD card_hw --hosts gh 2>&1); rc=$?
 check "shared-test: nothing ran at all: exit 4, said" '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") == *"NOTHING RAN: not one of 1 tests"* ]]'
 out=$($ST HEAD odd --hosts gh 2>&1); rc=$?
@@ -275,6 +293,8 @@ late() { # the machine here is full until GitHub has been asked
 late
 out=$($ST HEAD odd wrong good 2>&1); rc=$?; wait
 check "shared-test: what fails on GitHub runs again here; one that passes here is said, with its output there, exit 1" '[ $rc = 1 ] && has "did not pass on GitHub and pass here (1)" "$out" && has "+odd" "$out" && has "$(printf "odd\tpass\tws")" "$(tsv)" && has "$(printf "wrong\tfail\tws")" "$(tsv)"'
+echo '0 pc needs a cycle count' > "$T/later"; late; out=$($ST HEAD good pc 2>&1); rc=$?; echo "workflow run" >> "$T/gh.log"; wait; rm "$T/later"
+check "shared-test: one that GitHub left out and that passes here has passed: exit 0" '[ $rc = 0 ] && has "pc did not pass there, back to the queue" "$out" && has "$(printf "pc\tpass\tws")" "$(tsv)" && ! has "pass here" "$out"'
 touch "$T/build/dies"; sleep 1; late; out=$($ST HEAD odd 2>&1); rc=$?; wait; rm "$T/build/dies"
 check "shared-test: one that failed on GitHub and could not run again here is said, not taken for settled" '[ $rc != 0 ] && has "did not run here (1), so whether they pass here is not known: odd" "$out"'
 sed -i 's/"jobs": 2,/"jobs": 2, "min_work": 500,/' "$T/hosts.json"; : > "$T/gh.log"; out=$($ST HEAD good 2>&1); rc=$?
