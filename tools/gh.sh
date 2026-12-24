@@ -10,7 +10,7 @@
 # --env prints the choice as shell lines for eval (a script that runs gh itself); otherwise gh runs with ARGS and its
 # exit status is gh.sh's. Each call is a line of ~/.local/state/gh-sh/calls.log (GH_SH_LOG; none: no log): when, AGENT_ID,
 # the parent's pid, the first 160 letters of ARGS, and the end of the parent's command. It stays on this machine. Exit 2: a refused argument or no login to use. GH_SH_PROC (/proc), GH_SH_PLAIN (the
-# plain config dir) and GH_SH_GH (gh) are the gate test's. Gate test: tools/test-gh-sh.sh.
+# plain config dir), GH_SH_CACHE (plasmashell D-Bus cache file; none: no cache) and GH_SH_GH (gh) are the gate test's. Gate test: tools/test-gh-sh.sh.
 set -u
 PROC=${GH_SH_PROC:-/proc}
 PLAIN=${GH_SH_PLAIN:-$HOME/.config/gh-plain}
@@ -20,14 +20,59 @@ case "${1:-}" in
     -h|--help) sed -n '2,/^set -u/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     --env) as_env=1; shift; [ $# = 0 ] || { echo "gh.sh: --env takes nothing after it, got '$1'" >&2; exit 2; } ;;
 esac
-bus="" uid=$(id -u)
-for p in "$PROC"/[0-9]*; do
-    comm=""; { read -r comm < "$p/comm"; } 2>/dev/null  # no fork: a process for each of a thousand processes takes seconds on a busy machine
-    [ "$comm" = plasmashell ] || continue
-    [ "$(stat -c %u "$p" 2>/dev/null)" = "$uid" ] || continue
-    bus=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)
-    [ -n "$bus" ] && break
-done
+bus="" uid=$UID
+if [ -n "${GH_SH_CACHE+x}" ]; then
+    CACHE=$GH_SH_CACHE
+elif [ "$PROC" = /proc ]; then
+    CACHE=${XDG_RUNTIME_DIR:-/tmp}/gh-sh-dbus-$uid
+else
+    CACHE=none
+fi
+proc_starttime() {
+    local _s=""
+    st=""
+    if [ -r "$1/stat" ]; then
+        IFS= read -r _s < "$1/stat" 2>/dev/null || return 0
+        _s=${_s##*) }
+        # field 3 is state ($1 after stripping "pid (comm) "), so field 22 (starttime) is $20
+        set -- $_s
+        st=${20:-}
+    fi
+}
+if [ "$CACHE" != none ] && [ -r "$CACHE" ]; then
+    c_proc="" c_pid="" c_st="" c_bus=""
+    IFS=$'\t' read -r c_proc c_pid c_st c_bus < "$CACHE" 2>/dev/null || true
+    if [ "$c_proc" = "$PROC" ] && [ -n "$c_pid" ] && [ -n "$c_bus" ] && [ -O "$PROC/$c_pid" ] && [ -r "$PROC/$c_pid/comm" ]; then
+        comm=""; { read -r comm < "$PROC/$c_pid/comm"; } 2>/dev/null
+        if [ "$comm" = plasmashell ]; then
+            proc_starttime "$PROC/$c_pid"
+            [ "$st" = "$c_st" ] && bus=$c_bus
+        fi
+    fi
+fi
+if [ -z "$bus" ]; then
+    found_pid="" found_st=""
+    for p in "$PROC"/[0-9]*; do
+        comm=""; { read -r comm < "$p/comm"; } 2>/dev/null  # no fork: a process for each of a thousand processes takes seconds on a busy machine
+        [ "$comm" = plasmashell ] || continue
+        [ -O "$p" ] || continue
+        bus=$(tr '\0' '\n' < "$p/environ" 2>/dev/null | sed -n 's/^DBUS_SESSION_BUS_ADDRESS=//p' | head -1)
+        if [ -n "$bus" ]; then
+            found_pid=${p##*/}
+            proc_starttime "$p"
+            found_st=$st
+            break
+        fi
+    done
+    if [ "$CACHE" != none ]; then
+        if [ -n "$bus" ]; then
+            tmp="$CACHE.tmp.$$"
+            printf '%s\t%s\t%s\t%s\n' "$PROC" "$found_pid" "$found_st" "$bus" > "$tmp" 2>/dev/null && mv -f "$tmp" "$CACHE" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+        else
+            rm -f "$CACHE" 2>/dev/null
+        fi
+    fi
+fi
 if [ -n "$bus" ]; then
     vars=("DBUS_SESSION_BUS_ADDRESS=$bus") unset_cfg=1
 else
