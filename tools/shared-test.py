@@ -854,11 +854,13 @@ def prepare_script(h, sha, machine):
         return phone_script(h, 'prepare')
     if h.github:
         return github_script(h, 'prepare')
-    args = ' '.join(q(a) for a in cmake_args_for(machine) + h.configure)
+    cfg_list = cmake_args_for(machine) + h.configure
+    args = ' '.join(q(a) for a in cfg_list)
+    cfg_sig = hashlib.sha256('\0'.join(cfg_list).encode()).hexdigest()[:16]
     # the slots of a host share its clone: its worktree add and prune run one at a time (a flock on fd 9 through
     # python3, which every host has; the git commands do not keep fd 9, so a git gc they leave behind holds nothing)
     return script(OWN_TREE + f'''
-R={q(h.repo)} S={q(h.src)} SHA={sha} Q={q(quiet(h))}
+R={q(h.repo)} S={q(h.src)} SHA={sha} SIG={cfg_sig} Q={q(quiet(h))}
 {build_there(h)}
 [ -d "$R/.git" ] || [ -f "$R/HEAD" ] || {{ echo "@@ERR no git repo at $R: clone xspe there first"; exit 1; }}
 G=$(git -C "$R" rev-parse --absolute-git-dir) || {{ echo "@@ERR git rev-parse failed in $R"; exit 1; }}
@@ -873,9 +875,28 @@ else
 fi
 exec 9>&-
 echo "== $(git -C "$S" log --oneline -1)"
-echo "== cmake -S $S -B $B {args}"
 mkdir -p "$B" || {{ echo "@@ERR no folder $B"; exit 1; }}
-$Q cmake -S "$S" -B "$B" {args} > "$B/configure.log" 2>&1 || {{ tail -15 "$B/configure.log"; echo "@@ERR cmake failed: $B/configure.log"; exit 1; }}
+skip_cmake=0
+if [ -f "$B/build.ninja" ] && [ -f "$B/CMakeCache.txt" ] && [ -f "$B/.shared-test-cfg" ] && command -v ninja >/dev/null 2>&1; then
+  read -r prev_sha prev_sig prev_src < "$B/.shared-test-cfg" || true
+  if [ "$prev_sig" = "$SIG" ] && [ "$prev_src" = "$S" ] && [ -n "$prev_sha" ] && \
+     grep -qE '^XSPE_ACCEPT:[A-Z]+=OFF$' "$B/CMakeCache.txt" && \
+     git -C "$S" cat-file -e "$prev_sha^{{commit}}" 2>/dev/null; then
+    cm_diff=$(git -C "$S" diff --name-only "$prev_sha" "$SHA" -- ':(glob)**/CMakeLists.txt' ':(glob)**/*.cmake' cpmfile.json 2>/dev/null)
+    if [ -z "$cm_diff" ]; then
+      echo "== skipped cmake (no CMake file changed since ${{prev_sha:0:10}}); checking build.ninja"
+      if $Q ninja -C "$B" build.ninja > "$B/configure.log" 2>&1; then
+        skip_cmake=1
+        printf '%s %s %s\n' "$SHA" "$SIG" "$S" > "$B/.shared-test-cfg"
+      fi
+    fi
+  fi
+fi
+if [ "$skip_cmake" = 0 ]; then
+  echo "== cmake -S $S -B $B {args}"
+  $Q cmake -S "$S" -B "$B" {args} > "$B/configure.log" 2>&1 || {{ tail -15 "$B/configure.log"; echo "@@ERR cmake failed: $B/configure.log"; exit 1; }}
+  printf '%s %s %s\n' "$SHA" "$SIG" "$S" > "$B/.shared-test-cfg"
+fi
 tail -2 "$B/configure.log"
 echo @@NAMES
 $Q ctest --test-dir "$B" --show-only=json-v1 | python3 -c 'import json,sys; print("\\n".join(t["name"] for t in json.load(sys.stdin)["tests"]))'
@@ -1362,8 +1383,14 @@ class Run:
                     with self.cond:
                         h.has_ctil = True
                         self.cond.notify_all()
-                h.use = h.use or ('' if h.guest else look_use(h))
-                h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
+                if h.github:
+                    # peek_script already ran github-tests.py list (= prepare), checked the commit is public,
+                    # and populated can + h.reasons: skip the redundant second github-tests.py prepare call
+                    h.registered = can
+                    say('%s: ready, %d tests registered' % (h.name, len(can)))
+                else:
+                    h.use = h.use or ('' if h.guest else look_use(h))
+                    h.registered = prepare(h, self.sha, self.a.machine, self.logdir)
                 with self.cond:
                     h.state = 'ready'
                     self.cond.notify_all()
