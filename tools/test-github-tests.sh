@@ -10,7 +10,7 @@ fails=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; echo "${out:-}" | tail -15 | sed "s/^/     | /"; fails=$((fails + 1)); fi; }
 has() { grep -qF -- "$1" <<<"$2"; }
 CMAKE=$(command -v cmake)
-export XDG_STATE_HOME=$T/state AGENT_BOARD_FILE=$T/state/board.jsonl CLAUDE_LOCK_DIR=$T/locks FAKE=$T GITHUB_TESTS_GH=$T/bin/gh GITHUB_TESTS_LOOK=0.2
+export XDG_STATE_HOME=$T/state AGENT_BOARD_FILE=$T/state/board.jsonl CLAUDE_LOCK_DIR=$T/locks FAKE=$T GITHUB_TESTS_GH=$T/bin/gh GITHUB_TESTS_LOOK=0.2 GITHUB_TESTS_PUBLIC_TTL=0 GITHUB_TESTS_SHA_TTL=0
 export TMPDIR=$T/tmp # run-list.py leaves its folder of outputs there, as on a machine that ends with the job
 mkdir -p "$T/tmp" "$T/bin" "$T/build/tools/ctil" "$T/build/opts" "$T/xspe/tests/golden" "$T/xspe/tools/ci" "$T/xspe/tools/ctil"
 R=$T/xspe
@@ -165,10 +165,15 @@ elif a[:2] == ['api', 'graphql']:
     q = ' '.join(a)
     if 'object(oid' in q:
         rules, private = '# a comment\n.*_hw needs a card\n', os.path.exists(F + '/private')
-        if os.path.exists(F + '/later'):  # "N RULE": from the third look on, when a round is on its way, the list has RULE too, or the commit is gone
+        if os.path.exists(F + '/later'):  # "N RULE": from the second look on (after list), when a round is on its way, the list has RULE too, or the commit is gone
             n, more = open(F + '/later').read().split(' ', 1); open(F + '/later', 'w').write('%d %s' % (int(n) + 1, more))
-            if int(n) >= 2: rules, private = rules + more, more.startswith('gone')
+            if int(n) >= 1: rules, private = rules + more, more.startswith('gone')
         print(json.dumps({'data': {'repository': {'object': None if private else {'oid': 'x'}}, 'there': {'object': None if os.environ.get('NORULES') else {'text': rules}}}}))
+    elif 'r0:resource' in q:
+        aliases = re.findall(r'(r\d+):resource', q)
+        suite = {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
+                 'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}
+        print(json.dumps({'data': {al: {'checkSuite': suite} for al in aliases}}))
     elif os.path.exists(F + '/busy'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
         {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}, {'name': 'results', 'status': 'QUEUED', 'conclusion': None}]}}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
@@ -299,4 +304,37 @@ touch "$T/build/dies"; sleep 1; late; out=$($ST HEAD odd 2>&1); rc=$?; wait; rm 
 check "shared-test: one that failed on GitHub and could not run again here is said, not taken for settled" '[ $rc != 0 ] && has "did not run here (1), so whether they pass here is not known: odd" "$out"'
 sed -i 's/"jobs": 2,/"jobs": 2, "min_work": 500,/' "$T/hosts.json"; : > "$T/gh.log"; out=$($ST HEAD good 2>&1); rc=$?
 check "shared-test: min_work: little work stays here while there is room" '[ $rc = 0 ] && ! grep -q "^workflow run" "$T/gh.log" && has "$(printf "good\tpass\tws")" "$(tsv)"'
+
+# ---- caching, adaptive backoff, and batched multi-slot GraphQL polling
+sed -i 's/ "min_work": 500,//' "$T/hosts.json"
+rm -f "$T/state/github-tests/public.json" "$T/state/github-tests/watch.json"
+: > "$T/gh.log"
+out=$(GITHUB_TESTS_PUBLIC_TTL=600 GITHUB_TESTS_SHA_TTL=604800 bash -c "$GT list --build $T/build --repo o/r >/dev/null && $GT prepare --build $T/build --repo o/r >/dev/null && $RUN good" 2>&1); rc=$?
+gql_pub=$(grep -c "^api graphql" "$T/gh.log")
+check "public() cache: list + prepare + run reuse cached SHA and tests-not-there (1 public + 1 watch = 2 graphql calls)" '[ $rc = 0 ] && [ "$gql_pub" = 2 ]'
+rm -f "$T/state/github-tests/public.json"; touch "$T/private"
+out=$(GITHUB_TESTS_PUBLIC_TTL=600 GITHUB_TESTS_SHA_TTL=604800 $GT list --build $T/build --repo o/r 2>&1); rc1=$?; rm "$T/private"
+out2=$(GITHUB_TESTS_PUBLIC_TTL=600 GITHUB_TESTS_SHA_TTL=604800 $GT list --build $T/build --repo o/r 2>&1); rc2=$?
+check "public() cache: negative (unpushed commit) is never cached" '[ $rc1 = 2 ] && [ $rc2 = 0 ]'
+: > "$T/gh.log"
+out=$(python3 -I - "$TOOLS" "$T" <<'E'
+import importlib.util, os, sys, time
+os.environ['GITHUB_TESTS_LOOK'] = '30'
+s = importlib.util.spec_from_file_location('g', sys.argv[1] + '/github-tests.py'); sys.dont_write_bytecode = True; g = importlib.util.module_from_spec(s); s.loader.exec_module(g)
+sched = [g.poll_interval(i) for i in range(1, 10)]
+assert sched == [30, 30, 30, 45, 45, 45, 45, 60, 60], sched
+u1, u2 = 'https://github.com/o/r/actions/runs/101', 'https://github.com/o/r/actions/runs/102'
+with g.watch_state() as d:
+    d['active'][u1] = {'pid': os.getpid(), 'at': time.time()}
+    d['active'][u2] = {'pid': os.getpid(), 'at': time.time()}
+r1 = g.look_shared(u1, 30.0)
+r2 = g.look_shared(u2, 30.0)
+assert r1[0] == 'completed' and r2[0] == 'completed', (r1, r2)
+print('batched-ok')
+E
+)
+check "poll_interval backoff (30->45->60s) and batched multi-slot GraphQL (1 call for 2 runs)" 'has "batched-ok" "$out" && [ "$(grep -c "^api graphql" "$T/gh.log")" = 1 ]'
+: > "$T/gh.log"; rm -f "$T/state/github-tests/public.json"
+out=$($ST HEAD good --hosts gh 2>&1); rc=$?
+check "shared-test: skips redundant prepare() for github host (no double list+prepare)" '[ $rc = 0 ] && [ ! -e "$(ls -td "$T"/archive/*/*/ | head -1)logs/gh-prepare.log" ]'
 echo; [ $fails = 0 ] && echo "test-github-tests: all passed" || { echo "test-github-tests: $fails FAILED"; exit 1; }

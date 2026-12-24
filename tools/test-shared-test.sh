@@ -976,4 +976,62 @@ check "build: a second run copies nothing until the first has ended" '[ "$now" =
 out=$(bld --sha 0123456); rc=$?
 check "build: an id that is no commit is refused here, before the wait" '[ $rc = 2 ] && has "0123456 is no commit" "$out"'
 
+# prepare_script skip-reconfigure optimization: skip cmake when no CMake file or config changed
+P=$T/prep-skip; mkdir -p "$P/bin" "$P/repo" "$P/build"
+cat > "$P/bin/cmake" <<'S'
+#!/bin/bash
+echo "cmake $*" >> "$P_LOG"
+while [ $# -gt 0 ]; do [ "$1" = -B ] && B=$2; shift; done
+mkdir -p "$B"
+printf 'XSPE_ACCEPT:BOOL=OFF\n' > "$B/CMakeCache.txt"
+touch "$B/build.ninja"
+echo "-- Build files have been written to: $B"
+S
+cat > "$P/bin/ninja" <<'S'
+#!/bin/bash
+echo "ninja $*" >> "$P_LOG"
+echo "ninja: no work to do."
+S
+cat > "$P/bin/ctest" <<'S'
+#!/bin/sh
+echo '{"tests":[{"name":"t1"}]}'
+S
+chmod +x "$P/bin/"*
+git -C "$P/repo" init -q
+echo "cmake_minimum_required(VERSION 3.28)" > "$P/repo/CMakeLists.txt"
+echo "(defun f () 1)" > "$P/repo/a.lisp"
+git -C "$P/repo" add -A && git -C "$P/repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c1
+SHA1=$(git -C "$P/repo" rev-parse HEAD)
+echo "(defun f () 2)" > "$P/repo/a.lisp"
+git -C "$P/repo" add -A && git -C "$P/repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c2
+SHA2=$(git -C "$P/repo" rev-parse HEAD)
+echo "# edit" >> "$P/repo/CMakeLists.txt"
+git -C "$P/repo" add -A && git -C "$P/repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c3
+SHA3=$(git -C "$P/repo" rev-parse HEAD)
+run_prep() {
+    python3 - "$TOOLS" "$P" "$1" "$2" <<'E' | PATH="$P/bin:$PATH" P_LOG="$P/ops.log" sh -s
+import importlib.util, sys
+s = importlib.util.spec_from_file_location('st', sys.argv[1] + '/shared-test.py'); sys.dont_write_bytecode = True; st = importlib.util.module_from_spec(s); s.loader.exec_module(st)
+P, sha, extra = sys.argv[2], sys.argv[3], sys.argv[4]
+class H: repo = P + '/repo'; src = P + '/wt'; build = P + '/build'; kept = adb = github = ''; guest = False; lock = False; nice = 0; pin = ''; configure = ([extra] if extra else [])
+print(st.prepare_script(H, sha, 'ps3'))
+E
+}
+: > "$P/ops.log"
+out=$(run_prep "$SHA1" "" 2>&1); rc1=$?
+check "prepare skip: cold build runs cmake and writes .shared-test-cfg" '[ $rc1 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ] && [ -s "$P/build/.shared-test-cfg" ]'
+: > "$P/ops.log"
+out=$(run_prep "$SHA2" "" 2>&1); rc2=$?
+check "prepare skip: lisp-only commit skips cmake and runs ninja build.ninja" '[ $rc2 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 0 ] && [ "$(grep -c "^ninja -C $P/build build.ninja" "$P/ops.log")" = 1 ]'
+: > "$P/ops.log"
+out=$(run_prep "$SHA3" "" 2>&1); rc3=$?
+check "prepare skip: CMakeLists.txt change runs full cmake" '[ $rc3 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
+: > "$P/ops.log"
+out=$(run_prep "$SHA3" "-DFOO=1" 2>&1); rc4=$?
+check "prepare skip: changed configure args run full cmake" '[ $rc4 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
+sed -i 's/XSPE_ACCEPT:BOOL=OFF/XSPE_ACCEPT:BOOL=ON/' "$P/build/CMakeCache.txt"
+: > "$P/ops.log"
+out=$(run_prep "$SHA3" "-DFOO=1" 2>&1); rc5=$?
+check "prepare skip: XSPE_ACCEPT=ON forces full cmake" '[ $rc5 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
+
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }
