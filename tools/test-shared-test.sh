@@ -1020,6 +1020,11 @@ class H: repo = P + '/repo'; src = P + '/wt'; build = P + '/build'; kept = adb =
 print(st.prepare_script(H, sha, 'ps3'))
 E
 }
+# FreeBSD's sh takes no ${name:0:10}; the sh of this machine may be bash, which does
+prep_text() { PATH="$P/none:$PATH" run_prep "$@"; }
+mkdir -p "$P/none"; printf '#!/bin/bash\ncat\n' > "$P/none/sh"; chmod +x "$P/none/sh"
+out=$(prep_text "$SHA1" "" | grep -nE '\$\{[A-Za-z_]+:[0-9]|\$\{[A-Za-z_]+//|<<<|\[\[ ')
+check "prepare: nothing in the far machine's script that sh has not" '[ -z "$out" ] && prep_text "$SHA1" "" | grep -q "skipped cmake"'
 : > "$P/ops.log"
 out=$(run_prep "$SHA1" "" 2>&1); rc1=$?
 check "prepare skip: cold build runs cmake and writes .shared-test-cfg" '[ $rc1 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ] && [ -s "$P/build/.shared-test-cfg" ]'

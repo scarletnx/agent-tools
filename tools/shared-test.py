@@ -888,7 +888,7 @@ if [ -f "$B/build.ninja" ] && [ -f "$B/CMakeCache.txt" ] && [ -f "$B/.shared-tes
     cm_diff=$(git -C "$S" diff --name-only "$prev_sha" "$SHA" -- ':(glob)**/CMakeLists.txt' ':(glob)**/*.cmake' cpmfile.json 2>/dev/null)
     adr_diff=$(git -C "$S" diff --diff-filter=ADR --name-only "$prev_sha" "$SHA" 2>/dev/null)
     if [ -z "$cm_diff" ] && [ -z "$adr_diff" ]; then
-      echo "== skipped cmake (no CMake or added/deleted/renamed file since ${{prev_sha:0:10}}); checking build.ninja"
+      echo "== skipped cmake (no CMake or added/deleted/renamed file since $(printf %.10s "$prev_sha")); checking build.ninja"
       if $Q ninja -C "$B" build.ninja > "$B/configure.log" 2>&1; then
         skip_cmake=1
         printf '%s %s %s %s\n' "$SHA" "$SIG" "$(cache_sha "$B/CMakeCache.txt")" "$S" > "$B/.shared-test-cfg"
