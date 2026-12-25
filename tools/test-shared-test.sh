@@ -1008,6 +1008,9 @@ SHA2=$(git -C "$P/repo" rev-parse HEAD)
 echo "# edit" >> "$P/repo/CMakeLists.txt"
 git -C "$P/repo" add -A && git -C "$P/repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c3
 SHA3=$(git -C "$P/repo" rev-parse HEAD)
+echo "(defun g () 3)" > "$P/repo/b.lisp"
+git -C "$P/repo" add -A && git -C "$P/repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false commit -qm c4
+SHA4=$(git -C "$P/repo" rev-parse HEAD)
 run_prep() {
     python3 - "$TOOLS" "$P" "$1" "$2" <<'E' | PATH="$P/bin:$PATH" P_LOG="$P/ops.log" sh -s
 import importlib.util, sys
@@ -1022,16 +1025,23 @@ out=$(run_prep "$SHA1" "" 2>&1); rc1=$?
 check "prepare skip: cold build runs cmake and writes .shared-test-cfg" '[ $rc1 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ] && [ -s "$P/build/.shared-test-cfg" ]'
 : > "$P/ops.log"
 out=$(run_prep "$SHA2" "" 2>&1); rc2=$?
-check "prepare skip: lisp-only commit skips cmake and runs ninja build.ninja" '[ $rc2 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 0 ] && [ "$(grep -c "^ninja -C $P/build build.ninja" "$P/ops.log")" = 1 ]'
+check "prepare skip: lisp-only modify skips cmake and runs ninja build.ninja" '[ $rc2 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 0 ] && [ "$(grep -c "^ninja -C $P/build build.ninja" "$P/ops.log")" = 1 ]'
 : > "$P/ops.log"
 out=$(run_prep "$SHA3" "" 2>&1); rc3=$?
 check "prepare skip: CMakeLists.txt change runs full cmake" '[ $rc3 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
 : > "$P/ops.log"
-out=$(run_prep "$SHA3" "-DFOO=1" 2>&1); rc4=$?
+out=$(run_prep "$SHA4" "" 2>&1); rc4a=$?
+check "prepare skip: added non-CMake file (file(GLOB)) runs full cmake" '[ $rc4a = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
+: > "$P/ops.log"
+out=$(run_prep "$SHA4" "-DFOO=1" 2>&1); rc4=$?
 check "prepare skip: changed configure args run full cmake" '[ $rc4 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
+echo "MANUAL_EDIT:BOOL=ON" >> "$P/build/CMakeCache.txt"
+: > "$P/ops.log"
+out=$(run_prep "$SHA4" "-DFOO=1" 2>&1); rc5a=$?
+check "prepare skip: manual CMakeCache.txt edit forces full cmake" '[ $rc5a = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
 sed -i 's/XSPE_ACCEPT:BOOL=OFF/XSPE_ACCEPT:BOOL=ON/' "$P/build/CMakeCache.txt"
 : > "$P/ops.log"
-out=$(run_prep "$SHA3" "-DFOO=1" 2>&1); rc5=$?
+out=$(run_prep "$SHA4" "-DFOO=1" 2>&1); rc5=$?
 check "prepare skip: XSPE_ACCEPT=ON forces full cmake" '[ $rc5 = 0 ] && [ "$(grep -c "^cmake " "$P/ops.log")" = 1 ]'
 
 [ "$fail" = 0 ] && echo "test-shared-test: all ok" || { echo "test-shared-test: FAILED"; exit 1; }

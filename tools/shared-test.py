@@ -877,17 +877,21 @@ exec 9>&-
 echo "== $(git -C "$S" log --oneline -1)"
 mkdir -p "$B" || {{ echo "@@ERR no folder $B"; exit 1; }}
 skip_cmake=0
+cache_sha() {{ python3 -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1],"rb").read()).hexdigest())' "$1" 2>/dev/null || true; }}
 if [ -f "$B/build.ninja" ] && [ -f "$B/CMakeCache.txt" ] && [ -f "$B/.shared-test-cfg" ] && command -v ninja >/dev/null 2>&1; then
-  read -r prev_sha prev_sig prev_src < "$B/.shared-test-cfg" || true
+  read -r prev_sha prev_sig prev_cache prev_src < "$B/.shared-test-cfg" || true
+  cur_cache=$(cache_sha "$B/CMakeCache.txt")
   if [ "$prev_sig" = "$SIG" ] && [ "$prev_src" = "$S" ] && [ -n "$prev_sha" ] && \
+     [ -n "$prev_cache" ] && [ "$prev_cache" = "$cur_cache" ] && \
      grep -qE '^XSPE_ACCEPT:[A-Z]+=OFF$' "$B/CMakeCache.txt" && \
      git -C "$S" cat-file -e "$prev_sha^{{commit}}" 2>/dev/null; then
     cm_diff=$(git -C "$S" diff --name-only "$prev_sha" "$SHA" -- ':(glob)**/CMakeLists.txt' ':(glob)**/*.cmake' cpmfile.json 2>/dev/null)
-    if [ -z "$cm_diff" ]; then
-      echo "== skipped cmake (no CMake file changed since ${{prev_sha:0:10}}); checking build.ninja"
+    adr_diff=$(git -C "$S" diff --diff-filter=ADR --name-only "$prev_sha" "$SHA" 2>/dev/null)
+    if [ -z "$cm_diff" ] && [ -z "$adr_diff" ]; then
+      echo "== skipped cmake (no CMake or added/deleted/renamed file since ${{prev_sha:0:10}}); checking build.ninja"
       if $Q ninja -C "$B" build.ninja > "$B/configure.log" 2>&1; then
         skip_cmake=1
-        printf '%s %s %s\n' "$SHA" "$SIG" "$S" > "$B/.shared-test-cfg"
+        printf '%s %s %s %s\n' "$SHA" "$SIG" "$(cache_sha "$B/CMakeCache.txt")" "$S" > "$B/.shared-test-cfg"
       fi
     fi
   fi
@@ -895,7 +899,7 @@ fi
 if [ "$skip_cmake" = 0 ]; then
   echo "== cmake -S $S -B $B {args}"
   $Q cmake -S "$S" -B "$B" {args} > "$B/configure.log" 2>&1 || {{ tail -15 "$B/configure.log"; echo "@@ERR cmake failed: $B/configure.log"; exit 1; }}
-  printf '%s %s %s\n' "$SHA" "$SIG" "$S" > "$B/.shared-test-cfg"
+  printf '%s %s %s %s\n' "$SHA" "$SIG" "$(cache_sha "$B/CMakeCache.txt")" "$S" > "$B/.shared-test-cfg"
 fi
 tail -2 "$B/configure.log"
 echo @@NAMES
