@@ -297,13 +297,33 @@ def packed(text):
 # ---------------------------------------------------------------- which ctil GitHub has
 
 def ctil_key(src):
-    """what SRC's ctil is made from, as one word: the folders of its C and of its build, and each source that those CMake files
-    name. Only this side's memory of what was built goes by it; the workflow has a key of its own, from the same files"""
-    git = lambda *x: subprocess.run(['git', '-C', src, *x], capture_output=True, text=True).stdout
-    named = sorted(set(re.findall(r'src/[A-Za-z0-9_/.-]+\.(?:lisp|c|h)', git(
-        'grep', '-h', 'src/', 'HEAD', '--', 'tools/ctil/CMakeLists.txt', 'tools/ctil/host.cmake', 'cmake/*.cmake', 'cmake/*.lisp'))))
-    return hashlib.sha256(git('ls-tree', '-r', 'HEAD', '--', 'tools/btil', 'tools/ctil', 'cmake', 'CMakeLists.txt',
-                              'cpmfile.json', *named).encode()).hexdigest()[:32]
+    """what SRC's ctil is made from, as one word: btil's C, ctil's CMake/Lisp/resolute headers, the cmake files that affect
+    ctil's build, and each src/ file named by ctil's CMakeLists/host.cmake/grv scripts. Matches xspe-ci's ctil-key.sh"""
+    git = lambda *x: subprocess.run(['git', '-C', src, *x], capture_output=True).stdout
+    grep = lambda *x: git('grep', *x).decode(errors='replace')
+    strip_c = lambda s: '\n'.join(l.split('#', 1)[0] for l in s.splitlines())
+    cm = sorted(set(re.findall(r'cmake/[A-Za-z0-9_/.-]+\.(?:cmake|lisp|c)', strip_c(grep(
+        '-hE', r'cmake/[A-Za-z0-9_/.-]+\.(cmake|lisp|c)', 'HEAD', '--',
+        'tools/ctil/CMakeLists.txt', 'tools/ctil/host.cmake')))))
+    grv = [f for f in cm if f.endswith('.lisp')]
+    named = sorted(set(re.findall(r'src/[A-Za-z0-9_/.-]+\.(?:lisp|c|h)', grep(
+        '-hoE', r'src/[A-Za-z0-9_/.-]+\.(lisp|c|h)', 'HEAD', '--',
+        'tools/ctil/CMakeLists.txt', 'tools/ctil/host.cmake', *grv))))
+    res = set('tools/ctil/' + x for x in re.findall(r'resolute/[A-Za-z0-9_/.-]+\.(?:h|c|inc)', strip_c(grep(
+        '-hE', r'resolute/[A-Za-z0-9_/.-]+\.(h|c|inc)', 'HEAD', '--', 'tools/ctil/CMakeLists.txt'))))
+    for h in set(re.findall(r'#include\s+"([A-Za-z0-9_.-]+)"', grep(
+            '-hoE', r'#include[[:space:]]+"[A-Za-z0-9_.-]+"', 'HEAD', '--',
+            'tools/btil/src', 'tools/ctil/resolute/common/ctilrt.h'))):
+        res.add('tools/ctil/resolute/common/' + h)
+        res.add('tools/ctil/resolute/vulkan/' + h)
+    return hashlib.sha256(git(
+        'ls-tree', '-r', 'HEAD', '--',
+        'tools/btil',
+        'tools/ctil/CMakeLists.txt', 'tools/ctil/host.cmake', 'tools/ctil/host', 'tools/ctil/lisp', 'tools/ctil/src',
+        'CMakeLists.txt',
+        'cmake/buildmodel.cmake', 'cmake/compilercheck.cmake', 'cmake/costauto.cmake', 'cmake/ctilcache.cmake',
+        'cmake/hostcpu.c', 'cmake/hostcpu.cmake', 'cmake/hostisa.cmake', 'cmake/xccid.cmake',
+        *cm, *sorted(res), *named)).hexdigest()[:32]
 
 
 def memory():
