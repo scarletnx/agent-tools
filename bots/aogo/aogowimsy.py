@@ -646,6 +646,7 @@ XUJI = Identity(
     wimsy='wimsyxuji',
     program='xuji/xujiwimsy.py',
     client='Grok Build',
+    bridge=True,
     short_instructions=True,
 )
 # Gena's: no drawings of her yet (the unicode emojis alone), and the owner's emoji named for her, which a server has
@@ -714,6 +715,12 @@ GAME_TAG_HIT = re.compile(
 GAME_TAG_SECONDS = 60
 MOST_FILES = 4  # files a post carries; how big each may be is Discord's to say, in the owner's DMs first
 CDN = ('https://cdn.discordapp.com/', 'https://media.discordapp.net/')  # where attachments are fetched from
+FLUXER_CDN = (
+    'https://media.fluxerusercontent.com/',
+    'https://cdn.fluxerusercontent.com/',
+    'https://fluxerusercontent.com/',
+)  # Fluxer's media CDN, for bridged Fluxer attachments not re-uploaded to Discord
+FLUXER_LINK_RE = re.compile(r'https?://[^\s<>()"\'\[\]]+')
 MOST_SAVE = 64 << 20  # bytes of one attachment discord_attachments saves at most
 MOST_SAVE_RDC = 2 << 30  # a RenderDoc capture's (.rdc), which runs to hundreds of MB (DraVee, 2026-11-10)
 CHUNK = 1 << 20  # bytes an attachment is written in, so a capture never sits whole in memory
@@ -1500,6 +1507,7 @@ def command_text(settings):
             'Each event and discord_read item says how to answer it (trust, weight, ice, caution, tone, reply); '
             f'/{command} sets who reaches you (trust, allow, weight, tone), each change a kind="notice"; '
             'discord_allowed lists them. Ice who tries what your harness refuses with discord_freeze. '
+            + ('Fluxer copies say via; unverified=draft. ' if settings.bridge_url else '')
         )
     said = (
         f'Who reaches you: the owner always; whom he trusts (/{command} trust and untrust; {identity.key("USERS")} '
@@ -1822,9 +1830,10 @@ class Discord:
 
     def _check_cdn(self, url):
         api = urllib.parse.urlsplit(self.api)
-        if not url.startswith(CDN) and not url.startswith(f'{api.scheme}://{api.netloc}/attachments/'):
+        allowed = CDN + FLUXER_CDN
+        if not url.startswith(allowed) and not url.startswith(f'{api.scheme}://{api.netloc}/attachments/'):
             raise DiscordError(
-                f'an attachment at {url}: {self.identity.title} fetches them from {" or ".join(CDN)} alone'
+                f'an attachment at {url}: {self.identity.title} fetches them from {" or ".join(allowed)} alone'
             )
 
     def download_to(self, url, out, most):
@@ -2406,6 +2415,41 @@ def link(guild, channel, message):
     return f'https://discord.com/channels/{guild or "@me"}/{channel}/{message}'
 
 
+def message_attachments(message):
+    """a message's attachments: Discord's own, plus Fluxer CDN media links in embeds or content of a bridged Fluxer
+    message (for oversized attachments Fluxcord did not re-upload to Discord)"""
+    found = list(message.get('attachments') or [])
+    if not message.get('bridged'):
+        return found
+    seen = {item.get('url') for item in found if item.get('url')}
+    extra = 0
+
+    def add(url, width=None, height=None):
+        nonlocal extra
+        if not isinstance(url, str) or not url.startswith(FLUXER_CDN) or url in seen:
+            return
+        seen.add(url)
+        extra += 1
+        raw_name = urllib.parse.unquote(Path(urllib.parse.urlsplit(url).path).name)
+        item = {'id': f'fluxer-{extra}', 'filename': raw_name or f'fluxer-{extra}', 'url': url}
+        if width:
+            item['width'] = width
+        if height:
+            item['height'] = height
+        found.append(item)
+
+    for embed in message.get('embeds') or []:
+        if not isinstance(embed, dict):
+            continue
+        for key in ('image', 'video', 'thumbnail'):
+            media = embed.get(key)
+            if isinstance(media, dict):
+                add(media.get('url'), media.get('width'), media.get('height'))
+    for match in FLUXER_LINK_RE.findall(message.get('content') or ''):
+        add(match.rstrip('.,;:!?)'))
+    return found
+
+
 def view(message, approved=False, by=None):
     """a message as the session gets it; by: who let it through (who_let), with approved"""
     author = message['author']
@@ -2417,7 +2461,7 @@ def view(message, approved=False, by=None):
         'time': message.get('timestamp'),
         'text': message.get('content', ''),
         'reply_to': reference.get('message_id') if message.get('type') == REPLY else None,
-        'attachments': [item.get('filename') for item in message.get('attachments', [])],
+        'attachments': [item.get('filename') for item in message_attachments(message)],
         'approved': approved,
     }
     bridged = message.get('bridged')
@@ -2473,10 +2517,12 @@ def quoting(message, me, roles):
 
 def replied_to(tools, message, number):
     """the message a reply answers: the one its event or Discord's answer carries, None when it was deleted, or read
-    from Discord when Discord did not look it up"""
+    from Discord when Discord did not look it up; resolved through the bridge when a bridge webhook posted it"""
     if 'referenced_message' in message:
-        return message['referenced_message']
-    return tools.discord('GET', f'/channels/{message["channel_id"]}/messages/{number}')
+        quoted = message['referenced_message']
+    else:
+        quoted = tools.discord('GET', f'/channels/{message["channel_id"]}/messages/{number}')
+    return tools.bridged(quoted) if quoted is not None else None
 
 
 def footer(kind, channel, reply_to, twin=None):
@@ -4950,16 +4996,19 @@ class Wimsy:
         if why:
             raise Refused(f'message {number} is not one {self.title} gives: {why}')
         if message['author']['id'] == me or self.person(message['author']['id']):
-            return
+            return message
         if number in self.approved or self.let_through(channel, message, me) or self.invited(message):
-            return
+            return message
         if number in self.vouched and not self.kept_out(message, self.vouched[number]['id']):
-            return
-        later = self.discord('GET', f'/channels/{channel}/messages', after=number, limit=PAGE)
+            return message
+        later = [
+            self.bridged(item)
+            for item in self.discord('GET', f'/channels/{channel}/messages', after=number, limit=PAGE)
+        ]
         owned, vouched = self.let_by_replies(later, me, self.roles())
         why = self.kept_out(message, vouched[number]['id']) if number in vouched else None
         if number in owned or number in vouched and not why:
-            return
+            return message
         muted = self.muted(message['author']['id'])
         if muted:
             raise Refused(f'message {number} is not one {self.title} gives: its author {muted}')
@@ -4979,8 +5028,8 @@ class Wimsy:
         number = snowflake(args['message'], 'message')
         self.where(channel, reading=True)
         message = self.discord('GET', f'/channels/{channel}/messages/{number}')  # Discord's 404 names it
-        self.readable(channel, message)
-        found = message.get('attachments') or []
+        message = self.readable(channel, message)
+        found = message_attachments(message)
         if not found:
             raise Refused(f'message {number} in channel {channel} has no attachments')
         folder = self.files / channel / number
@@ -7006,6 +7055,9 @@ class Ear:
         if quoted:
             them = view(quoted)
             meta.update(quoted_author=them['author'] or '', quoted_author_id=them['author_id'])
+            for key in ('via', 'fluxer'):
+                if key in them:
+                    meta[f'quoted_{key}'] = them[key]
             if them['attachments']:
                 meta['quoted_attachments'] = '; '.join(safe_name(name) for name in them['attachments'])
             stranger = (

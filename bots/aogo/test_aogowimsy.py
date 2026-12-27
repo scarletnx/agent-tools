@@ -672,7 +672,7 @@ class EnvFile(unittest.TestCase):
 
     def test_the_bridge_takes_its_address_and_a_secret_only_its_owner_reads(self):
         self.assertEqual(
-            (aw.read_settings(self.env(GOOD_ENV)).bridge_url, aw.XUJI.key('BRIDGE_URL') in aw.XUJI.keys), (None, False)
+            (aw.read_settings(self.env(GOOD_ENV)).bridge_url, aw.XUJI.key('BRIDGE_URL') in aw.XUJI.keys), (None, True)
         )
         secret = Path(self.folder.name) / 'bridge.secret'
         secret.write_text('s' * 64 + '\n')
@@ -6362,6 +6362,97 @@ class Bridged(Owned):
         self.clock.at(5, lambda: self.arrive(GENERAL, HOOK, 'answered from fluxer', webhook_id=HOOK))
         got = self.tool('discord_wait', channel=GENERAL, after=after, wait=30)
         self.assertEqual((got['message']['author_id'], got['message']['via']), (FRIEND, 'Fluxer (linked: friend)'))
+
+    def carrying_fluxer(self, files, text='', author=None, linked=None, name='phanie', embeds=()):
+        """a Fluxer webhook message carrying files (served by the fake CDN) and optional embeds; its id"""
+        number = self.fake.say(GENERAL, HOOK, text, webhook_id=HOOK, embeds=list(embeds))
+        kept = []
+        for place, (fname, data, kind) in enumerate(files):
+            path = f'/attachments/{GENERAL}/{number}{place}/{urllib.parse.quote(fname)}'
+            self.fake.blobs[path] = (data, kind)
+            kept.append(
+                {
+                    'id': f'{number}{place}',
+                    'filename': fname,
+                    'size': len(data),
+                    'url': self.fake.origin + path,
+                    'content_type': kind,
+                }
+            )
+        self.fake.find(GENERAL, number)['attachments'] = kept
+        if author:
+            self.bridge.answers[number] = {
+                'webhook': True,
+                'bridged': True,
+                'author': author,
+                'name': name,
+                'linked': linked,
+            }
+        return number
+
+    def test_discord_attachments_saves_a_linked_fluxer_users_files_and_refuses_unlinked_until_let_through(self):
+        linked = self.carrying_fluxer([('pic.png', PNG, 'image/png')], 'from fluxer', FLUXER_FRIEND, FRIEND)
+        got = self.tool('discord_attachments', channel=GENERAL, message=linked)
+        self.assertEqual(len(got['files']), 1)
+        self.assertEqual(Path(got['files'][0]['path']).read_bytes(), PNG)
+
+        unlinked = self.carrying_fluxer([('unlinked.png', PNG, 'image/png')], 'hi', FLUXER_ANON, None, name='someone')
+        self.assertIn('neither the owner nor a trusted user let it through', self.error('discord_attachments', channel=GENERAL, message=unlinked))
+
+        # The owner replying from Fluxer (linked) mentioning the bot lets the unlinked message's attachments through
+        reply = self.fake.say(GENERAL, HOOK, f'<@{BOT}> look at this', webhook_id=HOOK, reply_to=unlinked, mentions=[BOT])
+        self.bridge.answers[reply] = {
+            'webhook': True,
+            'bridged': True,
+            'author': FLUXER_OWNER,
+            'name': 'DraVee',
+            'linked': OWNER,
+        }
+        got = self.tool('discord_attachments', channel=GENERAL, message=unlinked)
+        self.assertEqual(Path(got['files'][0]['path']).read_bytes(), PNG)
+
+    def test_replying_to_a_bridged_fluxer_message_carries_its_linked_author_and_attachments(self):
+        quoted = self.carrying_fluxer([('shot.png', PNG, 'image/png')], 'bug screenshot', FLUXER_FRIEND, FRIEND)
+        reply = self.fake.say(GENERAL, OWNER, f'<@{BOT}> check this', reply_to=quoted, mentions=[BOT])
+        self.ear.hear('MESSAGE_CREATE', self.fake.event(GENERAL, reply))
+        text, meta = self.pushes[-1]
+        self.assertEqual(
+            {k: meta[k] for k in ('quoted_author', 'quoted_author_id', 'quoted_via', 'quoted_fluxer', 'quoted_attachments')},
+            {
+                'quoted_author': 'friend',
+                'quoted_author_id': FRIEND,
+                'quoted_via': 'Fluxer (linked: friend)',
+                'quoted_fluxer': f'phanie ({FLUXER_FRIEND})',
+                'quoted_attachments': 'shot.png',
+            },
+        )
+        self.assertIn('bug screenshot', text)
+
+    def test_discord_attachments_saves_bridged_fluxer_cdn_embed_and_content_media(self):
+        self.addCleanup(setattr, aw, 'FLUXER_CDN', aw.FLUXER_CDN)
+        fluxer_prefix = self.fake.origin + '/fluxer/'
+        aw.FLUXER_CDN = (fluxer_prefix,)
+        embed_path = '/fluxer/big.png'
+        link_path = '/fluxer/clip.webp'
+        self.fake.blobs[embed_path] = (PNG, 'image/png')
+        self.fake.blobs[link_path] = (b'RIFFwebp', 'image/webp')
+        number = self.carrying_fluxer(
+            [],
+            f'see {self.fake.origin}{link_path}.',
+            FLUXER_FRIEND,
+            FRIEND,
+            embeds=[
+                {'image': {'url': self.fake.origin + embed_path, 'width': 640, 'height': 480}},
+                {'image': {'url': 'https://evil.example/ignore.png'}},
+            ],
+        )
+        read = self.tool('discord_read', channel=GENERAL)
+        self.assertEqual(read['messages'][-1]['attachments'], ['big.png', 'clip.webp'])
+        got = self.tool('discord_attachments', channel=GENERAL, message=number)
+        self.assertEqual([f['name'] for f in got['files']], ['big.png', 'clip.webp'])
+        self.assertEqual(Path(got['files'][0]['path']).read_bytes(), PNG)
+        self.assertEqual(Path(got['files'][1]['path']).read_bytes(), b'RIFFwebp')
+        self.assertEqual((got['files'][0]['width'], got['files'][0]['height']), (640, 480))
 
 
 class Tone(Owned):
