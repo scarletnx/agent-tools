@@ -89,11 +89,29 @@ class EnvFile(unittest.TestCase):
             self.assertIn(f'line 7: {key} is not a key XujiWimsy knows; it knows {KNOWS}', said)
         self.assertEqual((aw.XUJI.greeting, aw.XUJI.greet_keys), (None, ()))
 
-    def test_its_example_is_aogowimsys_first_four_keys_in_its_names(self):
+    def test_its_example_is_aogowimsys_first_four_keys_and_bridge_in_its_names(self):
         aogo = (HERE.parent / 'aogo' / 'aogowimsy.env.example').read_text()
         shared = aogo[: aogo.index('# AOGOWIMSY_CHANNELS=id,id\n') + len('# AOGOWIMSY_CHANNELS=id,id\n')]
-        renamed = shared.replace('AogoWimsy', 'XujiWimsy').replace('aogowimsy', 'xujiwimsy').replace('AOGO', 'XUJI')
+        bridge = aogo[aogo.index("# The Fluxer bridge's links service") :]
+        renamed = (
+            (shared + bridge)
+            .replace('AogoWimsy', 'XujiWimsy')
+            .replace('aogowimsy', 'xujiwimsy')
+            .replace('AOGO', 'XUJI')
+        )
         self.assertEqual((HERE / 'xujiwimsy.env.example').read_text(), renamed)
+
+    def test_the_bridge_keys_work_for_xujiwimsy_and_keep_instructions_within_groks_cap(self):
+        secret = Path(self.folder.name) / 'bridge.secret'
+        secret.write_text('s' * 64 + '\n')
+        secret.chmod(0o600)
+        text = GOOD_ENV + f'XUJIWIMSY_BRIDGE_URL=http://bridge.example:8766\nXUJIWIMSY_BRIDGE_SECRET={secret}\n'
+        settings = aw.read_settings(base.write_env(self.folder.name, text, name='bridge.env'), aw.XUJI)
+        self.assertEqual((settings.bridge_url, settings.bridge_secret), ('http://bridge.example:8766', 's' * 64))
+        said = aw.instructions(settings)
+        self.assertIn('Fluxer copies say via; unverified=draft.', said)
+        self.assertLessEqual(len(said.encode()), aw.GROK_SHOWS)
+        self.assertIsNone(aw.cut_by_grok(settings, said))
 
     def test_its_values_are_checked_as_aogowimsys_naming_its_keys(self):
         self.assertIn('XUJIWIMSY_TOKEN is empty, and XujiWimsy needs it', self.refused(GOOD_ENV.replace(TOKEN, '')))
