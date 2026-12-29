@@ -689,7 +689,6 @@ def cmd_run(a):
     tree = Tree(a.build)
     ph = Phone(a.serial, a.dir)
     ph.hot = round(a.hot * 10)
-    ph.hot = round(a.hot * 10)
     sha, tests = tree.commit(), selectable(tree, max(a.lanes, a.most_lanes))
     lack = [n for n in a.names if n not in tests]
     if lack:
