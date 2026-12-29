@@ -192,15 +192,25 @@ ok('room: the lanes other runs hold count before the load shows them', st.room_o
 ok('room: ... and are not counted twice once it does', st.room_of(st.parse_probe('load 3\nrun 3\nncpu 8\n'), 4, 3) == 1)
 ok('room: held past the cap is no room', st.room_of(st.parse_probe('load 0\nrun 0\nncpu 8\n'), 2, held=4) == 0)
 import types
-far = types.SimpleNamespace(cap=2, gpu=False, github='')
+far = types.SimpleNamespace(cap=2, runs=0, gpu=False, github='')
 lanes, kinds, why = st.host_room(far, st.parse_probe('load 0\nrun 0\nncpu 4\n'), None, 2, ['slot 1: 2'])
 ok('host room: a host whose cap other runs hold has none, said', lanes == 0 and kinds == (False,)
    and '2 lanes held by other runs (slot 1: 2)' in why)
-wsh = types.SimpleNamespace(cap=6, gpu=True, github='')
+weak = types.SimpleNamespace(cap=4, runs=1, gpu=False, github='')
+idle = st.parse_probe('load 0\nrun 0\nncpu 4\n')
+ok('host room: "runs" 1, nobody there: every lane', st.host_room(weak, idle, None)[0] == 4)
+lanes, kinds, why = st.host_room(weak, idle, None, 1, ['slot 3: 1'])
+ok('host room: "runs" 1, one run there with one lane of four: no room, said', lanes == 0
+   and '1 lanes held by other runs (slot 3: 1), "runs" 1' in why)
+weak.runs = 2
+ok('host room: "runs" 2, one run there: the lanes it leaves', st.host_room(weak, idle, None, 1, ['slot 3: 1'])[0] == 3)
+weak.runs = 0
+ok('host room: no "runs": as many as have room', st.host_room(weak, idle, None, 3, ['slot 1: 1', 'slot 2: 1', 'slot 3: 1'])[0] == 1)
+wsh = types.SimpleNamespace(cap=6, runs=0, gpu=True, github='')
 lanes, kinds, why = st.host_room(wsh, st.parse_probe('load 0\nrun 0\nncpu 12\n'), 'cpu free | builds 1/10 | gpu free', 6)
 ok('host room: under lock.sh, a free build slot is one lane at least (lock.sh gives the jobs)', lanes == 1
    and kinds == (False, True))
-gh = types.SimpleNamespace(cap=10, gpu=False, github='o/n')
+gh = types.SimpleNamespace(cap=10, runs=0, gpu=False, github='o/n')
 ok("host room: GitHub's machines draw on their CPUs: the tests that want the GPU go there too",
    st.host_room(gh, st.parse_probe('load 0\nrun 0\nncpu 10\n'), None)[1] == (False, True))
 ok('slot paths: {slot} replaced', st.slot_path('/w/st-src-{slot}', 1) == '/w/st-src-1'
