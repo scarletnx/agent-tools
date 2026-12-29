@@ -116,6 +116,11 @@ BUILD_COST = 600   # seconds of work a build counts for in the line, where no sl
 RANGE_COST = 600   # ... and the tests of a --range, not known before the run has a slot
 YIELD_AFTER = 120  # seconds with no batch taken anywhere before a run gives its slot to the line ("yield_after")
 FAILED = ('fail', 'timeout', 'notrun', 'missing')
+STATE = 'speed-state.json'  # in the archive: what the batches measured of each host
+KEEP = 30           # the latest samples per host and number whose median counts
+SPEED_SECS = 5.0    # a batch with less test time than this says nothing of a speed
+BETTER = 1.25       # a host is left a unit, or takes a batch over, only when it ends it this much sooner
+SAY_SHIFT = 120     # the expected end is said again when it moved by this many seconds, and by a fifth of what was left
 
 
 class Refused(Exception):
@@ -262,9 +267,11 @@ def capable(unit, host, timeout):
             return host.get('reasons', {}).get(lack[0]) or 'not registered there: %s' % ' '.join(lack[:5])
     if too_big(unit.mem, host.get('mem', 0)):
         return 'its kit takes %g GB to compile, and the machine has %g GB, not twice that' % (unit.mem, host['mem'])
-    if timeout and unit.max_test / host.get('speed', 1.0) > 0.8 * timeout:
-        return 'its heaviest test, %.0f s here at speed %.2f, nears --timeout %d' % (
-            unit.max_test / host.get('speed', 1.0), host.get('speed', 1.0), timeout)
+    # "guard": a measured speed, a median over many tests run at once, never forbids what the hosts file's speed allows:
+    # it plans; a test that does time out there runs again on a faster host (timed_out_again)
+    guard = host.get('guard', host.get('speed', 1.0))
+    if timeout and unit.max_test / guard > 0.8 * timeout:
+        return 'its heaviest test, %.0f s here at speed %.2f, nears --timeout %d' % (unit.max_test / guard, guard, timeout)
     return ''
 
 
@@ -293,11 +300,104 @@ def span(units, speed, lanes):
     return max(max(u.max_test for u in units), sum(u.weight for u in units) / width) / speed
 
 
+class Learned:
+    """each host's measured speed and the seconds a batch takes there beside its tests (sending, building, GitHub's
+    queue), kept in PATH for every run: the median of the latest KEEP. Several runs write it at once: read and written
+    under a lock of its own, and replaced whole"""
+    def __init__(self, path):
+        self.path = path
+
+    def read(self):
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as e:
+            say('%s cannot be read (%s): the hosts file\'s speeds are used' % (self.path, e))
+            return {}
+        return d if isinstance(d, dict) else {}
+
+    def add(self, host, speed=None, over=None):
+        os.makedirs(os.path.dirname(self.path) or '.', exist_ok=True)
+        with open(self.path + '.lock', 'w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            d = self.read()
+            h = d.setdefault(host, {})
+            for key, v in (('speed', speed), ('over', over)):
+                if v is not None:
+                    h[key] = (h.get(key, []) + [round(v, 3)])[-KEEP:]
+            tmp = '%s.%d.%d' % (self.path, os.getpid(), threading.get_ident())
+            with open(tmp, 'w') as f:
+                json.dump(d, f)
+            os.replace(tmp, self.path)
+
+    def numbers(self, host, hand, fixed=False):
+        """(speed, seconds a batch beside its tests, both said in words) for HOST, whose hosts file says HAND. FIXED:
+        the machine whose seconds the weights are, its speed is HAND by that definition"""
+        h = self.read().get(host, {})
+        s, o = h.get('speed', []), h.get('over', [])
+        speed = hand if fixed or not s else statistics.median(s)
+        over = statistics.median(o) if o else 0.0
+        how = 'the unit of the weights' if fixed else 'median of %d batches' % len(s) if s else \
+            'hosts file, nothing measured yet'
+        return speed, over, 'speed %.2f (%s), %s' % (speed, how, '%.0f s a batch beside its tests (median of %d)' % (
+            over, len(o)) if o else 'no batch time measured yet')
+
+
+def real_span(times, lanes):
+    """the seconds tests that took TIMES need on LANES lanes"""
+    return max(max(times), sum(times) / min(max(1, lanes), len(times))) if times else 0.0
+
+
+def samples(got, weights, ref, secs, lanes):
+    """(speed, seconds beside the tests) that a batch of SECS seconds on LANES lanes shows: GOT {test: (status,
+    seconds, output)}. The speed is taken only over tests whose weight is the reference machine's (REF): a weight made
+    from this host's own times would say back the speed it was made with. None where it says nothing"""
+    pairs = [(weights[n], g[1]) for n, g in got.items() if n in ref and n in weights and g[0] == 'pass']
+    w, t = sum(p[0] for p in pairs), sum(p[1] for p in pairs)
+    times = [g[1] for g in got.values()]
+    return (w / t if t >= SPEED_SECS and w > 0 else None), (max(0.0, secs - real_span(times, lanes)) if times else None)
+
+
+def horizon(total, hosts):
+    """the seconds till TOTAL work is done when every host of HOSTS joins once it is free (free_in) and its batch has
+    begun (over)"""
+    starts = sorted((h.get('free_in', 0.0) + h.get('over', 0.0), h.get('speed', 1.0) * h.get('lanes', 1)) for h in hosts)
+    rate = done = 0.0
+    for i, (at, r) in enumerate(starts):
+        rate += r
+        done += r * at
+        end = (total + done) / rate
+        if i + 1 == len(starts) or end <= starts[i + 1][0]:
+            return end
+    return 0.0
+
+
+def remaining(expected, elapsed):
+    """the seconds a batch still needs that was expected to last EXPECTED and runs ELAPSED: one that is late is taken to
+    need half again of what it has had"""
+    return expected - elapsed if elapsed < expected else elapsed / 2
+
+
+def takeover(me, flying, timeout, min_batch=30.0):
+    """the batch that the idle host ME (its view) runs a second copy of: of FLYING [(number, units, seconds it still
+    needs)] the one that ends latest among those ME can run whole and ends BETTER times sooner; None"""
+    best = None
+    for n, units, left in flying:
+        if any(capable(u, me, timeout) for u in units) or sum(u.weight for u in units) < me.get('min_work', 0) or len({u.serial for u in units}) > 1 and not me.get('mixed'):
+            continue
+        here = me.get('over', 0.0) + span(units, me.get('speed', 1.0), me.get('lanes', 1))
+        if here * BETTER + min_batch < left and (best is None or left > best[1]):
+            best = n, left
+    return best and best[0]
+
+
 def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, True)):
     """the units HOST takes now from QUEUE (heaviest first), for ROOM lanes. First the heaviest it can run, unless
-    the unit would take it longer than MIN_BATCH, longer than the rest of the queue takes every host (the horizon), and
-    twice as long as on the quickest other host that can run it and had room at its last look: that one is left
-    to it. Then lighter ones of the same kind (serial or
+    the unit would end here after MIN_BATCH, after the whole queue can be done (the horizon), and BETTER times later
+    than on another host that can run it and had room at its last look, what that one still has to do (free_in) and
+    what a batch takes there beside its tests (over) counted: that one is left to it. Then lighter ones of the same kind (serial or
     not; KINDS the kinds it has room for) while the batch's work stays within ROOM lanes of the first unit's length
     (MIN_BATCH seconds a lane at least) and within the host's share of the queue (by speed x lanes), MIN_BATCH at
     least: a batch costs its build check and ctest's listing, so a short queue is not cut finer than that. GitHub's
@@ -312,22 +412,21 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
             any(h['name'] != host and not h.get('full') and not capable(u, h, timeout) for h in hosts) for u in mine):
         return []
     total = sum(u.weight for u in queue)
-    pool = sum(h.get('speed', 1.0) * h.get('lanes', 1) for h in hosts)
-    horizon = total / pool
-    speed = me.get('speed', 1.0)
+    done_at = horizon(total, hosts)
+    speed, over = me.get('speed', 1.0), me.get('over', 0.0)
 
     def leave(u):
-        here = span([u], speed, room)
-        if here <= max(horizon, min_batch):
+        here = over + span([u], speed, room)
+        if here <= max(done_at, over + min_batch):
             return False
-        others = [span([u], h.get('speed', 1.0), h.get('lanes', 1)) for h in hosts
-                  if h['name'] != host and not h.get('full') and not capable(u, h, timeout)]
-        return bool(others) and here > 2 * min(others)
+        others = [h.get('free_in', 0.0) + h.get('over', 0.0) + span([u], h.get('speed', 1.0), h.get('lanes', 1))
+                  for h in hosts if h['name'] != host and not h.get('full') and not capable(u, h, timeout)]
+        return bool(others) and here > BETTER * min(others) * (1 + 1e-9)
 
     first = next((u for u in mine if not leave(u)), None)
     if first is None:
         return []
-    share = total * speed * room / pool
+    share = speed * room * max(0.0, done_at - over)
     budget = min(room * max(first.weight, min_batch), max(share, first.weight, min_batch))
     # GitHub's: a batch waits minutes for its machines, so one holds the whole share, and all that no other host can run
     far = me.get('mixed')
@@ -347,20 +446,21 @@ def pick_batch(queue, host, room, hosts, timeout, min_batch=30.0, kinds=(False, 
 
 
 def simulate(units, hosts, timeout, min_batch=30.0):
-    """the expected assignment: each host pulls (pick_batch) when it is free, on its lanes, a batch lasting its span.
-    [(host, start, end, [units])], and the units no host can run"""
+    """the expected assignment: each host pulls (pick_batch) when it is free (at first after its free_in), on its
+    lanes, a batch lasting its over and its span. [(host, start, end, [units])], and the units no host can run"""
     queue = list(units)
-    free = {h['name']: 0.0 for h in hosts}
+    free = {h['name']: h.get('free_in', 0.0) for h in hosts}
     out, last = [], 0.0
     while queue:
         took = False
         for h in sorted(hosts, key=lambda h: (free[h['name']], -h.get('speed', 1.0))):
             name = h['name']
-            batch = pick_batch(queue, name, h.get('lanes', 1), hosts, timeout, min_batch)
+            start = max(free[name], last)
+            seen = [{**x, 'free_in': max(0.0, free[x['name']] - start)} for x in hosts]
+            batch = pick_batch(queue, name, h.get('lanes', 1), seen, timeout, min_batch)
             if not batch:
                 continue
-            start = max(free[name], last)
-            free[name] = start + span(batch, h.get('speed', 1.0), h.get('lanes', 1))
+            free[name] = start + h.get('over', 0.0) + span(batch, h.get('speed', 1.0), h.get('lanes', 1))
             last = start
             out.append((name, start, free[name], batch))
             for u in batch:
@@ -554,6 +654,8 @@ class Host:
         self.sub = sub
         self.use_slot(1)
         self.speed = float(cfg.get('speed', 1.0))
+        self.hand = self.speed   # the hosts file's, whatever is measured
+        self.over = 0.0    # seconds a batch takes here beside its tests (Learned)
         self.cap = int(cfg.get('cap', 0))
         self.nice = int(cfg.get('nice', 0))
         self.pin = cfg.get('pin', '')
@@ -596,10 +698,10 @@ class Host:
         return {'name': self.name, 'gpu': self.gpu, 'mixed': bool(self.github),  # its list says which RUN_SERIAL tests run there, on a drawn GPU
                 'min_work': float(self.cfg.get('min_work', 0)),
                 # a workflow's input takes the list of about 1,650 tests (github-tests.py, LIMIT)
-                'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'mem': self.mem, 'registered': self.registered,
+                'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'guard': max(self.speed, self.hand), 'over': self.over, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full, 'reasons': self.reasons}
 
-    def sh(self, script, log=None, timeout=None):
+    def sh(self, script, log=None, timeout=None, started=None):
         """run SCRIPT with sh here, or with ssh on the host; (exit status, stdout bytes). LOG takes the output when
         given (stdout then holds nothing)"""
         rsock = None
@@ -635,6 +737,8 @@ class Host:
                                  subprocess.PIPE, pass_fds=keep)
             p.pgfile = pgfile
             self.procs.append(p)
+            if started:
+                started(p)
             if self.ssh:
                 let_go = hold_line(p, tied(script).encode())
                 data, err = p.communicate(timeout=timeout)
@@ -1307,7 +1411,11 @@ class Slots:
 # ---------------------------------------------------------------- the run
 
 class Run:
-    def __init__(self, a, hosts, units, sha, outdir, slots, accept=None):
+    def __init__(self, a, hosts, units, sha, outdir, slots, accept=None, learned=None, weights=None, ref=()):
+        self.learned = learned  # what the batches show of the hosts is kept there
+        self.weights, self.ref = weights or {}, set(ref)
+        self.flying = {}        # batch -> its start, expected seconds, process, twin, and whether it was called off
+        self.said_end = None    # the time the run was last expected to end
         self.a, self.hosts, self.sha, self.outdir = a, hosts, sha, outdir
         self.slots = slots
         self.accept = accept    # the caller's tree the goldens go to (--accept), else None
@@ -1444,6 +1552,8 @@ class Run:
                             # it at once
                             queue = [u for u in queue if all(capable(u, v, self.a.timeout) for v in views if v['name'] != h.name)]
                             views = [h.view()]
+                        free = {v['name']: v['free_in'] for v in self.views()}
+                        views = [{**v, 'free_in': 0.0 if v['name'] == h.name else free.get(v['name'], 0.0)} for v in views]
                         batch = pick_batch(queue, h.name, lanes, views, self.a.timeout, self.a.min_batch, kinds)
                         for u in batch:
                             self.queue.remove(u)
@@ -1451,6 +1561,11 @@ class Run:
                             self.nbatch += 1
                             n = self.nbatch
                             self.inflight[n] = (h, batch)
+                            self.fly(n, h, batch, lanes)
+                        elif not turn:
+                            second = self.take_over(h, {**h.view(), 'lanes': lanes})
+                            if second:
+                                n, batch = second
                     if batch:
                         if h.github:  # as many machines as github-tests.py will ask for (PART seconds of work each)
                             lanes = min(lanes, 4 * max(1, math.ceil(sum(u.weight * (4 if u.wide else 1) for u in batch) / 240)))
@@ -1471,6 +1586,8 @@ class Run:
                     self.cond.wait(min(POLL, self.yield_after))
                 continue
             said = ''
+            with self.cond:
+                self.say_end()
             if turn:
                 say('%s: %d tests that no other host can run wait their turn in lock.sh\'s line (%s)' % (
                     h.name, sum(len(u.names) for u in batch), line))
@@ -1480,6 +1597,78 @@ class Run:
                     self.run_batch(h, n, batch, lanes)
             finally:
                 self.slots.hold(h.name, 0)
+
+    def views(self):
+        """with the lock held: the live hosts' views, each with the seconds its running batch of this run still needs"""
+        now, left = time.time(), {}
+        for n, (h, _) in self.inflight.items():
+            f = self.flying.get(n)
+            if f:
+                left[h.name] = remaining(f['expected'], now - f['t0'])
+        return [{**h.view(), 'free_in': left.get(h.name, 0.0)} for h in self.live()]
+
+    def say_end(self):
+        """with the lock held: when the run is expected to end, per host, said at first and when it moved by much"""
+        views, now = self.views(), time.time()
+        sim, left = simulate(self.queue, views, self.a.timeout, self.a.min_batch)
+        ends = {v['name']: v['free_in'] for v in views if v['free_in'] > 0}
+        for host, _, end, _ in sim:
+            ends[host] = max(end, ends.get(host, 0.0))
+        if not ends:
+            return
+        end = now + max(ends.values())
+        if self.said_end is not None and (abs(end - self.said_end) < SAY_SHIFT or
+                                          abs(end - self.said_end) < 0.2 * max(0.0, self.said_end - now)):
+            return
+        at = lambda t: time.strftime('%H:%M', time.localtime(t))
+        say('expected to end %s%s (%.0f min from now): %s%s' % (
+            '' if self.said_end is None else 'now ', at(end), (end - now) / 60,
+            ', '.join('%s %s' % (k, at(now + v)) for k, v in sorted(ends.items(), key=lambda x: x[1])),
+            '; %d units that no host can run not counted' % len(left) if left else ''))
+        self.said_end = end
+
+    def take_over(self, h, view):
+        """with the lock held: the number and units of a second copy for the idle host H of another host's batch, or
+        None. Not with --accept: a batch called off may have written half its goldens"""
+        if self.accept is not None or h.full or h.state != 'ready':
+            return None
+        now = time.time()
+        flying = [(n, batch, remaining(self.flying[n]['expected'], now - self.flying[n]['t0']))
+                  for n, (x, batch) in self.inflight.items()
+                  if x is not h and n in self.flying and not self.flying[n]['twin'] and not self.flying[n]['off']]
+        n = takeover(view, flying, self.a.timeout, self.a.min_batch)
+        if n is None:
+            return None
+        other, batch = self.inflight[n]
+        self.nbatch += 1
+        mine = self.nbatch
+        self.inflight[mine] = (h, list(batch))
+        self.fly(mine, h, batch, view['lanes'], twin=n)
+        self.flying[n]['twin'] = mine
+        say('%s b%d: nothing left for it, and %s b%d still needs about %.0f s: runs its %d tests too, the first result '
+            'counts' % (h.name, mine, other.name, n, dict((f[0], f[2]) for f in flying)[n],
+                        sum(len(u.names) for u in batch)))
+        return mine, list(batch)
+
+    def fly(self, n, h, batch, lanes, twin=None):
+        self.flying[n] = {'t0': time.time(), 'expected': h.over + span(batch, h.speed, lanes), 'proc': None,
+                          'twin': twin, 'off': False, 'lanes': lanes, 'host': h}
+
+    def call_off(self, n):
+        """with the lock held: batch N's results are no longer wanted. The process to stop, if it has one yet"""
+        f = self.flying.get(n)
+        if not f or n not in self.inflight:
+            return None
+        f['off'] = True
+        return (f['host'], f['proc']) if f['proc'] else None
+
+    def learn(self, h, got, secs, lanes):
+        if self.learned:
+            speed, over = samples(got, self.weights, self.ref, secs, lanes)
+            try:
+                self.learned.add(h.name, speed if is_here(h.cfg) is False else None, over)
+            except OSError as e:
+                say('%s: what its batch showed is not kept: %s' % (h.name, e))
 
     def stall_over(self):
         """with the lock held: has the run held no lanes for yield_after seconds, every host's last look giving it
@@ -1521,14 +1710,21 @@ class Run:
                           what='%s on %s: %s' % (label, h.name, ' '.join(names[:4]) + (' ...' if len(names) > 4 else '')))
                 rc = None
                 try:
-                    rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log)
+                    def started(p, n=n):
+                        with self.cond:
+                            self.flying[n]['proc'] = p
+                            if self.flying[n]['off']:  # called off before it began
+                                p.kill()
+                    if not self.flying.get(n, {}).get('off'):
+                        rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log,
+                                     started=started)
                 finally:
                     if h.ssh or h.guest:
                         board('done', bid, host=h.name, rc=rc)
             finally:
                 if accept:
                     self.take_goldens(h, before, n)
-            text = open(log, errors='replace').read()
+            text = open(log, errors='replace').read() if os.path.exists(log) else ''
             m = re.findall(r'^@@EXIT (\d+)$', text, re.M)
             code = int(m[-1]) if m else rc
             files = fetch_junit(h, os.path.join(self.outdir, 'junit', h.name, 'b%d' % n))
@@ -1548,14 +1744,27 @@ class Run:
                     got[name] = (st, t, out)
             except ET.ParseError as e:
                 say('%s b%d: %s is no JUnit file: %s' % (h.name, n, f, e))
+        stop = None
         with self.cond:
             del self.inflight[n]
+            f = self.flying.pop(n, {'twin': None, 'off': False})
+            twin = f['twin'] if f['twin'] in self.inflight else None
             h.batches += 1
             h.busy += secs
+            if f['off']:  # the other copy gave the results; how long this one had is still a lower bound of its time
+                if self.learned and secs > f['expected']:
+                    with contextlib.suppress(OSError):
+                        self.learned.add(h.name, over=secs - (f['expected'] - h.over))
+                self.cond.notify_all()
+                say('%s b%d: stopped after %.0f s, the other copy gave its results' % (h.name, n, secs))
+                return
+            if twin:
+                self.flying[twin]['twin'] = None
             later = re.search(r'^@@LATER (\d+)$', text, re.M) if h.github and err is None and code == 4 else None
             if later:  # nothing was started, and it is nobody's fault: the tests are free for the others, and for it from then on
                 h.later = float(later[1])
-                self.queue.extend(batch)
+                if not twin:
+                    self.queue.extend(batch)
                 self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
                 self.cond.notify_all()
                 say('%s b%d: GitHub takes no request till %s: %d tests back to the queue' % (
@@ -1566,7 +1775,8 @@ class Run:
                 for u in batch:
                     u.excluded.add(h.name)
                     u.why[h.name] = refused[1]
-                self.queue.extend(batch)
+                if not twin:
+                    self.queue.extend(batch)
                 self.queue.sort(key=lambda u: (-u.weight, u.names[0]))
                 self.cond.notify_all()
                 say('%s b%d: refused, %d tests back to the queue for a host of ours: %s' % (h.name, n, len(names), refused[1]))
@@ -1585,7 +1795,7 @@ class Run:
                     h.name, n, code, len(got), self.tail(log))
                 h.strikes += 1
                 self.errors.append(why)
-                for u in batch:
+                for u in [] if twin else batch:  # the other copy has them
                     u.tries += 1
                     if err is None and not cut:
                         u.excluded.add(h.name)
@@ -1602,6 +1812,9 @@ class Run:
                 say('HOST ERROR %s; %d units back to the queue%s' % (why, len(batch),
                                                                     ', host dropped' if dead else ''))
                 return
+            if twin:  # the first result counts
+                stop = self.call_off(twin)
+            self.learn(h, got, secs, f.get('lanes', 1))
             again = timed_out_again(batch, got, h.view(), [x.view() for x in self.live()], self.a.timeout)
             if h.github:  # its CPUs and system are nobody's here: what fails there runs again on a host of ours, if one can
                 ours = [x.view() for x in self.live() if not x.github]
@@ -1631,9 +1844,12 @@ class Run:
                 if name not in self.results and st in FAILED:  # a gate setup that failed
                     self.results[name] = (st, h.name, t, n, out)
                     bad += 1
+            self.say_end()
             self.cond.notify_all()
         say('%s b%d: %d tests in %.0f s, %s' % (h.name, n, len(names), secs,
                                                 '%d did not pass' % bad if bad else 'all passed'))
+        if stop:
+            stop_all([stop[0]], only=stop[1])
 
     def take_goldens(self, h, before, n):
         """copy the files an --accept batch wrote in this machine's slot checkout into the caller's tree, then put
@@ -1697,20 +1913,24 @@ def load_hosts(path):
     return cfg
 
 
-def past_weights(cfg, speeds):
-    samples = {}
+def past_weights(cfg, speeds, reference=(), ref=None):
+    """{test: seconds at speed 1}. A test with a time from this machine (cost data, or a report's host in REFERENCE)
+    takes its weight from those alone, and its name goes into the set REF when given"""
+    samples, here = {}, {}
     for pat in cfg.get('cost_data', []):
         for f in glob.glob(pat):
             try:
                 for k, v in parse_cost_data(open(f, errors='replace').read()).items():
-                    samples.setdefault(k, []).append(v)
+                    here.setdefault(k, []).append(v)
             except OSError:
                 pass
     for f in glob.glob(os.path.join(cfg['archive'], '*', '*', 'report.tsv')):
         for name, st, host, secs in parse_report_tsv(open(f, errors='replace').read()):
             if st == 'pass' and host in speeds:
-                samples.setdefault(name, []).append(secs * speeds[host])
-    return merge_weights(samples)
+                (here if host in reference else samples).setdefault(name, []).append(secs * speeds[host])
+    if ref is not None:
+        ref.update(here)
+    return {**merge_weights(samples), **merge_weights(here)}
 
 
 def load_xspe_tools(src):
@@ -2085,7 +2305,13 @@ def main(argv):
                 raise Refused(str(e))
         if not names:
             raise Refused('the selection names no test of %s' % ws.build)
-        weights = past_weights(cfg, {x: float(allh[x].get('speed', 1.0)) for x in allh})
+        learned = Learned(os.path.join(cfg['archive'], STATE))
+        numbers = {x: learned.numbers(x, float(allh[x].get('speed', 1.0)), is_here(allh[x])) for x in allh}
+        for h in hosts:
+            h.speed, h.over, words = numbers[h.name]
+            say('%s: %s' % (h.name, words))
+        ref = set()
+        weights = past_weights(cfg, {x: numbers[x][0] for x in allh}, {x for x in allh if is_here(allh[x])}, ref)
         units = group_units(props, names, rt.at.GATE_FIXTURES, weights, a.default_weight)
         kit_gb = float((cfg.get('kit_mem_gb') or {}).get(a.machine, 0))
         if kit_gb:
@@ -2159,6 +2385,7 @@ def main(argv):
             h.weights = os.path.join(outdir, 'weights.json')
         with open(os.path.join(outdir, 'weights.json'), 'w') as f:
             json.dump({n: weights[n] for u in units for n in u.names if n in weights}, f)
+        run.learned, run.weights, run.ref = learned, weights, ref
         with run.cond:
             run.queue = list(units)
             run.units = list(units)
@@ -2309,13 +2536,13 @@ def descendants(pid):
     return out
 
 
-def stop_all(hosts):
+def stop_all(hosts, only=None):
     """stop this run's batches with their whole trees: here every process under its sh (lock.sh, run-tests.py,
     ctest, the tests), on a host the ssh command's process group; killing the sh or ssh alone left a batch
     running on after its run had ended, in a slot's tree the next run took"""
     for h in hosts:
-        for p in h.procs:
-            if p.poll() is not None:
+        for p in list(h.procs):
+            if only is not None and p is not only or p.poll() is not None:
                 continue
             if not h.ssh:
                 pids = descendants(p.pid)
