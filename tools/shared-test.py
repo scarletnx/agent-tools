@@ -120,6 +120,7 @@ BUILD_COST = 600   # seconds of work a build counts for in the line, where no sl
 RANGE_COST = 600   # ... and the tests of a --range, not known before the run has a slot
 YIELD_AFTER = 120  # seconds with no batch taken anywhere before a run gives its slot to the line ("yield_after")
 FAILED = ('fail', 'timeout', 'notrun', 'missing')
+PAST = '.past-reports.json'  # in the archive: the passed tests of each report, so that a report is read once (past_reports)
 STATE = 'speed-state.json'  # in the archive: what the batches measured of each host
 KEEP = 30           # the latest samples per host and number whose median counts
 SPEED_SECS = 5.0    # a batch with less test time than this says nothing of a speed
@@ -1933,6 +1934,45 @@ def load_hosts(path):
     return cfg
 
 
+def past_reports(archive):
+    """[(test, host, seconds)] of the passed tests of every report under ARCHIVE. A report is written once, so it is read
+    once: PAST keeps what it said. The archive lies on a disk with thousands of these small files, and a run that opened
+    them all waited minutes for it, several at a time a quarter of an hour. One file is read here, and a folder's names
+    for each day. A file that can't be read or isn't PAST's is made again"""
+    path = os.path.join(archive, PAST)
+    try:
+        with open(path) as f:
+            kept = json.load(f)
+        if not isinstance(kept, dict) or not all(isinstance(v, list) for v in kept.values()):
+            kept = {}
+    except (OSError, ValueError):
+        kept = {}
+    seen, new = {}, False
+    try:
+        days = sorted(e.name for e in os.scandir(archive) if e.is_dir() and not e.name.startswith('.'))
+    except OSError:
+        days = []
+    for day in days:
+        for run in sorted(os.listdir(os.path.join(archive, day))):
+            key = '%s/%s' % (day, run)
+            if key in kept:
+                seen[key] = kept[key]
+                continue
+            try:
+                with open(os.path.join(archive, day, run, 'report.tsv'), errors='replace') as f:
+                    seen[key] = [[n, host, secs] for n, st, host, secs in parse_report_tsv(f.read()) if st == 'pass']
+                new = True
+            except OSError:
+                pass  # no report: a dry run, or one still going
+    if new or len(seen) != len(kept):
+        tmp = '%s.%d' % (path, os.getpid())
+        with contextlib.suppress(OSError):
+            with open(tmp, 'w') as f:
+                json.dump(seen, f, separators=(',', ':'))
+            os.replace(tmp, path)
+    return [tuple(r) for rows in seen.values() for r in rows]
+
+
 def past_weights(cfg, speeds, reference=(), ref=None):
     """{test: seconds at speed 1}. A test with a time from this machine (cost data, or a report's host in REFERENCE)
     takes its weight from those alone, and its name goes into the set REF when given"""
@@ -1944,10 +1984,9 @@ def past_weights(cfg, speeds, reference=(), ref=None):
                     here.setdefault(k, []).append(v)
             except OSError:
                 pass
-    for f in glob.glob(os.path.join(cfg['archive'], '*', '*', 'report.tsv')):
-        for name, st, host, secs in parse_report_tsv(open(f, errors='replace').read()):
-            if st == 'pass' and host in speeds:
-                (here if host in reference else samples).setdefault(name, []).append(secs * speeds[host])
+    for name, host, secs in past_reports(cfg['archive']):
+        if host in speeds:
+            (here if host in reference else samples).setdefault(name, []).append(secs * speeds[host])
     if ref is not None:
         ref.update(here)
     return {**merge_weights(samples), **merge_weights(here)}
