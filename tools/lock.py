@@ -30,9 +30,9 @@ One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload
 
   Global flags (before the mode):
     --local           pin `build` to the local machine (also via env LOCK_LOCAL=1)
-    --host HOST       pin a machine: local, auto (smart auto-route), popola, devola, zero, or poco
+    --host HOST       pin a machine: local, auto (smart auto-route), a configured LAN/phone host, or gh
     --remote[=HOST]   force remote offload of `build` to HOST (default: auto) via shared-test.py build
-                      (also via env LOCK_REMOTE=auto|popola|devola|zero|poco)
+                      (also via env LOCK_REMOTE=auto|HOST|gh)
     --spillover       accepted alias (smart auto-routing & spillover is now default on `lock.py build`;
                       enables spillover when calling `lock.sh --spillover build ...` or `LOCK_AUTO_ROUTE=1`)
     --portable        force the pure-Python cross-platform lock engine even on Linux
@@ -1017,12 +1017,50 @@ def find_xspe_root(start_path):
         cur = parent
 
 
-def read_cmake_cache(build_dir):
-    """Extract (src_dir, machine) from BUILD_DIR/CMakeCache.txt, or (None, None)."""
+def _default_cpu_host():
+    """Return the native xspe XSPE_HOST ISA for this machine, matching cmake/hostos.cmake."""
+    m = platform.machine().lower()
+    if m in ('x86_64', 'amd64'):
+        return 'x86'
+    if m in ('aarch64', 'arm64'):
+        return 'a64'
+    if m.startswith('riscv64'):
+        return 'rv64'
+    if m.startswith(('ppc64', 'powerpc64')):
+        return 'ppc'
+    if m in ('i386', 'i486', 'i586', 'i686'):
+        return 'i386'
+    return ''
+
+
+def _default_machine_mode(src, machine):
+    """Read the default XSPE_MODE (first entry of XSPE_MACHINE_MODES) from machine.cmake, or 'hle'."""
+    if src and machine:
+        mc = os.path.join(src, 'src', 'sys', machine, 'machine.cmake')
+        if os.path.isfile(mc):
+            try:
+                txt = open(mc, encoding='utf-8', errors='replace').read()
+                m = re.search(r'set\(\s*XSPE_MACHINE_MODES\s+([^)]+)\)', txt)
+                if m:
+                    toks = [t for t in m.group(1).strip().split() if t and not t.startswith('#')]
+                    if toks:
+                        return toks[0]
+            except OSError:
+                pass
+    return 'hle'
+
+
+_CMAKE_CACHE_GUARD_KEYS = frozenset((
+    'XSPE_MODE', 'XSPE_GPU', 'XSPE_GPUS', 'XSPE_PLATFORM', 'XSPE_HOST', 'XSPE_INTERP',
+))
+
+
+def read_cmake_cache_vars(build_dir):
+    """Extract (src_dir, machine, cache_vars) from BUILD_DIR/CMakeCache.txt, or (None, None, {})."""
     cache = os.path.join(os.path.abspath(build_dir), 'CMakeCache.txt')
     if not os.path.isfile(cache):
-        return None, None
-    src, machine = None, 'ps3'
+        return None, None, {}
+    src, machine, cvars = None, 'ps3', {}
     try:
         for line in open(cache, encoding='utf-8', errors='replace'):
             if line.startswith('CMAKE_HOME_DIRECTORY:'):
@@ -1031,9 +1069,46 @@ def read_cmake_cache(build_dir):
                 val = line.split('=', 1)[1].strip()
                 if val:
                     machine = val
+            elif ':' in line and '=' in line and line.startswith('XSPE_'):
+                key = line.split(':', 1)[0]
+                if key in _CMAKE_CACHE_GUARD_KEYS:
+                    cvars[key] = line.split('=', 1)[1].strip()
     except OSError:
-        return None, None
+        return None, None, {}
+    return src, machine, cvars
+
+
+def read_cmake_cache(build_dir):
+    """Extract (src_dir, machine) from BUILD_DIR/CMakeCache.txt, or (None, None)."""
+    src, machine, _ = read_cmake_cache_vars(build_dir)
     return src, machine
+
+
+def _cmake_cache_nondefault_reason(src, machine, cvars):
+    """Return a local-only reason if BUILD_DIR's CMakeCache differs from what shared-test configures, else None."""
+    if not cvars:
+        return None
+    mode = cvars.get('XSPE_MODE', '')
+    if mode:
+        def_mode = _default_machine_mode(src, machine)
+        if mode != def_mode:
+            return 'CMakeCache.txt sets XSPE_MODE=%s (shared-test configures %s)' % (mode, def_mode)
+    for key in ('XSPE_GPU', 'XSPE_GPUS'):
+        val = cvars.get(key, '')
+        if val and val != 'auto':
+            return 'CMakeCache.txt sets %s=%s (shared-test configures auto)' % (key, val)
+    plat = cvars.get('XSPE_PLATFORM', '')
+    if plat and plat != 'unix':
+        return 'CMakeCache.txt sets XSPE_PLATFORM=%s (shared-test configures unix)' % plat
+    host = cvars.get('XSPE_HOST', '')
+    if host and host != 'auto':
+        def_host = _default_cpu_host()
+        if def_host and host != def_host:
+            return 'CMakeCache.txt sets XSPE_HOST=%s (shared-test configures %s)' % (host, def_host)
+    interp = cvars.get('XSPE_INTERP', '')
+    if interp and _is_truthy(interp):
+        return 'CMakeCache.txt sets XSPE_INTERP=%s (shared-test configures default)' % interp
+    return None
 
 
 LOCAL_ONLY_TOOLS = frozenset((
@@ -1217,6 +1292,8 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
                 bdir = tok.split('=', 1)[1]; i += 1; continue
             if tok in ('-R', '--tests-regex') and i + 1 < len(cmd):
                 regex = cmd[i + 1]; i += 2; continue
+            if tok.startswith(('-R=', '--tests-regex=')):
+                regex = tok.split('=', 1)[1]; i += 1; continue
             if tok.startswith('--output-junit'):
                 base['reason'] = 'ctest writes local --output-junit path'
                 return base
@@ -1225,15 +1302,19 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
             bdir = cwd
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = 'ctest references local path (%s)' % ext
                     return base
                 if regex:
                     base.update({'offloadable': True, 'kind': 'ctest', 'reason': 'xspe ctest -R',
-                                 'src': src, 'machine': mach, 'ctest_regex': regex})
+                                 'src': src, 'build_dir': babs, 'machine': mach, 'ctest_regex': regex})
                     return base
                 base['reason'] = 'ctest without -R regex (run locally or use lock.py test)'
                 return base
@@ -1245,24 +1326,54 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
         if '--accept' in cmd:
             base['reason'] = 'run-tests.py --accept writes local goldens'
             return base
-        bdir = None
-        for idx, tok in enumerate(cmd):
-            if tok == '--build' and idx + 1 < len(cmd):
-                bdir = cmd[idx + 1]
-                break
+        bdir, regex, label, test_range, test_names = None, None, None, None, []
+        i = 2 if exe.startswith('python') else 1
+        while i < len(cmd):
+            tok = cmd[i]
+            if tok == '--build' and i + 1 < len(cmd):
+                bdir = cmd[i + 1]; i += 2; continue
             if tok.startswith('--build='):
-                bdir = tok.split('=', 1)[1]
+                bdir = tok.split('=', 1)[1]; i += 1; continue
+            if tok in ('-R', '--tests-regex') and i + 1 < len(cmd):
+                regex = cmd[i + 1]; i += 2; continue
+            if tok.startswith(('-R=', '--tests-regex=')):
+                regex = tok.split('=', 1)[1]; i += 1; continue
+            if tok == '-L' and i + 1 < len(cmd):
+                label = cmd[i + 1]; i += 2; continue
+            if tok.startswith('-L='):
+                label = tok.split('=', 1)[1]; i += 1; continue
+            if tok in ('-j', '--timeout', '--wrap') and i + 1 < len(cmd):
+                i += 2; continue
+            if tok.startswith(('-j', '--timeout=', '--wrap=')):
+                i += 1; continue
+            if tok == '--':
+                test_names.extend(cmd[i + 1:])
                 break
+            if tok.startswith('-'):
+                i += 1; continue
+            if '..' in tok and not test_range and not test_names:
+                test_range = tok
+            else:
+                test_names.append(tok)
+            i += 1
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = 'run-tests.py references local path (%s)' % ext
                     return base
-                base.update({'offloadable': True, 'kind': 'run-tests', 'reason': 'xspe run-tests.py',
-                             'src': src, 'machine': mach})
+                base.update({
+                    'offloadable': True, 'kind': 'run-tests', 'reason': 'xspe run-tests.py',
+                    'src': src, 'build_dir': babs, 'machine': mach,
+                    'ctest_regex': regex, 'test_names': test_names,
+                    'test_range': test_range, 'test_label': label,
+                })
                 return base
 
     # 5. `ninja -C <B> ...` or `cmake --build <B> ...`
@@ -1296,8 +1407,12 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
             bdir = cwd
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = '%s references local path (%s)' % (exe, ext)
@@ -1536,6 +1651,260 @@ def run_remote_with_pullback(chosen, remote_args, remote_score, use_portable, ws
         raise
 
 
+# ---------------------------------------------------------------- GitHub Actions (gh) safety & shared-test.py delegation
+
+GH_FORBIDDEN_MODES = frozenset((
+    'gpu', 'gpu-shared', 'gpu-measure', 'device', 'device-shared', 'measure', 'measure-plan', 'play',
+))
+GH_BAD_EXT_RE = re.compile(
+    r'\.(?:nsp|xci|nsz|xcz|nca|iso|pkg|rvz|wbfs|chd|pup|rap|rif|keys?|pem|rom|gba|nds|3ds|cia|z64|n64|v64|gcm|ciso|dol|wad|cue|pbp|eboot)$', re.I)
+GH_EXT_BIN_RE = re.compile(r'\.(?:bin|elf|self|sprx|prx|img|sfo)$', re.I)
+GH_SENSITIVE_RE = re.compile(
+    r'(?:^|/)(?:arquivo|roms|dumps|bios|firmware|keys|savedata|saves|dev_flash|nand|\.ssh|\.gnupg|\.gemini|prod\.keys|title\.keys|act\.dat|idps|eid_root_key|ps3updat\.pup)(?:/|$)', re.I)
+GH_SENSITIVE_FLAGS = frozenset((
+    '--bios', '--firmware', '--keys', '--key', '--rom', '--roms', '--dump', '--dumps',
+    '--game', '--nand', '--dev-flash', '--data-dir', '--xdg-data-home',
+))
+
+
+def _state_base_dir():
+    return os.environ.get('XDG_STATE_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'state')
+
+
+def inspect_git_worktree(src):
+    """Fast local-only git inspection of SRC: HEAD SHA, clean/dirty status, and whether HEAD is public."""
+    def _git(*args):
+        return subprocess.run(['git', '-C', src, *args], capture_output=True, text=True, timeout=5)
+    if not src or not os.path.isdir(src):
+        return {'ok': False, 'sha': '', 'dirty': False, 'public': False, 'err': 'source directory not found'}
+    r_sha = _git('rev-parse', '--verify', 'HEAD^{commit}')
+    if r_sha.returncode != 0:
+        return {'ok': False, 'sha': '', 'dirty': False, 'public': False, 'err': 'not a git worktree with a valid HEAD'}
+    sha = r_sha.stdout.strip()
+    r_st = _git('status', '--porcelain=v1')
+    if r_st.returncode != 0:
+        return {'ok': False, 'sha': sha, 'dirty': False, 'public': False, 'err': 'git status failed'}
+    remotes = {p[0]: p[1] for l in (_git('remote', '-v').stdout or '').splitlines() if len(p := l.split()) >= 3 and p[2] == '(fetch)'}
+    remote = next((k for k, u in remotes.items() if re.search(r'[/:]scarletnx/xspe(\.git)?/?$', u)), '') or ('origin' if 'origin' in remotes else '')
+    r_unp = _git('rev-list', '-n', '1', 'HEAD', '--not', '--remotes=' + remote) if (
+        remote and _git('for-each-ref', '--count=1', 'refs/remotes/' + remote).stdout.strip()) else None
+    public = bool(r_unp is not None and r_unp.returncode == 0 and not r_unp.stdout.strip())
+    if not public:
+        with contextlib.suppress(OSError, ValueError):
+            shas = json.load(open(os.path.join(_state_base_dir(), 'github-tests', 'public.json'), encoding='utf-8')).get('shas') or {}
+            public = sha in shas and (time.time() - float(shas[sha])) < 7 * 86400
+    return {'ok': True, 'sha': sha, 'dirty': bool(r_st.stdout.strip()), 'public': public, 'err': ''}
+
+
+def load_gh_tests_not_there(gh_repo='', gh_cfg=None):
+    """Load tests-not-there regex rules locally (env override, hosts.json path, or github-tests cache)."""
+    text = ''
+    for cand in (os.environ.get('LOCK_GH_TESTS_NOT_THERE', '').strip(), (gh_cfg or {}).get('tests_not_there', '')):
+        if cand and os.path.isfile(cand):
+            with contextlib.suppress(OSError):
+                text = open(cand, encoding='utf-8', errors='replace').read(); break
+    if not text:
+        with contextlib.suppress(OSError, ValueError):
+            rmap = json.load(open(os.path.join(_state_base_dir(), 'github-tests', 'public.json'), encoding='utf-8')).get('rules') or {}
+            ent = rmap.get(gh_repo) if gh_repo else next(iter(rmap.values()), None)
+            if isinstance(ent, list) and len(ent) >= 2 and isinstance(ent[1], str):
+                text = ent[1]
+    rules = []
+    for line in text.splitlines():
+        s = line.strip()
+        if s and not s.startswith('#'):
+            rx_s, _, why = s.partition(' ')
+            with contextlib.suppress(re.error):
+                rules.append((re.compile(rx_s), why.strip() or 'excluded by tests-not-there'))
+    return rules
+
+
+def match_tests_not_there(cmd_info, rules):
+    """Return (test_name, reason) if any selected test matches a tests-not-there rule, else None."""
+    if not rules or not cmd_info:
+        return None
+    names = list(cmd_info.get('test_names') or ())
+    regex, bdir = cmd_info.get('ctest_regex'), cmd_info.get('build_dir')
+    if regex and bdir and os.path.isfile(os.path.join(bdir, 'CTestTestfile.cmake')):
+        with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+            r = subprocess.run(['ctest', '--test-dir', bdir, '-N', '-R', regex], capture_output=True, text=True, timeout=5)
+            if r.returncode == 0:
+                names.extend(m.group(1) for l in r.stdout.splitlines() if (m := re.match(r'^\s*Test\s+#\d+:\s+(.+?)\s*$', l)))
+    if regex and not names and regex.strip('^$'):
+        names.append(regex.lstrip('^').rstrip('$'))
+    return next(((n, why) for n in names for rx, why in rules if rx.fullmatch(n)), None)
+
+
+def _path_inside(path, root):
+    if not path or not root:
+        return False
+    p, r = os.path.abspath(os.path.expanduser(path)), os.path.abspath(os.path.expanduser(root))
+    return p == r or p.startswith(r + os.sep)
+
+
+def _check_token_gh_safety(tok, src, build_dir, is_cmd0=False):
+    if not tok:
+        return None
+    if 'xdg_data_home' in tok.lower():
+        return 'references XDG_DATA_HOME (%s)' % tok
+    flag, val = tok.split('=', 1) if (tok.startswith('-') and '=' in tok) else ('', tok)
+    if flag.lower() in GH_SENSITIVE_FLAGS or tok.lower() in GH_SENSITIVE_FLAGS:
+        return 'references sensitive option (%s)' % tok
+    cand = val[1:] if val.startswith('@') else val
+    norm = cand.replace('\\', '/')
+    if GH_BAD_EXT_RE.search(norm):
+        return 'references forbidden dump/key/firmware file (%s)' % tok
+    if GH_SENSITIVE_RE.search(norm):
+        return 'references private/dump/firmware path (%s)' % tok
+    looks_path = norm.startswith(('~/', '/', './', '../')) or '/' in norm
+    if GH_EXT_BIN_RE.search(norm):
+        exp = os.path.abspath(os.path.expanduser(cand)) if looks_path else (os.path.abspath(os.path.join(src, cand)) if src else '')
+        if not (src and _path_inside(exp, src) and os.path.exists(exp)):
+            return 'references external binary image (%s)' % tok
+    if looks_path and not is_cmd0:
+        exp = os.path.abspath(os.path.expanduser(cand))
+        xdg = os.environ.get('XDG_DATA_HOME', '').strip() or os.path.join(os.path.expanduser('~'), '.local', 'share')
+        if xdg and not (_path_inside(exp, src) or _path_inside(exp, build_dir)) and _path_inside(exp, xdg):
+            return 'references XDG_DATA_HOME path (%s)' % tok
+    return None
+
+
+def check_gh_safety(mode, cmd, cmd_info, gh_cfg=None, git_state=None, tests_not_there_rules=None, allow_dirty=False):
+    """Safety gate for public GitHub Actions routing. Automatic routing requires a clean public commit."""
+    if mode in GH_FORBIDDEN_MODES:
+        return False, "mode '%s' requires local hardware/timing and never routes to public GitHub Actions" % mode
+    info = cmd_info or {}
+    src, bdir, extra_env = info.get('src'), info.get('build_dir'), dict(info.get('extra_env') or {})
+    if _is_truthy(os.environ.get('XSPE_ACCEPT', '')) or _is_truthy(extra_env.get('XSPE_ACCEPT', '')):
+        return False, 'XSPE_ACCEPT=ON writes local goldens'
+    for k, v in extra_env.items():
+        if k.upper() == 'XDG_DATA_HOME':
+            return False, 'command overrides XDG_DATA_HOME'
+        if k in ('DISPLAY', 'WAYLAND_DISPLAY', 'LD_PRELOAD', 'ASAN_OPTIONS', 'LSAN_OPTIONS'):
+            return False, '%s requires local execution' % k
+        if (bad := _check_token_gh_safety(v, src, bdir)):
+            return False, '%s %s' % (k, bad)
+    toks = list(cmd or ())
+    if len(toks) >= 3 and os.path.basename(toks[0]) in ('bash', 'sh') and toks[-2] in ('-c', '-lc'):
+        with contextlib.suppress(ValueError):
+            toks.extend(shlex.split(toks[-1]))
+    for idx, tok in enumerate(toks):
+        if tok == '--accept':
+            return False, '--accept writes local goldens'
+        if (bad := _check_token_gh_safety(tok, src, bdir, is_cmd0=(idx == 0))):
+            return False, bad
+    kind = info.get('kind', 'local')
+    if not info.get('offloadable') or kind not in (('ctest', 'run-tests', 'ctil') if allow_dirty else ('ctest', 'run-tests')):
+        return False, info.get('reason') or ('kind %r is not an offloadable test command' % kind)
+    if kind == 'run-tests' and info.get('test_label'):
+        return False, 'run-tests.py -L label selection is not supported on gh'
+    if kind in ('ctest', 'run-tests') and not (info.get('ctest_regex') or info.get('test_names') or info.get('test_range')):
+        return False, 'no test selection (-R, test names, or range) for gh'
+    if (custom_env := sorted(k for k in extra_env if k not in REMOTE_ENV_SKIP and k != 'XSPE_ACCEPT')):
+        return False, 'custom env (%s) is not forwarded to shared-test.py' % ','.join(custom_env)
+    rules = tests_not_there_rules if tests_not_there_rules is not None else load_gh_tests_not_there((gh_cfg or {}).get('github', ''), gh_cfg)
+    if (hit := match_tests_not_there(info, rules)):
+        return False, "tests-not-there: '%s' (%s)" % (hit[0], hit[1])
+    if git_state is not None:
+        if not git_state.get('ok'):
+            return False, git_state.get('err') or 'not a git worktree'
+        if not allow_dirty:
+            if git_state.get('dirty'):
+                return False, 'dirty: commit and push to use GitHub'
+            if not git_state.get('public'):
+                return False, 'unpushed: commit and push to use GitHub'
+        elif (git_state.get('dirty') or not git_state.get('public')) and info.get('test_range') and not (info.get('ctest_regex') or info.get('test_names')):
+            return False, '--range requires a clean public commit for gh'
+    return True, ''
+
+
+def find_far_gh(gh_cfg=None, src=None, cwd=None):
+    """Locate far.sh or far_gh.py for explicit `--host gh` on a dirty/unpushed tree."""
+    cands = [os.environ.get('LOCK_FAR_GH', '').strip(), (gh_cfg or {}).get('far', '')]
+    for name in ('far.sh', 'far_gh.py'):
+        cands += [os.path.join(HERE, name), shutil.which(name) or '']
+    for start in (cwd or os.getcwd(), src or ''):
+        cur = os.path.abspath(start) if start else ''
+        while cur:
+            cands += [os.path.join(cur, 'tools', n) for n in ('far.sh', 'far_gh.py')]
+            parent = os.path.dirname(cur)
+            cur = '' if parent == cur else parent
+    return next((os.path.abspath(p) for p in cands if p and os.path.isfile(p)), None)
+
+
+def build_shared_test_args(cmd_info, git_state, hosts):
+    """Build `shared-test.py` arguments for a clean public xspe test command across HOSTS."""
+    args = [git_state['sha'], '--machine', cmd_info.get('machine') or 'ps3', '--hosts', ','.join(hosts)]
+    if cmd_info.get('ctest_regex'):
+        return args + ['-R', cmd_info['ctest_regex']]
+    if cmd_info.get('test_names'):
+        return args + list(cmd_info['test_names'])
+    if cmd_info.get('test_range'):
+        return args + ['--range', cmd_info['test_range']]
+    return None
+
+
+def build_explicit_gh_cmd(gh_name, gh_cfg, cmd_info, git_state, far_gh_path=None):
+    """Build command for explicit `--host gh`: shared-test.py if clean+public, else far_gh."""
+    st_py = os.environ.get('LOCK_SHARED_TEST_PY', '').strip() or SHARED_TEST_PY
+    if git_state and git_state.get('ok') and not git_state.get('dirty') and git_state.get('public') and cmd_info.get('kind') in ('ctest', 'run-tests'):
+        st_args = build_shared_test_args(cmd_info, git_state, [gh_name])
+        return ('shared-test', [sys.executable, st_py] + st_args, None) if st_args else (None, None, 'no test selection')
+    far_bin = far_gh_path or find_far_gh(gh_cfg, src=cmd_info.get('src'))
+    if not far_bin:
+        return None, None, 'dirty/unpushed worktree requires far.sh/far_gh.py, which was not found'
+    argv = [sys.executable, far_bin] if far_bin.endswith('.py') else [far_bin]
+    if os.path.basename(far_bin) != 'far_gh.py':
+        argv += ['--only', 'gh'] if cmd_info.get('kind') == 'ctil' else ['--host', 'gh']
+    if cmd_info.get('src'):
+        argv += ['-C', cmd_info['src']]
+    if (gh_cfg or {}).get('github'):
+        argv += ['--repo', gh_cfg['github']]
+    if cmd_info.get('kind') == 'ctil':
+        return 'far_gh', argv + ['--', 'ctil'] + list(cmd_info.get('ctil_args') or ()), None
+    regex = cmd_info.get('ctest_regex') or (
+        '^(?:' + '|'.join(re.escape(n) for n in cmd_info['test_names']) + ')$' if cmd_info.get('test_names') else '')
+    if not regex:
+        return None, None, 'no test regex or names for far_gh'
+    return 'far_gh', argv + ['--tests', regex, '--machine', cmd_info.get('machine') or 'ps3'], None
+
+
+def plan_shared_test_route(mode, cmd, cmd_info, remotes, gh_hosts, git_state=None, tests_not_there_rules=None, log_skip=True):
+    """If CMD is a safe, clean, public xspe test command and gh is configured, return
+    (argv, hosts_list, '') for `shared-test.py <SHA> --machine <M> --hosts <lan+gh> ...`; else (None, [], reason)."""
+    gh_cfg = next(iter(gh_hosts.values()), None)
+    gs = git_state if git_state is not None else (inspect_git_worktree(cmd_info.get('src')) if cmd_info.get('src') else None)
+    ok, why = check_gh_safety(mode, cmd, cmd_info, gh_cfg=gh_cfg, git_state=gs,
+                              tests_not_there_rules=tests_not_there_rules, allow_dirty=False)
+    if not ok:
+        if log_skip:
+            print('lock.py: gh skipped: %s' % why, file=sys.stderr, flush=True)
+        return None, [], why
+    hosts = list(remotes) + list(gh_hosts)
+    st_args = build_shared_test_args(cmd_info, gs, hosts)
+    if not st_args:
+        if log_skip:
+            print('lock.py: gh skipped: no test selection for shared-test.py', file=sys.stderr, flush=True)
+        return None, [], 'no test selection for shared-test.py'
+    st_py = os.environ.get('LOCK_SHARED_TEST_PY', '').strip() or SHARED_TEST_PY
+    return [sys.executable, st_py] + st_args, hosts, ''
+
+
+def _run_forwarded(cmd):
+    proc = subprocess.Popen(cmd)
+    prev = {}
+    for name in ('SIGTERM', 'SIGINT', 'SIGHUP'):
+        if (sig := getattr(signal, name, None)) is not None:
+            with contextlib.suppress(OSError, ValueError):
+                prev[sig] = signal.signal(sig, lambda s, _f: proc.send_signal(s) if proc.poll() is None else None)
+    try:
+        return proc.wait()
+    finally:
+        for sig, h in prev.items():
+            with contextlib.suppress(OSError, ValueError):
+                signal.signal(sig, h)
+
+
 def choose_optimal_host(local_row, remote_rows, cmd_info, locality_bonus=1.5):
     """Decide optimal host ('local' or a remote name) from scored rows & cmd classification.
     Returns (chosen_name, reason, all_rows)."""
@@ -1619,54 +1988,90 @@ def _build_cmd_to_remote_args(host, cmd, cmd_info=None):
     return args
 
 
-def evaluate_auto_route(cmd, use_portable, include_poco=None):
-    """Live parallel probe of local + LAN hosts (and Poco F8 for ctil) + optimal host decision.
-    Returns (chosen, reason, rows, cmd_info, elapsed_ms)."""
-    t0 = time.perf_counter()
-    info = classify_build_cmd(cmd) if cmd else {'offloadable': True, 'kind': 'probe', 'reason': 'route inspection'}
-    line = _probe_local_line(use_portable)
-
+def _load_hosts_classified():
+    """Load hosts.json via shared-test.py and return (st, hfile, ws_cfg, remotes, gh_hosts)."""
     st = _load_shared_test()
     hfile = st.default_hosts_file()
-    ws_cfg, remotes = None, {}
+    ws_cfg, remotes, gh_hosts = None, {}, {}
     if os.path.isfile(hfile):
         try:
             cfg = st.load_hosts(hfile)
             for k, v in cfg['hosts'].items():
                 if v.get('ssh'):
                     remotes[k] = v
-                elif ws_cfg is None:
+                elif v.get('github'):
+                    gh_hosts[k] = v
+                elif not v.get('adb') and ws_cfg is None:
                     ws_cfg = v
         except Exception:
             pass
+    return st, hfile, ws_cfg, remotes, gh_hosts
+
+
+def evaluate_auto_route(cmd, use_portable, include_poco=None, mode='build', for_route_cmd=False):
+    """Live parallel probe of local + LAN hosts (and Poco F8 for ctil; shared-test.py for clean public tests with gh).
+    Returns (chosen, reason, rows, cmd_info, elapsed_ms)."""
+    t0 = time.perf_counter()
+    info = classify_build_cmd(cmd) if cmd else {'offloadable': True, 'kind': 'probe', 'reason': 'route inspection'}
+    line = _probe_local_line(use_portable)
+
+    st, hfile, ws_cfg, remotes, gh_hosts = _load_hosts_classified()
 
     local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg, procs_running=procs_running_now())
-    if not info['offloadable'] or not remotes:
+    if (not info['offloadable'] and not for_route_cmd) or (not remotes and not gh_hosts):
         chosen, reason, rows = choose_optimal_host(local_row, [], info)
         return chosen, reason, rows, info, (time.perf_counter() - t0) * 1000.0
 
-    ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
-    probed = st.probe_remote_hosts_cached(remotes, ttl=ttl, timeout=3.5)
-    min_free = float(os.environ.get('LOCK_REMOTE_MIN_FREE_MB', '2048'))
-    remote_rows = [
-        score_remote_host(k, v, probed.get(k), min_free_mb=min_free, active_jobs=st.remote_active_count(k))
-        for k, v in remotes.items()
-    ]
-
-    want_poco = (info.get('kind') in ('ctil', 'probe')) if include_poco is None else include_poco
-    if want_poco:
-        poco_ent = st.probe_poco_cached(ttl=ttl)
-        if poco_ent.get('ok'):
-            remote_rows.append(score_remote_host('poco', {'cap': 8, 'speed': 1.1}, poco_ent, min_free_mb=512))
+    remote_rows = []
+    if info['offloadable'] and remotes:
+        ttl = float(os.environ.get('LOCK_PROBE_TTL', '0'))
+        probed = st.probe_remote_hosts_cached(remotes, ttl=ttl, timeout=3.5)
+        min_free = float(os.environ.get('LOCK_REMOTE_MIN_FREE_MB', '2048'))
+        remote_rows = [
+            score_remote_host(k, v, probed.get(k), min_free_mb=min_free, active_jobs=st.remote_active_count(k))
+            for k, v in remotes.items()
+        ]
+        want_poco = (info.get('kind') in ('ctil', 'probe')) if include_poco is None else include_poco
+        if want_poco:
+            poco_ent = st.probe_poco_cached(ttl=ttl)
+            if poco_ent.get('ok'):
+                remote_rows.append(score_remote_host('poco', {'cap': 8, 'speed': 1.1}, poco_ent, min_free_mb=512))
 
     chosen, reason, rows = choose_optimal_host(local_row, remote_rows, info)
+
+    # Delegate clean public test commands across LAN + gh hosts directly to shared-test.py
+    should_offload = bool(local_row.get('blocked') or local_row.get('free', 0.0) < 0.5 or chosen != 'local')
+    is_test_cmd = info.get('kind') in ('ctest', 'run-tests')
+    if gh_hosts and (for_route_cmd or (should_offload and is_test_cmd)):
+        if info.get('kind') == 'probe':
+            st_cmd, st_hosts, skip_why = None, [], ''
+        else:
+            st_cmd, st_hosts, skip_why = plan_shared_test_route(
+                mode, cmd, info, remotes, gh_hosts, log_skip=bool(for_route_cmd or should_offload))
+        for gname, gcfg in gh_hosts.items():
+            cap = int(gcfg.get('jobs', 10)) * 4
+            status = 'ready(shared-test)' if st_cmd else ('standby(shared-test)' if not skip_why else 'skipped(%s)' % skip_why)
+            rows.append({
+                'name': gname, 'os': 'github', 'ncpu': cap, 'cap': cap,
+                'load': 0.0, 'free': float(cap) if st_cmd else 0.0,
+                'speed': float(gcfg.get('speed', 1.0)), 'score': 0.0,
+                'status': status, 'selected': bool(st_cmd and should_offload),
+            })
+        if st_cmd and should_offload:
+            info['shared_test_cmd'] = st_cmd
+            for r in rows:
+                if r['name'] in st_hosts:
+                    r['selected'] = True
+            chosen = 'shared-test'
+            reason = 'hosts=%s; %s' % (','.join(st_hosts), local_row.get('line') or local_row.get('status') or reason)
+
     return chosen, reason, rows, info, (time.perf_counter() - t0) * 1000.0
 
 
 def format_route_table(chosen, reason, rows, elapsed_ms):
     lines = ['%-8s %-13s %4s %5s %6s %5s %6s  %s' % ('HOST', 'OS', 'CAP', 'LOAD', 'FREE', 'SPD', 'SCORE', 'STATUS')]
     for r in rows:
-        mark = '*' if r['name'] == chosen else ' '
+        mark = '*' if (r['name'] == chosen or r.get('selected')) else ' '
         lines.append('%s%-7s %-13s %4d %5.2f %6.2f %5.2f %6.2f  %s' % (
             mark, r['name'], str(r.get('os', '?'))[:13], r['cap'], r['load'], r['free'],
             r['speed'], r['score'], r['status']))
@@ -1976,19 +2381,15 @@ def evaluate_measure_plan(cmd, opts, use_portable):
     info = classify_measure_cmd(cmd)
     line = _probe_local_line(use_portable)
 
-    st = _load_shared_test()
-    hfile = st.default_hosts_file()
-    ws_cfg, remotes = None, {}
-    if os.path.isfile(hfile):
-        try:
-            cfg = st.load_hosts(hfile)
-            for k, v in cfg['hosts'].items():
-                if v.get('ssh'):
-                    remotes[k] = v
-                elif ws_cfg is None:
-                    ws_cfg = v
-        except Exception:
-            pass
+    st, hfile, ws_cfg, remotes, gh_hosts = _load_hosts_classified()
+    gh_names = set(gh_hosts) | {'gh'}
+    req_hosts = ([opts['host']] if opts.get('host') else []) + (
+        [h.strip() for h in opts['hosts'].split(',') if h.strip()]
+        if opts.get('hosts') and opts['hosts'] not in ('auto', 'all') else [])
+    if any(h in gh_names for h in req_hosts):
+        why = "mode 'measure' requires local/LAN hardware timing and never routes to public GitHub Actions"
+        print('lock.py: gh skipped: %s' % why, file=sys.stderr, flush=True)
+        raise Refused('gh refused: %s' % why)
 
     local_row = score_local_host(line, ncpu(), loadavg_1m(), ws_cfg, procs_running=procs_running_now())
     need_probe = bool(
@@ -2327,7 +2728,7 @@ def main(argv=None):
 
         # 2. Live host-scoring inspection (`lock.py route [CMD...]`) & measurement planner (`lock.py measure-plan`)
         if mode == 'route':
-            chosen, reason, rows, _, ms = evaluate_auto_route(tail, portable)
+            chosen, reason, rows, _, ms = evaluate_auto_route(tail, portable, for_route_cmd=True)
             print(format_route_table(chosen, reason, rows, ms))
             return 0
         if mode == 'measure-plan':
@@ -2337,6 +2738,14 @@ def main(argv=None):
         if mode == 'measure':
             mopts, mcmd = parse_measure_args(tail, global_target_host=target_host)
             return execute_measure(mcmd, mopts, portable)
+
+        # 2b. Strictly refuse --host gh / --remote=gh on GPU/device/play modes
+        if mode in GH_FORBIDDEN_MODES and target_host and target_host not in ('local', 'auto'):
+            _, _, _, _, gh_hosts = _load_hosts_classified()
+            if target_host in gh_hosts or target_host == 'gh':
+                why = "mode '%s' requires local hardware/timing and never routes to public GitHub Actions" % mode
+                print('lock.py: gh skipped: %s' % why, file=sys.stderr, flush=True)
+                raise Refused('gh refused: %s' % why)
 
         # 3. `play` convenience alias -> `gpu` with watched-game label prefix
         if mode == 'play':
@@ -2354,23 +2763,43 @@ def main(argv=None):
             if tail[0].startswith('-'):
                 raise Refused("build '%s': no option goes after the mode, the command comes first" % tail[0])
             if target_host and target_host != 'local':
-                st = _load_shared_test()
+                st, _, _, _, gh_hosts = _load_hosts_classified()
+                if target_host in gh_hosts:
+                    info = classify_build_cmd(tail)
+                    gs = inspect_git_worktree(info.get('src')) if info.get('src') else None
+                    ok, why = check_gh_safety(mode, tail, info, gh_cfg=gh_hosts[target_host], git_state=gs, allow_dirty=True)
+                    if not ok:
+                        print('lock.py: gh skipped: %s' % why, file=sys.stderr, flush=True)
+                        raise Refused('gh refused: %s' % why)
+                    _, dcmd, derr = build_explicit_gh_cmd(target_host, gh_hosts[target_host], info, gs)
+                    if derr:
+                        print('lock.py: gh skipped: %s' % derr, file=sys.stderr, flush=True)
+                        raise Refused('gh refused: %s' % derr)
+                    return _run_forwarded(dcmd)
                 return st.main(_build_cmd_to_remote_args(target_host, tail))
             if target_host is None:
-                # Default smart auto-placement & automatic LAN spillover (unless --local / LOCK_LOCAL=1)
-                chosen, reason, rows, info, ms = evaluate_auto_route(tail, portable)
+                # Default smart auto-placement & automatic LAN/shared-test spillover (unless --local / LOCK_LOCAL=1)
+                chosen, reason, rows, info, ms = evaluate_auto_route(tail, portable, mode=mode)
                 if chosen != 'local':
                     print('lock.py: auto-routing %s to %s (%s; %.0f ms)' % (
                         info.get('kind', 'build'), chosen, reason, ms), file=sys.stderr, flush=True)
-                    rscore = next((r['score'] for r in rows if r['name'] == chosen), 0.0)
-                    rargs = _build_cmd_to_remote_args(chosen, tail, cmd_info=info)
-                    rc = run_remote_with_pullback(chosen, rargs, rscore, portable)
-                    if rc is not None:
-                        if rc in (3, 127, 255):
-                            print('lock.py: remote %s failed with infrastructure exit %d; falling back to local' % (
-                                chosen, rc), file=sys.stderr, flush=True)
+                    if chosen == 'shared-test' and info.get('shared_test_cmd'):
+                        rc = _run_forwarded(info['shared_test_cmd'])
+                        if rc in (4, 127, 255):
+                            print('lock.py: shared-test failed with exit %d; falling back to local' % rc,
+                                  file=sys.stderr, flush=True)
                         else:
                             return rc
+                    else:
+                        rscore = next((r['score'] for r in rows if r['name'] == chosen), 0.0)
+                        rargs = _build_cmd_to_remote_args(chosen, tail, cmd_info=info)
+                        rc = run_remote_with_pullback(chosen, rargs, rscore, portable)
+                        if rc is not None:
+                            if rc in (3, 127, 255):
+                                print('lock.py: remote %s failed with infrastructure exit %d; falling back to local' % (
+                                    chosen, rc), file=sys.stderr, flush=True)
+                            else:
+                                return rc
                     # Pulled back or infrastructure fallback: fall through to local lock execution!
                 elif rows and rows[0].get('blocked') and not info.get('offloadable'):
                     print('lock.py: local busy, staying local (%s)' % reason, file=sys.stderr, flush=True)

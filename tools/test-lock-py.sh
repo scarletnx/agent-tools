@@ -601,4 +601,295 @@ out=$(PATH="$T/spill-bin:$PATH" CLAUDE_LOCK_DIR="$T/spill-locks" LOCK_ENGINE=pyt
 check "lock.py measure --hosts local,farbox fans out across multiple systems and aggregates JSON" \
     '[ $rc = 0 ] && python3 -c "import json,sys; d=json.loads(sys.argv[1]); rs={r[\"host\"]:r for r in d[\"results\"]}; assert set(rs)=={\"local\",\"farbox\"} and rs[\"local\"][\"runs\"]==2 and rs[\"farbox\"][\"runs\"]==2 and rs[\"local\"][\"rc\"]==0 and rs[\"farbox\"][\"rc\"]==0" "$out"'
 
+# 17. Automatic GitHub Actions (gh) routing via shared-test.py (clean public commits only),
+#     explicit `--host gh` far_gh, 1-line skip notices, and strict safety refusals.
+mkdir -p "$T/gh-origin.git" "$T/gh-work" "$T/gh-bld" "$T/gh-locks" "$T/gh-bin"
+git init -q --bare "$T/gh-origin.git"
+git init -q "$T/gh-work"
+git -C "$T/gh-work" config user.name test
+git -C "$T/gh-work" config user.email test@example.invalid
+git -C "$T/gh-work" config commit.gpgsign false
+mkdir -p "$T/gh-work/tools/ci" "$T/gh-work/src/core"
+printf '#!/usr/bin/env python3\n' > "$T/gh-work/tools/ci/run-tests.py"
+printf '(defun sample () 1)\n' > "$T/gh-work/src/core/sample.lisp"
+git -C "$T/gh-work" add -A
+git -C "$T/gh-work" commit -q -m "initial"
+git -C "$T/gh-work" remote add origin "$T/gh-origin.git"
+git -C "$T/gh-work" push -q -u origin HEAD:main
+git -C "$T/gh-work" fetch -q origin
+GH_PUB_SHA=$(git -C "$T/gh-work" rev-parse HEAD)
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\n' "$T/gh-work" > "$T/gh-bld/CMakeCache.txt"
+
+cat > "$T/gh-not-there.txt" <<'EOS'
+# tests requiring physical GPU card, audio hardware, or console kit
+.*_gpu_card.* needs a physical GPU card
+.*_audio_hw.* needs audio hardware
+kit_.* needs full console kit
+EOS
+
+cat > "$T/gh-bin/fake-shared-test.py" <<EOS
+#!/usr/bin/env python3
+import os, sys
+if os.path.exists("$T/gh-st-exit4"):
+    print("SHARED_TEST_NOTHING_RAN", *sys.argv[1:])
+    sys.exit(4)
+print("SHARED_TEST_DISPATCHED", *sys.argv[1:])
+EOS
+chmod +x "$T/gh-bin/fake-shared-test.py"
+
+cat > "$T/gh-bin/far.sh" <<'EOS'
+#!/bin/sh
+echo "FAR_GH_DISPATCHED $*"
+exit 0
+EOS
+chmod +x "$T/gh-bin/far.sh"
+
+cat > "$T/gh-bin/far_gh.py" <<'EOS'
+#!/usr/bin/env python3
+import sys
+print("FAR_GH_PY", *sys.argv[1:])
+EOS
+chmod +x "$T/gh-bin/far_gh.py"
+
+cat > "$T/gh-hosts.json" <<EOS
+{"archive": "$T/gh-arch",
+ "hosts": {
+   "ws": {"repo": "$T/gh-work", "src": "$T/gh-work", "build": "$T/gh-bld", "cap": 4, "speed": 1.0, "gpu": true},
+   "boxa": {"ssh": "boxa", "repo": "/tmp/a/repo", "src": "/tmp/a/src", "build": "/tmp/a/build", "cap": 8, "speed": 1.0},
+   "boxb": {"ssh": "boxb", "repo": "/tmp/b/repo", "src": "/tmp/b/src", "build": "/tmp/b/build", "cap": 4, "speed": 0.5},
+   "gh": {"github": "owner/xspe-ci", "build": "$T/gh-results", "jobs": 10, "speed": 1.0, "min_work": 60}
+ }}
+EOS
+
+out=$(python3 -I - "$TOOLS/lock.py" "$T" "$GH_PUB_SHA" <<'PY' 2>&1
+import importlib.util, io, os, subprocess, sys
+from contextlib import redirect_stderr
+
+spec = importlib.util.spec_from_file_location('lk', sys.argv[1])
+lk = importlib.util.module_from_spec(spec); spec.loader.exec_module(lk)
+tmp, pub_sha = sys.argv[2], sys.argv[3]
+src, bld = os.path.join(tmp, 'gh-work'), os.path.join(tmp, 'gh-bld')
+far_sh, far_py = os.path.join(tmp, 'gh-bin', 'far.sh'), os.path.join(tmp, 'gh-bin', 'far_gh.py')
+rules = lk.load_gh_tests_not_there(gh_cfg={'tests_not_there': os.path.join(tmp, 'gh-not-there.txt')})
+remotes = {'boxa': {'ssh': 'boxa'}, 'boxb': {'ssh': 'boxb'}}
+gh_hosts = {'gh': {'github': 'owner/xspe-ci', 'jobs': 10, 'speed': 1.0}}
+bad = []
+
+def ok(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond:
+        bad.append(name)
+
+# (a) Clean public commit: ctest -R and run-tests.py delegate to shared-test.py with hosts from hosts.json
+gs_clean = lk.inspect_git_worktree(src)
+ok('inspect_git_worktree detects clean public commit without network',
+   gs_clean['ok'] and gs_clean['sha'] == pub_sha and not gs_clean['dirty'] and gs_clean['public'])
+
+c_ctest = lk.classify_build_cmd(['ctest', '--test-dir', bld, '-R', '^ctil_value$'], cwd=tmp)
+c_rt_re = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', bld, '-R', '^cell_spu$'], cwd=src)
+c_rt_nm = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', bld, 'test_a', 'test_b'], cwd=src)
+c_rt_rg = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', bld, 'origin/main..HEAD'], cwd=src)
+
+cmd1, h1, w1 = lk.plan_shared_test_route('build', ['ctest', '--test-dir', bld, '-R', '^ctil_value$'], c_ctest, remotes, gh_hosts, git_state=gs_clean, tests_not_there_rules=rules)
+cmd2, h2, w2 = lk.plan_shared_test_route('build', ['python3', 'tools/ci/run-tests.py', '--build', bld, '-R', '^cell_spu$'], c_rt_re, remotes, gh_hosts, git_state=gs_clean, tests_not_there_rules=rules)
+cmd3, h3, w3 = lk.plan_shared_test_route('build', ['python3', 'tools/ci/run-tests.py', '--build', bld, 'test_a', 'test_b'], c_rt_nm, remotes, gh_hosts, git_state=gs_clean, tests_not_there_rules=rules)
+cmd4, h4, w4 = lk.plan_shared_test_route('build', ['python3', 'tools/ci/run-tests.py', '--build', bld, 'origin/main..HEAD'], c_rt_rg, remotes, gh_hosts, git_state=gs_clean, tests_not_there_rules=rules)
+ok('clean public ctest -R -> shared-test.py SHA --machine ps3 --hosts boxa,boxb,gh -R',
+   not w1 and h1 == ['boxa', 'boxb', 'gh'] and cmd1[1].endswith('shared-test.py')
+   and cmd1[2:] == [pub_sha, '--machine', 'ps3', '--hosts', 'boxa,boxb,gh', '-R', '^ctil_value$'])
+ok('clean public run-tests.py (-R, names, --range) -> shared-test.py with hosts from hosts.json',
+   not w2 and cmd2[2:] == [pub_sha, '--machine', 'ps3', '--hosts', 'boxa,boxb,gh', '-R', '^cell_spu$']
+   and not w3 and cmd3[2:] == [pub_sha, '--machine', 'ps3', '--hosts', 'boxa,boxb,gh', 'test_a', 'test_b']
+   and not w4 and cmd4[2:] == [pub_sha, '--machine', 'ps3', '--hosts', 'boxa,boxb,gh', '--range', 'origin/main..HEAD'])
+
+# (b) Dirty tree & unpushed commit: auto-route refuses with 1-line "commit and push to use GitHub"; explicit --host gh keeps far_gh
+sample_p = os.path.join(src, 'src', 'core', 'sample.lisp')
+orig_sample = open(sample_p).read()
+open(sample_p, 'w').write(orig_sample + '; dirty edit\n')
+try:
+    gs_dirty = lk.inspect_git_worktree(src)
+    buf = io.StringIO()
+    with redirect_stderr(buf):
+        d_cmd, _, d_why = lk.plan_shared_test_route('build', ['ctest', '--test-dir', bld, '-R', '^ctil_value$'],
+                                                    c_ctest, remotes, gh_hosts, git_state=gs_dirty, tests_not_there_rules=rules)
+    ok('auto-route refuses dirty tree with 1-line commit-and-push notice (never far_gh)',
+       gs_dirty['dirty'] and d_cmd is None and 'dirty: commit and push to use GitHub' in d_why
+       and 'gh skipped: dirty: commit and push to use GitHub' in buf.getvalue())
+
+    md1, ec1, ee1 = lk.build_explicit_gh_cmd('gh', gh_hosts['gh'], c_ctest, gs_dirty, far_gh_path=far_sh)
+    md2, ec2, ee2 = lk.build_explicit_gh_cmd('gh', gh_hosts['gh'], c_ctest, gs_dirty, far_gh_path=far_py)
+    ok('explicit --host gh on dirty tree keeps far_gh (far.sh and far_gh.py)',
+       ee1 is None and md1 == 'far_gh' and ec1 == [far_sh, '--host', 'gh', '-C', src, '--repo', 'owner/xspe-ci', '--tests', '^ctil_value$', '--machine', 'ps3']
+       and ee2 is None and md2 == 'far_gh' and ec2[1:] == [far_py, '-C', src, '--repo', 'owner/xspe-ci', '--tests', '^ctil_value$', '--machine', 'ps3'])
+finally:
+    open(sample_p, 'w').write(orig_sample)
+
+gs_unp = {'ok': True, 'sha': pub_sha, 'dirty': False, 'public': False, 'err': ''}
+buf = io.StringIO()
+with redirect_stderr(buf):
+    u_cmd, _, u_why = lk.plan_shared_test_route('build', ['ctest', '--test-dir', bld, '-R', '^ctil_value$'],
+                                                c_ctest, remotes, gh_hosts, git_state=gs_unp, tests_not_there_rules=rules)
+ok('auto-route refuses unpushed commit with 1-line commit-and-push notice',
+   u_cmd is None and 'unpushed: commit and push to use GitHub' in u_why
+   and 'gh skipped: unpushed: commit and push to use GitHub' in buf.getvalue())
+
+# (c) Strict safety refusals: forbidden modes, private/dump/key/firmware/XDG_DATA_HOME, tests-not-there
+for fmode in ('gpu', 'gpu-shared', 'gpu-measure', 'device', 'device-shared', 'measure', 'measure-plan', 'play'):
+    allowed, why = lk.check_gh_safety(fmode, ['ctest', '--test-dir', bld, '-R', '^ctil_value$'], c_ctest, gh_hosts['gh'], git_state=gs_clean, tests_not_there_rules=rules)
+    ok('safety refuses mode %s' % fmode, not allowed and fmode in why)
+
+for label, rcmd, rinfo in (
+    ('~/Arquivo path', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '~/Arquivo/dump.iso'], c_ctest),
+    ('XDG_DATA_HOME env', ['ctest', '--test-dir', bld, '-R', '^ctil_value$'], dict(c_ctest, extra_env={'XDG_DATA_HOME': '/var/data'})),
+    ('.nsp image', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/title.nsp'], c_ctest),
+    ('.xci image', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/cart.xci'], c_ctest),
+    ('.pkg image', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/update.pkg'], c_ctest),
+    ('.rvz image', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/disc.rvz'], c_ctest),
+    ('.chd image', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/disc.chd'], c_ctest),
+    ('external .bin', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/bios.bin'], c_ctest),
+    ('external .elf', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/boot.elf'], c_ctest),
+    ('external .self', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/eboot.self'], c_ctest),
+    ('firmware PUP', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/firmware/PS3UPDAT.PUP'], c_ctest),
+    ('prod.keys', ['ctest', '--test-dir', bld, '-R', '^ctil_value$', '/data/prod.keys'], c_ctest),
+):
+    allowed, why = lk.check_gh_safety('build', rcmd, rinfo, gh_hosts['gh'], git_state=gs_clean, tests_not_there_rules=rules)
+    ok('safety refuses %s' % label, not allowed and bool(why))
+
+c_tnt_rt = lk.classify_build_cmd(['python3', 'tools/ci/run-tests.py', '--build', bld, 'ps3_gpu_card_smoke'], cwd=src)
+c_tnt_ct = lk.classify_build_cmd(['ctest', '--test-dir', bld, '-R', '^kit_ps3_smoke$'], cwd=tmp)
+ok_t1, why_t1 = lk.check_gh_safety('build', ['python3', 'tools/ci/run-tests.py', '--build', bld, 'ps3_gpu_card_smoke'], c_tnt_rt, gh_hosts['gh'], git_state=gs_clean, tests_not_there_rules=rules)
+ok_t2, why_t2 = lk.check_gh_safety('build', ['ctest', '--test-dir', bld, '-R', '^kit_ps3_smoke$'], c_tnt_ct, gh_hosts['gh'], git_state=gs_clean, tests_not_there_rules=rules)
+ok('safety refuses tests-not-there (GPU card & kit tests)',
+   not ok_t1 and 'tests-not-there' in why_t1 and 'GPU card' in why_t1
+   and not ok_t2 and 'tests-not-there' in why_t2 and 'console kit' in why_t2)
+
+sys.exit(1 if bad else 0)
+PY
+)
+echo "$out"
+grep -q "^FAIL " <<<"$out" && fail=1
+
+# (d) End-to-end CLI tests: clean public -> shared-test.py --hosts boxa,boxb,gh, dirty/unpushed -> skipped + stays local,
+#     explicit --host gh -> far_gh on dirty tree, exit-4 fallback to local, and strict CLI refusals.
+cat > "$T/gh-bin/ssh" <<'EOS'
+#!/bin/sh
+exit 255
+EOS
+chmod +x "$T/gh-bin/ssh"
+cat > "$T/gh-bin/ctest" <<'EOS'
+#!/bin/sh
+echo "LOCAL_CTEST_RAN"
+exit 0
+EOS
+chmod +x "$T/gh-bin/ctest"
+
+CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_MEASURE_REQUEUE_AFTER=0 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/gh-m.on'; until [ -e '$T/gh-m.go' ]; do sleep 0.05; done" & ghm=$!
+wait_for "[ -e '$T/gh-m.on' ]"
+
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "CLI route delegates clean public ctest -R to shared-test (hosts=boxa,boxb,gh)" \
+    '[ $rc = 0 ] && has "decision: shared-test" "$out" && has "hosts=boxa,boxb,gh" "$out"'
+
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_SHARED_TEST_PY="$T/gh-bin/fake-shared-test.py" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" build ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "CLI build routes clean public ctest -R to shared-test.py SHA --machine ps3 --hosts boxa,boxb,gh -R" \
+    '[ $rc = 0 ] && has "SHARED_TEST_DISPATCHED $GH_PUB_SHA --machine ps3 --hosts boxa,boxb,gh -R ^ctil_value$" "$out"'
+
+out=$(cd "$T/gh-work" && PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_SHARED_TEST_PY="$T/gh-bin/fake-shared-test.py" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" build python3 tools/ci/run-tests.py --build "$T/gh-bld" test_a test_b 2>&1); rc=$?
+check "CLI build routes clean public run-tests.py to shared-test.py SHA --machine ps3 --hosts boxa,boxb,gh test_a test_b" \
+    '[ $rc = 0 ] && has "SHARED_TEST_DISPATCHED $GH_PUB_SHA --machine ps3 --hosts boxa,boxb,gh test_a test_b" "$out"'
+
+# Dirty worktree: auto-route refuses gh with 1-line notice and stays local (NEVER calls far_gh); explicit --host gh calls far_gh
+printf '; dirty edit\n' >> "$T/gh-work/src/core/sample.lisp"
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_FAR_GH="$T/gh-bin/far.sh" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "CLI route on dirty tree logs commit-and-push notice and stays local (no far_gh)" \
+    '[ $rc = 0 ] && has "gh skipped: dirty: commit and push to use GitHub" "$out" && has "decision: local" "$out" && ! has "FAR_GH_DISPATCHED" "$out"'
+
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_FAR_GH="$T/gh-bin/far.sh" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" --host gh build ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "CLI explicit --host gh on dirty tree dispatches via far_gh" \
+    '[ $rc = 0 ] && has "FAR_GH_DISPATCHED --host gh -C" "$out"'
+
+# Unpushed commit: auto-route refuses gh with 1-line notice and stays local (no far_gh)
+git -C "$T/gh-work" commit -q -am "unpushed local commit"
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_FAR_GH="$T/gh-bin/far.sh" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+check "CLI route on unpushed commit logs commit-and-push notice and stays local (no far_gh)" \
+    '[ $rc = 0 ] && has "gh skipped: unpushed: commit and push to use GitHub" "$out" && has "decision: local" "$out"'
+git -C "$T/gh-work" reset -q --hard "$GH_PUB_SHA"
+
+# shared-test exit 4 (nothing ran on any host / @@LATER) falls back cleanly to local ctest
+touch "$T/gh-m.go"; wait "$ghm"
+touch "$T/gh-st-exit4"
+CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_MEASURE_REQUEUE_AFTER=0 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/gh-m2.on'; sleep 0.6" & ghm2=$!
+wait_for "[ -e '$T/gh-m2.on' ]"
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_SHARED_TEST_PY="$T/gh-bin/fake-shared-test.py" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" build ctest --test-dir "$T/gh-bld" -R '^ctil_value$' 2>&1); rc=$?
+wait "$ghm2" 2>/dev/null || true
+rm -f "$T/gh-st-exit4"
+check "CLI build falls back cleanly to local ctest when shared-test exits 4" \
+    '[ $rc = 0 ] && has "SHARED_TEST_NOTHING_RAN" "$out" && has "falling back to local" "$out" && has "LOCAL_CTEST_RAN" "$out"'
+
+# Strict CLI refusals: gpu, measure, private path, tests-not-there
+out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 SHARED_TEST_HOSTS="$T/gh-hosts.json" \
+    python3 "$TOOLS/lock.py" --host gh gpu true 2>&1); rc=$?
+check "CLI --host gh gpu refused with exit 2 and gh skipped reason" '[ $rc = 2 ] && has "gh skipped:" "$out" && has "gpu" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 SHARED_TEST_HOSTS="$T/gh-hosts.json" \
+    python3 "$TOOLS/lock.py" measure --host gh true 2>&1); rc=$?
+check "CLI measure --host gh refused with exit 2 and gh skipped reason" '[ $rc = 2 ] && has "gh skipped:" "$out" && has "measure" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 SHARED_TEST_HOSTS="$T/gh-hosts.json" \
+    LOCK_FAR_GH="$T/gh-bin/far.sh" \
+    python3 "$TOOLS/lock.py" --host gh build ctest --test-dir "$T/gh-bld" -R '^ctil_value$' ~/Arquivo/dump.iso 2>&1); rc=$?
+check "CLI --host gh build with ~/Arquivo/dump.iso refused with exit 2" '[ $rc = 2 ] && has "gh skipped:" "$out"'
+
+out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 SHARED_TEST_HOSTS="$T/gh-hosts.json" \
+    LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" --host gh build ctest --test-dir "$T/gh-bld" -R '^kit_ps3_smoke$' 2>&1); rc=$?
+check "CLI --host gh build with tests-not-there match refused with exit 2" '[ $rc = 2 ] && has "gh skipped: tests-not-there:" "$out"'
+
+# (e) Non-default CMakeCache build options (XSPE_MODE, XSPE_GPU, XSPE_GPUS, XSPE_PLATFORM, XSPE_HOST, XSPE_INTERP)
+#     stay local and report the differing variable instead of running on shared-test's default tree.
+for spec in \
+    "XSPE_MODE:STRING=lle|XSPE_MODE=lle" \
+    "XSPE_GPU:STRING=rsx|XSPE_GPU=rsx" \
+    "XSPE_GPUS:STRING=sw|XSPE_GPUS=sw" \
+    "XSPE_PLATFORM:STRING=lv2|XSPE_PLATFORM=lv2" \
+    "XSPE_HOST:STRING=ppc|XSPE_HOST=ppc" \
+    "XSPE_INTERP:BOOL=ON|XSPE_INTERP=ON"; do
+    line="${spec%|*}"
+    want="${spec#*|}"
+    nb="$T/gh-bld-${want%%=*}"
+    mkdir -p "$nb"
+    printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\n%s\n' "$T/gh-work" "$line" > "$nb/CMakeCache.txt"
+    out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+        SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+        python3 "$TOOLS/lock.py" route ctest --test-dir "$nb" -R '^ctil_value$' 2>&1); rc=$?
+    check "non-default $want stays local and reports variable" \
+        '[ $rc = 0 ] && has "decision: local" "$out" && has "$want" "$out"'
+done
+
+# Default CMakeCache values (matching what shared-test configures) still route cleanly
+mkdir -p "$T/gh-bld-def"
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\nXSPE_MODE:STRING=hle\nXSPE_GPU:STRING=auto\nXSPE_GPUS:STRING=auto\nXSPE_PLATFORM:STRING=unix\nXSPE_INTERP:BOOL=OFF\n' \
+    "$T/gh-work" > "$T/gh-bld-def/CMakeCache.txt"
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld-def" -R '^ctil_value$' 2>&1); rc=$?
+check "default XSPE_MODE/GPU/PLATFORM/INTERP in CMakeCache still auto-routes" \
+    '[ $rc = 0 ] && has "decision: shared-test" "$out"'
+
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
