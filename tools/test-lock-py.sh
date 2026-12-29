@@ -861,4 +861,35 @@ out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLO
     python3 "$TOOLS/lock.py" --host gh build ctest --test-dir "$T/gh-bld" -R '^kit_ps3_smoke$' 2>&1); rc=$?
 check "CLI --host gh build with tests-not-there match refused with exit 2" '[ $rc = 2 ] && has "gh skipped: tests-not-there:" "$out"'
 
+# (e) Non-default CMakeCache build options (XSPE_MODE, XSPE_GPU, XSPE_GPUS, XSPE_PLATFORM, XSPE_HOST, XSPE_INTERP)
+#     stay local and report the differing variable instead of running on shared-test's default tree.
+for spec in \
+    "XSPE_MODE:STRING=lle|XSPE_MODE=lle" \
+    "XSPE_GPU:STRING=rsx|XSPE_GPU=rsx" \
+    "XSPE_GPUS:STRING=sw|XSPE_GPUS=sw" \
+    "XSPE_PLATFORM:STRING=lv2|XSPE_PLATFORM=lv2" \
+    "XSPE_HOST:STRING=ppc|XSPE_HOST=ppc" \
+    "XSPE_INTERP:BOOL=ON|XSPE_INTERP=ON"; do
+    line="${spec%|*}"
+    want="${spec#*|}"
+    nb="$T/gh-bld-${want%%=*}"
+    mkdir -p "$nb"
+    printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\n%s\n' "$T/gh-work" "$line" > "$nb/CMakeCache.txt"
+    out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+        SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+        python3 "$TOOLS/lock.py" route ctest --test-dir "$nb" -R '^ctil_value$' 2>&1); rc=$?
+    check "non-default $want stays local and reports variable" \
+        '[ $rc = 0 ] && has "decision: local" "$out" && has "$want" "$out"'
+done
+
+# Default CMakeCache values (matching what shared-test configures) still route cleanly
+mkdir -p "$T/gh-bld-def"
+printf 'CMAKE_HOME_DIRECTORY:INTERNAL=%s\nXSPE_MACHINE:STRING=ps3\nXSPE_MODE:STRING=hle\nXSPE_GPU:STRING=auto\nXSPE_GPUS:STRING=auto\nXSPE_PLATFORM:STRING=unix\nXSPE_INTERP:BOOL=OFF\n' \
+    "$T/gh-work" > "$T/gh-bld-def/CMakeCache.txt"
+out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
+    SHARED_TEST_HOSTS="$T/gh-hosts.json" LOCK_GH_TESTS_NOT_THERE="$T/gh-not-there.txt" \
+    python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld-def" -R '^ctil_value$' 2>&1); rc=$?
+check "default XSPE_MODE/GPU/PLATFORM/INTERP in CMakeCache still auto-routes" \
+    '[ $rc = 0 ] && has "decision: shared-test" "$out"'
+
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }

@@ -1017,12 +1017,50 @@ def find_xspe_root(start_path):
         cur = parent
 
 
-def read_cmake_cache(build_dir):
-    """Extract (src_dir, machine) from BUILD_DIR/CMakeCache.txt, or (None, None)."""
+def _default_cpu_host():
+    """Return the native xspe XSPE_HOST ISA for this machine, matching cmake/hostos.cmake."""
+    m = platform.machine().lower()
+    if m in ('x86_64', 'amd64'):
+        return 'x86'
+    if m in ('aarch64', 'arm64'):
+        return 'a64'
+    if m.startswith('riscv64'):
+        return 'rv64'
+    if m.startswith(('ppc64', 'powerpc64')):
+        return 'ppc'
+    if m in ('i386', 'i486', 'i586', 'i686'):
+        return 'i386'
+    return ''
+
+
+def _default_machine_mode(src, machine):
+    """Read the default XSPE_MODE (first entry of XSPE_MACHINE_MODES) from machine.cmake, or 'hle'."""
+    if src and machine:
+        mc = os.path.join(src, 'src', 'sys', machine, 'machine.cmake')
+        if os.path.isfile(mc):
+            try:
+                txt = open(mc, encoding='utf-8', errors='replace').read()
+                m = re.search(r'set\(\s*XSPE_MACHINE_MODES\s+([^)]+)\)', txt)
+                if m:
+                    toks = [t for t in m.group(1).strip().split() if t and not t.startswith('#')]
+                    if toks:
+                        return toks[0]
+            except OSError:
+                pass
+    return 'hle'
+
+
+_CMAKE_CACHE_GUARD_KEYS = frozenset((
+    'XSPE_MODE', 'XSPE_GPU', 'XSPE_GPUS', 'XSPE_PLATFORM', 'XSPE_HOST', 'XSPE_INTERP',
+))
+
+
+def read_cmake_cache_vars(build_dir):
+    """Extract (src_dir, machine, cache_vars) from BUILD_DIR/CMakeCache.txt, or (None, None, {})."""
     cache = os.path.join(os.path.abspath(build_dir), 'CMakeCache.txt')
     if not os.path.isfile(cache):
-        return None, None
-    src, machine = None, 'ps3'
+        return None, None, {}
+    src, machine, cvars = None, 'ps3', {}
     try:
         for line in open(cache, encoding='utf-8', errors='replace'):
             if line.startswith('CMAKE_HOME_DIRECTORY:'):
@@ -1031,9 +1069,46 @@ def read_cmake_cache(build_dir):
                 val = line.split('=', 1)[1].strip()
                 if val:
                     machine = val
+            elif ':' in line and '=' in line and line.startswith('XSPE_'):
+                key = line.split(':', 1)[0]
+                if key in _CMAKE_CACHE_GUARD_KEYS:
+                    cvars[key] = line.split('=', 1)[1].strip()
     except OSError:
-        return None, None
+        return None, None, {}
+    return src, machine, cvars
+
+
+def read_cmake_cache(build_dir):
+    """Extract (src_dir, machine) from BUILD_DIR/CMakeCache.txt, or (None, None)."""
+    src, machine, _ = read_cmake_cache_vars(build_dir)
     return src, machine
+
+
+def _cmake_cache_nondefault_reason(src, machine, cvars):
+    """Return a local-only reason if BUILD_DIR's CMakeCache differs from what shared-test configures, else None."""
+    if not cvars:
+        return None
+    mode = cvars.get('XSPE_MODE', '')
+    if mode:
+        def_mode = _default_machine_mode(src, machine)
+        if mode != def_mode:
+            return 'CMakeCache.txt sets XSPE_MODE=%s (shared-test configures %s)' % (mode, def_mode)
+    for key in ('XSPE_GPU', 'XSPE_GPUS'):
+        val = cvars.get(key, '')
+        if val and val != 'auto':
+            return 'CMakeCache.txt sets %s=%s (shared-test configures auto)' % (key, val)
+    plat = cvars.get('XSPE_PLATFORM', '')
+    if plat and plat != 'unix':
+        return 'CMakeCache.txt sets XSPE_PLATFORM=%s (shared-test configures unix)' % plat
+    host = cvars.get('XSPE_HOST', '')
+    if host and host != 'auto':
+        def_host = _default_cpu_host()
+        if def_host and host != def_host:
+            return 'CMakeCache.txt sets XSPE_HOST=%s (shared-test configures %s)' % (host, def_host)
+    interp = cvars.get('XSPE_INTERP', '')
+    if interp and _is_truthy(interp):
+        return 'CMakeCache.txt sets XSPE_INTERP=%s (shared-test configures default)' % interp
+    return None
 
 
 LOCAL_ONLY_TOOLS = frozenset((
@@ -1227,8 +1302,12 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
             bdir = cwd
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = 'ctest references local path (%s)' % ext
@@ -1279,8 +1358,12 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
             i += 1
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = 'run-tests.py references local path (%s)' % ext
@@ -1324,8 +1407,12 @@ def classify_build_cmd(cmd, cwd=None, _extra_env=None):
             bdir = cwd
         if bdir:
             babs = os.path.abspath(os.path.join(cwd, bdir))
-            src, mach = read_cmake_cache(babs)
+            src, mach, cvars = read_cmake_cache_vars(babs)
             if src and is_xspe_tree(src):
+                cfg_err = _cmake_cache_nondefault_reason(src, mach, cvars)
+                if cfg_err:
+                    base['reason'] = cfg_err
+                    return base
                 ext = _has_external_local_path(cmd[1:], [src, babs])
                 if ext:
                     base['reason'] = '%s references local path (%s)' % (exe, ext)
