@@ -2341,7 +2341,7 @@ case_stage() { # LOCK_STAGE=final (DraVee, 2026-12-08): the last check before Re
     check "stage: the final check printed nothing of it" "[ ! -s '$T/fc.err' ]"
 }
 
-case_age() { # LOCK_AGE_STEP (minutes, 45 unset, 0 off): a waiting request rises one level per step waited, to high at
+case_age() { # LOCK_AGE_STEP (minutes, 10 unset, 0 off): a waiting request rises one level per step waited, to high at
     # most, tagged "(aged from LEVEL)", so a low build that waited goes before a medium one that asked later; once its
     # command runs it is at its own level again, its why mark gone; a value that is no number of minutes is refused
     local out rc p
@@ -2698,6 +2698,26 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
     wait "$agpid"; ag_rc=$?
     check "measure_requeue: aged medium holder does not jump ahead of medium measure (mrc=$mag_rc, brc=$ag_rc)" \
         "[ $mag_rc = 0 ] && [ $ag_rc = 0 ] && [ -e '$T/ag.run2' ] && before m_age.done ag.run2"
+
+    # (g) Measurements one behind the other, each asked before the last one ends: a build of their level that has waited past
+    #     LOCK_AGE_STEP goes before the next one, and that one does not take its turn back
+    LOAD_MAX=1000 LOCK_LABEL="first-meas" lk measure sh -c "$(hold_until fm)" > /dev/null 2>&1 & local fmpid=$!
+    wait_for "[ -e '$T/fm' ]"
+    LOCK_AGE_STEP=0.02 LOCK_LABEL="patient-build" lk build sh -c "
+        echo run >> '$T/pb.runs'; $(hold_until pb)" > "$T/pb.out" 2>&1 & local pbpid=$!
+    wait_for "is_state 'patient-build' yields || [ \"\$(cat '$T/prio/'\$(pid_of 'patient-build') 2> /dev/null)\" = high ]"
+    wait_for "[ \"\$(cat '$T/prio/'\$(pid_of 'patient-build') 2> /dev/null)\" = high ]"
+    LOAD_MAX=1000 LOCK_LABEL="next-meas" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lk measure sh -c "$(stamp nm)" > "$T/nm.out" 2>&1 & local nmpid=$!
+    wait_for "is_state 'next-meas' asks || is_state 'next-meas' yields"
+    go fm
+    wait_for "[ -e '$T/pb' ]"; rc=$?
+    check "measure_requeue: a build that waited past LOCK_AGE_STEP goes before the next measurement of its level" "[ $rc = 0 ] && [ ! -e '$T/nm' ]"
+    sleep 2.5
+    check "measure_requeue: ... and that measurement does not send it back" \
+        "[ ! -e '$T/nm' ] && [ \"\$(wc -l < '$T/pb.runs')\" = 1 ] && ! grep -q 'requeuing shared holder' '$T/nm.out'"
+    go pb; wait "$fmpid" "$pbpid" "$nmpid"
+    check "measure_requeue: ... it runs once the build has ended" "before pb.end nm"
 
     # (f) Regression: high-priority shared holder preempted by high measure (and aged low holder by medium measure)
     #     always waits until the measure finishes before restarting (no priority inversion or mutual yield)
