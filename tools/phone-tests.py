@@ -51,6 +51,7 @@ MEM_START = 700        # MiB over MEM_FLOOR that a test waits for before it star
 LEASE = 120            # seconds without a word from this machine
 WIDE = 4               # lanes a phone needs for a test that asks for more than one processor
 POLL = 3               # seconds between two looks at a batch
+ANSWER = 20            # seconds in which a phone answers a shell's `true`, or it is stuck
 ROOT = os.environ.get('PHONE_TESTS_ROOT', '/data/local/tmp') + '/'   # the variable: the gate test's
 MARK = '.phone-tests'  # the file that says a folder on a phone is this tool's to remove
 KEYS = {'WORKING_DIRECTORY', 'DEPENDS', 'ENVIRONMENT', 'FIXTURES_REQUIRED', 'LABELS', 'TIMEOUT', 'PROCESSORS',
@@ -295,6 +296,9 @@ def cmd_ctil(a):
 
 # ---------------------------------------------------------------- the phone
 
+class Stuck(PhoneError):
+    """adb's shell to the phone answers nothing, and one reconnect did not help: nothing more is asked of it"""
+
 def transport(adb, serial):
     """what adb calls the phone SERIAL now: SERIAL itself, or, when that is the phone's own number (ro.serialno), the
     address it is connected by, which changes with each wireless debugging. Only phones adb is connected to are asked"""
@@ -317,7 +321,40 @@ class Phone:
                       not re.match(r'^[A-Za-z0-9._/-]+$', self.there) or '..' in self.there):
             raise Refused('--dir %s: the phone\'s folder is one under %s' % (there, ROOT))
         self.given = serial
+        self.reconnected = self.stuck = False
         self.find()
+
+    def answers(self):
+        try:
+            return subprocess.run(self.adb + ['shell', '-T', 'true'], stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=ANSWER).returncode == 0
+        except subprocess.TimeoutExpired:
+            return False
+
+    def revive(self):
+        """after a shell that did not end in time: nothing when the phone answers `true` (the script was slow). Else one
+        `adb reconnect`, said (2026-12-29: every shell hung while `adb devices` said "device"; that brought it back);
+        Stuck when it does not help, or was tried before"""
+        if self.answers():
+            return
+        if not self.reconnected:
+            self.reconnected = True
+            print('phone-tests: %s answers no shell in %d s: adb reconnect' % (self.serial, ANSWER), flush=True)
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                subprocess.run(self.adb + ['reconnect'], stdin=subprocess.DEVNULL, capture_output=True, timeout=ANSWER)
+            end = time.time() + ANSWER
+            while time.time() < end:
+                time.sleep(1)
+                if ':' in self.serial:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        subprocess.run([self.adb[0], 'connect', self.serial], capture_output=True, timeout=ANSWER)
+                with contextlib.suppress(PhoneError, subprocess.TimeoutExpired):
+                    self.find()
+                    if self.answers():
+                        print('phone-tests: %s answers again' % self.serial, flush=True)
+                        return
+        self.stuck = True
+        raise Stuck('%s does not answer, after one adb reconnect' % self.serial)
 
     def find(self):
         """the phone at the address it has now: a phone named by its own number is found again after that changed"""
@@ -331,6 +368,7 @@ class Phone:
             r = subprocess.run(self.adb + ['shell', '-T', script], input=data if data is not None else b'',
                                capture_output=True, timeout=timeout)
         except subprocess.TimeoutExpired:
+            self.revive()
             raise PhoneError('%s: no answer in %d s' % (self.serial, timeout))
         if check and r.returncode != 0:
             raise PhoneError('%s: adb shell exited %d: %s' % (
@@ -353,6 +391,7 @@ class Phone:
         except (BrokenPipeError, subprocess.TimeoutExpired) as e:
             z.kill()
             p.kill()
+            self.revive()
             raise PhoneError('%s: sending to %s: %s' % (self.serial, into, e))
         if p.returncode != 0 or z.returncode != 0:
             raise PhoneError('%s: tar in %s exited %d: %s' % (self.serial, into, p.returncode,
@@ -685,7 +724,7 @@ def cmd_run(a):
             try:
                 # the word to the phone, what ended there and why, and the finished tests' files, which go
                 data = ph.sh('cd %s && touch ../lease; cat ended 2>/dev/null; echo @@; kill -0 $(cat group) 2>/dev/null || '
-                             'echo over; echo @@; ls | grep "rc$"; true' % batch, timeout=40).decode(errors='replace')
+                             'echo over; echo @@; ls | grep "rc$"; true' % batch, timeout=ANSWER).decode(errors='replace')
                 said, over, done = [x.strip() for x in data.split('@@')]
                 done = [d[:-3] for d in done.split()]
                 if done:
@@ -694,6 +733,8 @@ def cmd_run(a):
                                                                                 ('rc', 'out', 'err', 'rsp', 't')))),
                                 timeout=300)
                     lost = None
+            except Stuck:
+                raise
             except PhoneError as e:
                 lost = lost or time.time()
                 if time.time() - lost > LEASE:
@@ -702,6 +743,8 @@ def cmd_run(a):
                     subprocess.run([ph.adb[0], 'connect', ph.serial], capture_output=True, timeout=30)
                 with contextlib.suppress(PhoneError):
                     ph.find()
+                    if ph.reconnected:  # adb's restart there may have ended the watch with all it had started
+                        own_folder(ph, floor=a.mem_floor)
                 continue
             lost = None
             if done:
@@ -731,7 +774,9 @@ def cmd_run(a):
             print('%d kept searches brought back' % kept)
     finally:
         shutil.rmtree(here, ignore_errors=True)
-        if started:
+        if started and ph.stuck:
+            print('phone-tests: its own watch ends the batch and removes the folder in %d s' % LEASE, file=sys.stderr)
+        elif started:
             try:
                 ph.sh(ENDS_SH.replace('@DIR@', ph.there) + 'touch %s/stop; ends; rm -rf %s' % (batch, batch), check=False)
             except PhoneError as e:

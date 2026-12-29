@@ -20,6 +20,10 @@ CMAKE=$(command -v cmake)
 cat > "$T/bin/adb" <<'S'
 #!/bin/bash
 [ "$1" = -s ] && { serial=$2; shift 2; [ "$serial" = "$(cat "$FAKE/serial")" ] || { echo "adb: device '$serial' not found" >&2; exit 1; }; }
+# $FAKE/hung: every shell stands still, `devices` still says device. A reconnect ends that, unless $FAKE/dead, and ends
+# the watch, as adb's restart on a phone ends what it started
+[ "$1" = shell ] && [ -e "$FAKE/hung" ] && exec sleep 100
+[ "$1" = reconnect ] && { echo reconnect >> "$FAKE/reconnects"; [ -e "$FAKE/dead" ] && exit; kill $(cat "$FAKE/phone/farm/watch" 2>/dev/null) 2>/dev/null; rm -f "$FAKE/hung"; exit; }
 case $1 in
   devices) printf 'List of devices attached\n1.2.3.4:999\tunauthorized\n%s\tdevice\n' "$(cat "$FAKE/serial")" ;;
   shell) shift; [ "$1" = -T ] && shift; [ "$*" = "getprop ro.serialno" ] && { echo own-number; exit; }; exec env PATH="$FAKE/pbin:$PATH" sh -c "$*" ;;
@@ -191,6 +195,18 @@ echo 8 > "$T/holds"; rm -f "$T/held"; $PT run --serial own-number --build $T/bui
 wait_file "$T/held"; echo s2 > "$T/serial"; wait $p; rc=$?; echo s1 > "$T/serial"
 check "a phone whose address changes during a batch is found again by its own number" '[ $rc = 0 ] && has "1 passed" "$(cat "$T/moved.log")"'
 echo 25 > "$T/holds"
+sed 's/^ANSWER = [0-9]*/ANSWER = 3/' "$TOOLS/phone-tests.py" > "$T/hang.py"; echo 12 > "$T/holds"; rm -f "$T/held" "$T/reconnects"
+python3 -I "$T/hang.py" run $W --out "$T/out" --mem-floor 1 --mem-start 1 hold > "$T/hang.log" 2>&1 & p=$!
+wait_file "$T/held"; touch "$T/hung"; wait $p; rc=$?; out=$(cat "$T/hang.log")
+check "a shell that hangs: one adb reconnect, said, and the batch goes on" '[ $rc = 0 ] && has "answers no shell in 3 s: adb reconnect" "$out" && has "1 passed" "$out" && [ "$(wc -l < "$T/reconnects")" = 1 ]'
+check "... and the watch that the reconnect ended is there again" 'kill -0 "$(cat "$T/phone/farm/watch")"'
+sed 's/^LEASE = .*/LEASE = 8/' "$T/hang.py" > "$T/dead.py"; echo 60 > "$T/holds"; rm -f "$T/held" "$T/reconnects"
+python3 -I "$T/dead.py" run $W --out "$T/out" --mem-floor 1 --mem-start 1 hold > "$T/dead.log" 2>&1 & p=$!
+wait_file "$T/held"; touch "$T/dead" "$T/hung"; wait $p; rc=$?; out=$(cat "$T/dead.log")
+check "one reconnect does not help: exit 3, said, asked once" '[ $rc = 3 ] && has "does not answer, after one adb reconnect" "$out" && [ "$(wc -l < "$T/reconnects")" = 1 ]'
+for i in $(seq 300); do [ -e "$T/phone/farm" ] || break; sleep 0.1; done
+check "... and the phone's watch leaves no folder behind" '[ ! -e "$T/phone/farm" ] && ! pgrep -f "$T/phone/farm/ctil" >/dev/null'
+rm -f "$T/hung" "$T/dead"
 sed 's/^LEASE = .*/LEASE = 3/' "$TOOLS/phone-tests.py" > "$T/pt.py"; rm -f "$T/held"
 python3 -I "$T/pt.py" run $W --out "$T/out" --mem-floor 1 --mem-start 1 hold > /dev/null 2>&1 & p=$!
 wait_file "$T/held"; kill -KILL $p; wait $p 2>/dev/null; for i in $(seq 200); do [ -e "$T/phone/farm" ] || break; sleep 0.1; done
