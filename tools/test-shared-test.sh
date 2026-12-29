@@ -314,6 +314,50 @@ t.join(20)
 ok('copy: the other one is stopped', not t.is_alive() and time.time() - t0 < 20)
 ok('copy: the first result counts, nothing goes back to the queue, no strike',
    run.results['big'][1] == 'fast' and not run.queue and not run.inflight and slow.strikes == 0 and not run.errors)
+
+# the card is busy (lock.sh gives builds only): no second copy of a RUN_SERIAL batch from the host's loop
+import contextlib
+serial = st.Unit(['gpu'], ['gpu'], [], 6000.0, True, 1); serial.max_test = 600.0
+slow.gpu = fast.gpu = True
+slots = types.SimpleNamespace(k=1, hosts_lock=contextlib.nullcontext, held=lambda name: (0, ()), hold=lambda *a: None,
+                              waiting=lambda: False)
+st.host_probe = lambda h: ({}, None)
+st.host_room = lambda *a: (1, (False,), '')
+def loop_run():
+    r = st.Run(types.SimpleNamespace(timeout=0, min_batch=1.0, no_wait=False), hs, [serial], 'f' * 40, F, slots)
+    r.logdir, r.queue, r.nbatch = F, [], 1
+    r.inflight[1] = (slow, [serial])
+    r.fly(1, slow, [serial], 1)
+    r.ready.set()
+    return r
+r = loop_run()
+t = threading.Thread(target=r.host_loop, args=(fast,), daemon=True); t.start()
+time.sleep(1)
+ok('copy: none of a RUN_SERIAL batch while the card is busy', r.nbatch == 1 and not r.flying[1]['twin'])
+with r.cond:
+    r.stop = True
+    r.cond.notify_all()
+t.join(20)
+
+# called off before its process was known: everything under it is told to end, not the sh alone killed
+import subprocess
+def sh(script, log=None, timeout=None, started=None):
+    p = subprocess.Popen(['sh', '-c', 'sh -c \'trap "touch %s/termed; exit" TERM; touch %s/up; sleep 30 & wait\'; true' % (F, F)])
+    for _ in range(200):
+        if os.path.exists(F + '/up'): break
+        time.sleep(0.05)
+    slow.procs.append(p)
+    r.flying[1]['off'] = True  # the other copy ends now, before this one's process is known
+    started(p)
+    p.wait()
+    return p.returncode, b''
+slow.sh = sh
+r = loop_run()
+r.run_batch(slow, 1, [serial], 1)
+for _ in range(100):
+    if os.path.exists(F + '/termed'): break
+    time.sleep(0.05)
+ok('copy: a batch called off as it starts is stopped with all under it', os.path.exists(F + '/termed'))
 sys.exit(1 if bad else 0)
 PY
 )

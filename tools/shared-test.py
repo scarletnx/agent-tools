@@ -381,12 +381,15 @@ def remaining(expected, elapsed):
     return expected - elapsed if elapsed < expected else elapsed / 2
 
 
-def takeover(me, flying, timeout, min_batch=30.0):
+def takeover(me, flying, timeout, min_batch=30.0, kinds=(False, True)):
     """the batch that the idle host ME (its view) runs a second copy of: of FLYING [(number, units, seconds it still
-    needs)] the one that ends latest among those ME can run whole and ends BETTER times sooner; None"""
+    needs)] the one that ends latest among those ME can run whole and ends BETTER times sooner, of the KINDS (serial or
+    not) it has room for now; None"""
     best = None
     for n, units, left in flying:
         if any(capable(u, me, timeout) for u in units) or sum(u.weight for u in units) < me.get('min_work', 0) or len({u.serial for u in units}) > 1 and not me.get('mixed'):
+            continue
+        if not me.get('mixed') and units[0].serial not in kinds:
             continue
         here = me.get('over', 0.0) + span(units, me.get('speed', 1.0), me.get('lanes', 1))
         if here * BETTER + min_batch < left and (best is None or left > best[1]):
@@ -1568,7 +1571,7 @@ class Run:
                             self.inflight[n] = (h, batch)
                             self.fly(n, h, batch, lanes)
                         elif not turn:
-                            second = self.take_over(h, {**h.view(), 'lanes': lanes})
+                            second = self.take_over(h, {**h.view(), 'lanes': lanes}, kinds)
                             if second:
                                 n, batch = second
                     if batch:
@@ -1632,7 +1635,7 @@ class Run:
             '; %d units that no host can run not counted' % len(left) if left else ''))
         self.said_end = end
 
-    def take_over(self, h, view):
+    def take_over(self, h, view, kinds=(False, True)):
         """with the lock held: the number and units of a second copy for the idle host H of another host's batch, or
         None. Not with --accept: a batch called off may have written half its goldens"""
         if self.accept is not None or h.full or h.state != 'ready':
@@ -1641,7 +1644,7 @@ class Run:
         flying = [(n, batch, remaining(self.flying[n]['expected'], now - self.flying[n]['t0']))
                   for n, (x, batch) in self.inflight.items()
                   if x is not h and n in self.flying and not self.flying[n]['twin'] and not self.flying[n]['off']]
-        n = takeover(view, flying, self.a.timeout, self.a.min_batch)
+        n = takeover(view, flying, self.a.timeout, self.a.min_batch, kinds)
         if n is None:
             return None
         other, batch = self.inflight[n]
@@ -1718,8 +1721,9 @@ class Run:
                     def started(p, n=n):
                         with self.cond:
                             self.flying[n]['proc'] = p
-                            if self.flying[n]['off']:  # called off before it began
-                                p.kill()
+                            off = self.flying[n]['off']
+                        if off:  # called off before it began: stopped with all under it, outside the lock
+                            stop_all([h], only=p)
                     if not self.flying.get(n, {}).get('off'):
                         rc, _ = h.sh(run_script(h, names, lanes, serial, label, self.a.timeout, accept), log=log,
                                      started=started)
