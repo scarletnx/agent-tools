@@ -61,7 +61,7 @@
 # last check before its PR goes Ready, and it ranks urgent while it waits, as a speed-up does, but never sends a holder
 # back to the queue (preemption stays the coordinator-build's and a speed-up's). Unset or empty, it keeps its level;
 # any other value stops the call.
-# LOCK_AGE_STEP (minutes, default 45, 0 off): a request that waits rises one level for every LOCK_AGE_STEP it has waited
+# LOCK_AGE_STEP (minutes, default 10, 0 off): a request that waits rises one level for every LOCK_AGE_STEP it has waited
 # since it started (low to medium to high), never to urgent; status shows "(aged from LEVEL)".
 # Who goes first (DraVee, 2026-12-22: "precisa passar na frente (mesmo que precise requeue outros build) os que melhore o
 # tempo de build/teste e os que tao esperando a muito tempo"), for builds and tests (build, gpu-shared):
@@ -501,7 +501,9 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
                "Ready: urgent in line, sending no holder back); unset or empty, the request keeps its level" >&2
            return 2 ;;
     esac
-    minutes LOCK_AGE_STEP 45 || return 2
+    # 10: at 45 the measurements of one night, each asking as the last one ended, kept ten builds of their level out for
+    # 24 minutes, the kits of the next measurements among them (2026-12-29)
+    minutes LOCK_AGE_STEP 10 || return 2
     age=$us age_min=$mins
     minutes LOCK_URGENT_AGE 45 || return 2
     uage=$us
@@ -1481,7 +1483,8 @@ measure_yielding_count() { # count of live shared requests currently yielding on
 
 measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >= LOCK_MEASURE_REQUEUE_AFTER behind
     # shared holders and either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield or CPUs busy < LOCK_MEASURE_REQUEUE_UTIL% of NCPU,
-    # requeue eligible shared build holders (never urgent, watched game, or requeued >= 2) so measure finishes fast.
+    # requeue eligible shared build holders (never urgent, watched game, requeued >= 2, or one that had aged as it waited) so
+    # measure finishes fast.
     local prev_stat=${1:-} cur_stat busy_s nq underutil=0 trig_q=0 pfd f p k l s state at n rest q c label m cw now waited_s did=0
     [ "$mreq_after" -gt 0 ] || return 1
     [ "$deferred" = 0 ] || return 1
@@ -1523,6 +1526,8 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
         prank "$p" "$l"; [ "$r" -lt 4 ] && [ "$r" -le "$mine" ] || continue
         read -r label 2> /dev/null < "$WHO/$p" || continue
         [[ $label != "$WATCHED"* ]] || continue
+        # it waited until it aged, behind measurements most often: this is its turn, and a measurement does not take it back
+        if read -r q rest 2> /dev/null < "$P/$p.aged" && [ "$q" = "$s" ]; then continue; fi
         if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
         gpu_mode "$p"; m=$gm
         cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
