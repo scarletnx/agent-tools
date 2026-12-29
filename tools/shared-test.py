@@ -79,7 +79,8 @@ report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*
 what each test on a phone or on GitHub said that is not its golden (NAME.out.got, NAME.github). SIGTERM (timeout,
 kill) stops a run as Ctrl-C does, its children too.
 
-A phone and GitHub say at the start how many of the selected tests they cannot run, and why. The report's second line and the
+A phone's "hot" is the battery temperature in degrees C that ends its batch (45; 0: no limit of
+ours), said at the start. A phone and GitHub say at the start how many of the selected tests they cannot run, and why. The report's second line and the
 last one printed say what the run proves: GREEN when every selected test has a result and none failed, RED when one failed, NOT PROVED
 when tests did not run, with how many did; the report's last lines name those that did not, by reason.
 
@@ -655,6 +656,10 @@ class Host:
         self.use_slot(1)
         self.speed = float(cfg.get('speed', 1.0))
         self.hand = self.speed   # the hosts file's, whatever is measured
+        self.hot = cfg.get('hot', 45)  # a phone's: the battery's degrees C that end its batch, 0 none (phone-tests.py --hot)
+        if self.adb and not (isinstance(self.hot, (int, float)) and not isinstance(self.hot, bool) and 0 <= self.hot < 1000):
+            raise Refused('host %s: "hot" %r is no temperature in degrees C: 0 (no limit) or above, the default 45' % (
+                name, self.hot))
         self.over = 0.0    # seconds a batch takes here beside its tests (Learned)
         self.cap = int(cfg.get('cap', 0))
         self.nice = int(cfg.get('nice', 0))
@@ -864,7 +869,7 @@ def phone_script(h, verb, *more, label=''):
     if verb != 'ctil':
         words += ['--serial', h.adb]
     if verb in ('probe', 'prepare', 'run'):
-        words += [x for k in ('mem_floor', 'mem_start') if k in h.cfg for x in ('--' + k.replace('_', '-'), str(h.cfg[k]))]
+        words += [x for k in ('mem_floor', 'mem_start', 'hot') if k in h.cfg for x in ('--' + k.replace('_', '-'), str(h.cfg[k]))]
     if verb in ('probe', 'prepare'):
         words += ['--lanes', str(h.cfg.get('lanes', 1))]
     if verb == 'probe':
@@ -2310,6 +2315,8 @@ def main(argv):
         for h in hosts:
             h.speed, h.over, words = numbers[h.name]
             say('%s: %s' % (h.name, words))
+            if h.adb:
+                say('%s: battery heat limit %s' % (h.name, '%g C' % h.hot if h.hot else 'none of ours ("hot": 0)'))
         ref = set()
         weights = past_weights(cfg, {x: numbers[x][0] for x in allh}, {x for x in allh if is_here(allh[x])}, ref)
         units = group_units(props, names, rt.at.GATE_FIXTURES, weights, a.default_weight)

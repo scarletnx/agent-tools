@@ -169,6 +169,10 @@ gitc revert --no-edit HEAD >/dev/null 2>&1
 
 battery true 100 460
 check "a hot battery: no lanes" 'has "ncpu 0" "$($PT probe --serial s1 --lanes 4 --mem-floor 1 --mem-start 1)"'
+check "--hot above the battery: lanes" 'has "ncpu 4" "$($PT probe --serial s1 --lanes 4 --hot 47 --mem-floor 1 --mem-start 1)"'
+check "--hot 0: no limit of ours" 'has "ncpu 4" "$($PT probe --serial s1 --lanes 4 --hot 0 --mem-floor 1 --mem-start 1)"'
+out=$($PT probe --serial s1 --hot -3 2>&1) rc=$?
+check "a --hot that is no temperature is refused, named with the default" '[ $rc = 2 ] && has "--hot -3.0 is no temperature" "$out" && has "the default 45" "$out"'
 battery false 39 300
 check "a low battery that is not charging: no lanes, the reason said" 'has "0 lanes (battery at 39 %, not charging" "$($PT probe --serial s1 --lanes 4 --mem-floor 1 --mem-start 1)"'
 battery true 39 300
@@ -185,6 +189,9 @@ wait_file() { local i; for i in $(seq 300); do [ -e "$1" ] && return; sleep 0.1;
 echo 25 > "$T/holds"; rm -f "$T/held"; $RUN hold good > "$T/hot.log" 2>&1 & p=$!
 wait_file "$T/held"; battery true 100 460; wait $p; rc=$?; battery true 100 300
 check "a battery that heats up during a batch ends it: exit 3, the reason said" '{ [ $rc = 3 ] && has "battery at 460" "$(cat "$T/hot.log")"; } && { ! pgrep -f "$T/phone/farm/ctil" >/dev/null; }'
+echo 8 > "$T/holds"; rm -f "$T/held"; $RUN hold --hot 0 > "$T/nohot.log" 2>&1 & p=$!
+wait_file "$T/held"; battery true 100 460; wait $p; rc=$?; battery true 100 300
+check "--hot 0: the phone's watch lets a hot battery's batch finish" '[ $rc = 0 ] && has "1 passed" "$(cat "$T/nohot.log")"'
 echo 3 > "$T/holds"; rm -f "$T/held"; $RUN hold good > "$T/stop.log" 2>&1 & p=$!
 wait_file "$T/held"; touch "$T/phone/farm/stop"; wait $p; rc=$?
 check "the stop file: the test that runs ends, no other starts, exit 3" '[ $rc = 3 ] && has "after 1 of 2 tests: asked to stop" "$(cat "$T/stop.log")"'
@@ -259,7 +266,7 @@ export ANDROID_SDK_ROOT=$T/sdk SHARED_TEST_HOSTS=$T/hosts.json SHARED_TEST_LOADA
 ST="python3 -I $TOOLS/shared-test.py"
 out=$($ST HEAD good wrong --hosts phone 2>&1) rc=$?
 tsv=$(cat "$T"/archive/*/*/report.tsv 2>/dev/null)
-check "shared-test: a phone alone runs what it can, a failure is its failure" '[ $rc = 1 ] && has "$(printf "good\tpass\tphone")" "$tsv" && has "$(printf "wrong\tfail\tphone")" "$tsv"'
+check "shared-test: a phone alone runs what it can, a failure is its failure" '[ $rc = 1 ] && has "$(printf "good\tpass\tphone")" "$tsv" && has "$(printf "wrong\tfail\tphone")" "$tsv" && has "phone: battery heat limit 45 C" "$out"'
 check "shared-test: the phone's folder is gone when the run ends" '[ ! -e "$T/phone/farm" ]'
 check "shared-test: a ctil that is up to date is not built, nor waits for the lock" '[ ! -e "$T/built" ] && grep -qF -- "-f $T/build/build.ninja -n ctil" "$T/ninja.log"'
 echo "[1/2] Linking C executable tools/ctil/ctil" > "$T/ninja.says"; $ST HEAD good --hosts phone > /dev/null 2>&1; echo "ninja: no work to do." > "$T/ninja.says"
