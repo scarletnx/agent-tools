@@ -16,15 +16,16 @@ tree: a "tree" part, about TREE seconds of work, in R's run-tree.py, which confi
 its tests read and runs them through xspe's own run-tests.py. A fixture's setup and the tests that need it stay in one part. `run`
 deals the tests out, N parts of each kind at most, starts R's workflow tests.yml once with the whole list, and reads the file that
 each part gives back. With tests for a build tree it asks for main's kept build anew (R's tree.yml) when the last is over OLD
-hours old. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A test that skips itself
-there (no device) or that the tree there lacks has not run: `notrun` in github.xml.
+hours old. Before that it waits, WAY seconds at most, while a landing's check (R's machines.yml, "land N ...") has not all its
+machines yet: what lands goes first. DIR gets phone.xml's like, github.xml, and got/, each output that is not the golden's. A
+test that skips itself there (no device) or that the tree there lacks has not run: `notrun` in github.xml.
 
 R is public, and so is its log: a commit that github.com does not have is refused (push it first). A NAME that `tests-not-there`
 has, that the tree lacks, or whose options have this machine's name, its user or a folder of it is left out, said with the reason
 and `notrun` in github.xml; the others run. Nothing else of this machine is sent.
 
-GitHub counts requests, 5,000 an hour of each kind: a run costs one to start, one or two for the kept build and a few for its
-results (REST), and a look each LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by
+GitHub counts requests, 5,000 an hour of each kind: a run costs one to start, one for the landings, one or two for the kept build and
+a few for its results (REST), and a look each LOOK seconds (GraphQL, one point). ctil is built there once for the same sources and kept by
 GitHub; this side remembers for KEEP days which it has seen built, so that only a new one waits for a build first.
 
 Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not do it (a part that died: what the others gave
@@ -49,6 +50,7 @@ PUBLIC_TTL = float(os.environ.get('GITHUB_TESTS_PUBLIC_TTL', 600))     # seconds
 SHA_TTL = float(os.environ.get('GITHUB_TESTS_SHA_TTL', 7 * 86400))     # seconds to keep confirmed-public SHAs cached (0: off)
 KEEP = 6        # days: GitHub drops a cache that nobody used for seven
 OLD = 2         # hours: a round that needs a build tree asks for main's kept build anew when the last was begun before that
+WAY = float(os.environ.get('GITHUB_TESTS_WAY', 900))   # seconds at most that a round waits for a landing's check to have its machines (0: never)
 LIMIT = 65000   # letters of a workflow's inputs, all together
 
 
@@ -376,6 +378,46 @@ def keep_fresh(repo):
         print("github: whether main's kept build is old is not known, and none was asked for (%s)" % e, flush=True)
 
 
+def landing_in_line(repo):
+    """the title of a landing's check (REPO's machines.yml, tag "land N ...") that has not all of its parts under way yet, or None.
+    Its first part makes ctil and the others are named only then: fewer than two parts is a check that still wants machines"""
+    d = json.loads(gh('api', 'repos/%s/actions/workflows/machines.yml/runs?per_page=5' % repo, tries=1))['workflow_runs']
+    for r in d:
+        if r['status'] == 'completed' or '(land ' not in r['display_title']:
+            continue
+        state, _, jobs = look(r['html_url'])
+        parts = [s for n, (s, _) in jobs.items() if n.startswith('machines')]
+        if state != 'completed' and (len(parts) < 2 or any(s not in ('in_progress', 'completed') for s in parts)):
+            return r['display_title']
+    return None
+
+
+def make_way(repo):
+    """a round starts behind a landing's check that waits for machines: GitHub gives 20 at once to all of us, in no order of ours. On
+    2026-12-29 a train of nine pull requests had its last part 17 minutes after it asked, behind plan searches and test rounds"""
+    began, said = time.time(), None
+    while WAY > 0:
+        try:
+            title = landing_in_line(repo)
+        except Later:  # no request is taken now: the round could not start either
+            raise
+        except (NoAnswer, ValueError, LookupError) as e:
+            print('github: whether a landing waits for machines is not known, and the round goes (%s)' % e, flush=True)
+            return
+        waited = time.time() - began
+        if not title:
+            if said:
+                print('github: the landing has its machines after %.0f s, the round goes' % waited, flush=True)
+            return
+        if waited >= WAY:
+            print('github: %s still waits after %.0f s (GITHUB_TESTS_WAY=%.0f): the round goes all the same' % (title, waited, WAY), flush=True)
+            return
+        if title != said:
+            print('github: %s waits for machines and goes first' % title, flush=True)
+            said = title
+        time.sleep(LOOK)
+
+
 def parse_suite(suite, url):
     if not suite:
         raise NoAnswer('GitHub knows no run at %s' % url)
@@ -566,6 +608,7 @@ def cmd_run(a):
     if len(word) > LIMIT:
         raise pt.Refused('the list of %d tests is %d letters packed, over the %d that a workflow takes: fewer at once' % (
             len(first) + len(second), len(word), LIMIT))
+    make_way(a.repo)
     kept = built(a.repo, key)
     said = gh('workflow', 'run', 'tests.yml', '--repo', a.repo, '--json', tries=1, data=json.dumps({
         'sha': sha, 'list': word, 'parts': json.dumps(list(range(len(parts)))), 'trees': json.dumps(list(range(len(in_trees)))),
