@@ -148,6 +148,11 @@ if os.path.exists(F + '/limit') and a[:2] != ['api', 'graphql']:  # the requests
 if a[:3] == ['workflow', 'run', 'tree.yml']: sys.exit(1 if os.path.exists(F + '/notree') else 0)
 elif a[0] == 'api' and '/tree.yml/runs' in a[1]:
     print(json.dumps({'workflow_runs': [{'created_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 3600 * float(os.environ['BEGAN'])))}] if os.environ.get('BEGAN') else []}))
+elif a[0] == 'api' and '/machines.yml/runs' in a[1]:  # land: "N TITLE": a landing's check, whose parts have their machines from look N on
+    if os.path.exists(F + '/noland'): sys.exit('HTTP 502')
+    t = open(F + '/land').read().split(' ', 1)[1].strip() if os.path.exists(F + '/land') else ''
+    print(json.dumps({'workflow_runs': [{'status': 'completed', 'display_title': 'machines: main (land 1)', 'html_url': 'https://github.com/o/r/actions/runs/87'}] +
+                                       ([{'status': 'in_progress', 'display_title': t, 'html_url': 'https://github.com/o/r/actions/runs/88'}] if t else [])}))
 elif a[:2] == ['workflow', 'run']:
     d = json.load(sys.stdin); json.dump(d, open(F + '/sent.json', 'w')); os.makedirs(F + '/results', exist_ok=True)
     for f in os.listdir(F + '/results'): os.unlink(F + '/results/' + f)
@@ -161,6 +166,11 @@ elif a[:2] == ['workflow', 'run']:
         json.dump({'cpu': 'x', 'cpus': 4, 'tests': {n: ['skip', 0.1, 'no device', ''] if n == 'nodevice' else ['pass', 0.1, '', ''] for n in tree['parts'][k]}},
                   open(F + '/results/result-tree-%d.json' % k, 'w'))
     print('https://github.com/o/r/actions/runs/77')
+elif a[:2] == ['api', 'graphql'] and any(x.endswith('/runs/88') for x in a):
+    n, t = open(F + '/land').read().split(' ', 1); open(F + '/land', 'w').write('%d %s' % (int(n) - 1, t))
+    parts = [('machines (ctil)', 'COMPLETED')] + ([] if int(n) > 1 else [('machines (rec)', 'QUEUED' if int(n) == 1 else 'IN_PROGRESS')])
+    print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
+        {'name': p, 'status': s, 'conclusion': None} for p, s in parts]}}}}}))
 elif a[:2] == ['api', 'graphql']:
     q = ' '.join(a)
     if 'object(oid' in q:
@@ -242,9 +252,22 @@ check "run: with tests for a build tree, main's kept build is asked for when the
 touch "$T/notree"; asked 3 pc 1; rm "$T/notree"
 check "run: ... and when that cannot be asked for, it is said, and the round goes on" '[ $rc = 0 ] && has "none was asked for" "$out" && has "1 passed, 0 did not" "$out"'
 
+way() { : > "$T/gh.log"; echo "$1" > "$T/land"; out=$(GITHUB_TESTS_WAY=$2 $RUN good 2>&1); rc=$?; left=$(cut -d' ' -f1 "$T/land"); rm "$T/land"; }
+way "2 machines: main (land 7 8)" 60
+check "run: a landing's check that has not all its machines goes first: with one part named, with one in line, then the round goes" '[ $rc = 0 ] && [ "$left" = -1 ] &&
+    [ "$(grep -c "(land 7 8) waits for machines and goes first" <<<"$out")" = 1 ] && has "the landing has its machines after" "$out" && has "1 passed, 0 did not" "$out" &&
+    [ "$(grep -n "^workflow run tests.yml" "$T/gh.log" | cut -d: -f1)" -gt "$(grep -n "machines.yml/runs" "$T/gh.log" | tail -1 | cut -d: -f1)" ]'
+way "0 machines: main (land 7 8)" 60
+check "run: ... one that has them holds nobody, and neither does a check that is no landing" '[ $rc = 0 ] && [ "$left" = -1 ] && ! has "goes first" "$out" && way "9 machines: a branch" 60 &&
+    [ $rc = 0 ] && [ "$left" = 9 ] && ! has "goes first" "$out"'
+way "999 machines: main (land 7 8)" 1
+check "run: ... it is waited for GITHUB_TESTS_WAY seconds at most, and that is said" '[ $rc = 0 ] && has "still waits after" "$out" && has "(GITHUB_TESTS_WAY=1)" "$out" && has "1 passed, 0 did not" "$out"'
+touch "$T/noland"; out=$($RUN good 2>&1); rc=$?; rm "$T/noland"
+check "run: ... and when GitHub does not say, the round goes, said" '[ $rc = 0 ] && has "whether a landing waits for machines is not known" "$out" && has "1 passed, 0 did not" "$out"'
+
 mkdir -p "$T/out/got"; echo old > "$T/out/got/old.github"; : > "$T/gh.log"; touch "$T/limit"; out=$($RUN good 2>&1); rc=$?
 check "run: the account's requests are used up: exit 4 and until when, asked for once, and no older output is left" \
-    '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") =~ ^@@LATER\ [0-9]+$ ]] && [ "$(grep -c "^workflow run" "$T/gh.log")" = 1 ] && [ ! -e "$T/out/got/old.github" ]'
+    '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") =~ ^@@LATER\ [0-9]+$ ]] && [ "$(grep -c "^workflow run" "$T/gh.log")" = 0 ] && [ "$(grep -c "machines.yml/runs" "$T/gh.log")" = 1 ] && [ ! -e "$T/out/got/old.github" ]'
 
 # ---- shared-test.py
 cat > "$T/bin/cmake" <<S
@@ -284,7 +307,7 @@ check "shared-test: the output that is not the golden's is kept with the report"
 check "shared-test: with no host of ours, a failure there is a failure" '[ $rc = 1 ] && has "$(printf "odd\tfail\tgh")" "$(tsv)"'
 : > "$T/gh.log"; touch "$T/limit"; out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: GitHub alone, its requests used up: it waits till they are back, then runs, with no error" \
-    '[ $rc = 0 ] && has "GitHub takes no request till" "$out" && ! has "HOST ERROR" "$out" && [ "$(grep -c "^workflow run" "$T/gh.log")" = 2 ]'
+    '[ $rc = 0 ] && has "GitHub takes no request till" "$out" && ! has "HOST ERROR" "$out" && [ "$(grep -c "^workflow run" "$T/gh.log")" = 1 ]'
 : > "$T/gh.log"; touch "$T/private" "$T/build/slow"; out=$($ST HEAD good 2>&1); rc=$?; rm "$T/private" "$T/build/slow"
 check "shared-test: a commit that is not on GitHub leaves GitHub out, said, and is no error" '[ $rc = 0 ] && has "gh: left out, ${SHA:0:10} is not on GitHub" "$out" && has "$(printf "good\tpass\tws")" "$(tsv)"'
 touch "$T/dies"; sed -i 's/"jobs": 2,/"jobs": 2, "most": 1,/' "$T/hosts.json"; out=$($ST HEAD good odd wrong --hosts gh 2>&1); rc=$?
