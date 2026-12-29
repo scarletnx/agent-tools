@@ -39,6 +39,9 @@ reported and its units go back to the queue.
 A host with "runs": N takes the batches of N runs at a time: a weak machine gives one run every lane it has ("runs": 1)
 in place of a lane to each of three. The other runs go on elsewhere, and take it once it is free.
 
+A host with "longest": S takes no unit that would run over S seconds there, at its speed: a long search on a weak machine
+holds up the whole run. Such a unit is for the others, and when no other host is named the run says so.
+
 A host with "adb" (a phone's serial) in the place of "ssh" is an Android phone: its tests are read from this machine's
 tree and run here, and only their ctil runs on the phone (phone-tests.py, which says which tests that can be). One that
 is not connected is said and left out, unless --hosts names it. A run whose hosts are phones alone takes one of the
@@ -277,6 +280,10 @@ def capable(unit, host, timeout):
     guard = host.get('guard', host.get('speed', 1.0))
     if timeout and unit.max_test / guard > 0.8 * timeout:
         return 'its heaviest test, %.0f s here at speed %.2f, nears --timeout %d' % (unit.max_test / guard, guard, timeout)
+    longest = host.get('longest', 0)
+    if longest and unit.weight / guard > longest:
+        return 'about %.0f s there at speed %.2f, and the hosts file gives it nothing over %g s ("longest")' % (
+            unit.weight / guard, guard, longest)
     return ''
 
 
@@ -673,6 +680,9 @@ class Host:
         if not isinstance(self.runs, int) or isinstance(self.runs, bool) or self.runs < 0:
             raise Refused('host %s: "runs" %r is no whole number: 0 (as many runs as have room, the default) or more' % (
                 name, self.runs))
+        self.longest = cfg.get('longest', 0)  # the most seconds that a unit may take there; 0: any
+        if not isinstance(self.longest, (int, float)) or isinstance(self.longest, bool) or self.longest < 0:
+            raise Refused('host %s: "longest" %r is no time in seconds: 0 (any, the default) or more' % (name, self.longest))
         self.nice = int(cfg.get('nice', 0))
         self.pin = cfg.get('pin', '')
         self.gpu = bool(cfg.get('gpu', False))
@@ -712,7 +722,7 @@ class Host:
 
     def view(self):
         return {'name': self.name, 'gpu': self.gpu, 'mixed': bool(self.github),  # its list says which RUN_SERIAL tests run there, on a drawn GPU
-                'min_work': float(self.cfg.get('min_work', 0)),
+                'min_work': float(self.cfg.get('min_work', 0)), 'longest': self.longest,
                 # a workflow's input takes the list of about 1,650 tests (github-tests.py, LIMIT)
                 'most': int(self.cfg.get('most', 1500 if self.github else 10**9)), 'speed': self.speed, 'guard': max(self.speed, self.hand), 'over': self.over, 'mem': self.mem, 'registered': self.registered,
                 'lanes': self.cap or self.ncpu or 1, 'full': self.full, 'reasons': self.reasons}

@@ -278,6 +278,12 @@ ok('past: a broken file is made again from the reports', ('a', 'ws', 999.0) in s
 import shutil; shutil.rmtree(os.path.join(arch, 'e'))
 ok('past: what is gone from the archive is gone from it', ('c', 'ws', 5.0) not in st.past_reports(arch))
 
+weakly = {'name': 'weakly', 'speed': 0.5, 'longest': 300}
+ok('capable: "longest" is the time there, not here', st.capable(unit('l1', 149.0), weakly, 1800) == ''
+   and 'about 302 s there at speed 0.50' in st.capable(unit('l2', 151.0), weakly, 1800)
+   and 'nothing over 300 s ("longest")' in st.capable(unit('l2', 151.0), weakly, 1800))
+ok('capable: no "longest", any length', st.capable(unit('l3', 700.0), {'name': 'w2', 'speed': 0.5}, 1800) == '')
+
 # who ends it first
 big = unit('big', 300.0)
 gh, ws = host('gh', over=900.0), host('ws')
