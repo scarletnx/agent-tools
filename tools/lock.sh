@@ -793,16 +793,29 @@ level_of() { # PID: in lv, the level of the request PID belongs to (its nearest 
 # builds always coming a measurement never ran (2026-11-03: two waited over two hours behind 18 shared holders): a
 # shared request gives way to an exclusive one that waits at its level or higher. Shared requests never wait for
 # each other, so that is all a shared one gives way to. An exclusive request gives way to any request of a higher
-# level, and so does a low measurement to the builds that outrank it.
+# level, and so does a low measurement to the builds that outrank it. Of two of one level, one a build that rose there by
+# its wait (LOCK_AGE_STEP), the one that asked first goes first, whatever its kind: with a row of measurements waiting,
+# each of them rose as well, and six builds stood for over half an hour behind them (2026-12-29).
+aged_wait() { # PID: does request PID wait at a level that its wait gave it (its why mark says so)
+    local s w
+    read -r s w 2>/dev/null < "$P/$1.why" && [[ $w == "aged from "* ]] || return 1
+    started "$1"; [ "$since" = "$s" ]
+}
+asked_before() { [ "$1" -lt "$since0" ] || { [ "$1" = "$since0" ] && [ "$2" -lt "$$" ]; }; } # SINCE PID: before this one
 gives_way() { # MINE THEIRS RANK [SINCE PID STATE]: does this request, of kind MINE, give way to one of kind THEIRS at
     # rank RANK? A shared one gives way to an exclusive one of its rank or higher; an exclusive one to a higher rank, and
     # to an exclusive one of its own rank that asked first (SINCE, then PID) and does not defer. The kernel hands a freed
     # lock to any of its waiters, so without that an urgent amberlith waited from 13:50 behind urgent jobs that asked
     # after it (2026-11-18): the one the kernel picks gives the lock back to the first, which takes it
-    if [ "$1" = shared ]; then [ "$2" = exclusive ] && [ "$3" -ge "$mine" ]; return; fi
+    if [ "$1" = shared ]; then
+        [ "$2" = exclusive ] && [ "$3" -ge "$mine" ] || return 1
+        [ "$3" = "$mine" ] && [[ ${lwhy:-} == "aged from "* ]] && [ -n "${4:-}" ] || return 0
+        asked_before "$4" "$5"; return
+    fi
     [ "$3" -gt "$mine" ] && return 0
-    [ "$2" = exclusive ] && [ "$3" = "$mine" ] && [ -n "${4:-}" ] && [ "${6:-}" != defers ] || return 1
-    [ "$4" -lt "$since0" ] || { [ "$4" = "$since0" ] && [ "$5" -lt "$$" ]; }
+    [ "$3" = "$mine" ] && [ -n "${4:-}" ] && [ "${6:-}" != defers ] || return 1
+    [ "$2" = exclusive ] || aged_wait "$5" || return 1
+    asked_before "$4" "$5"
 }
 
 defers() { # PID LOCK: does request PID wait for LOCK deferring, its LOCK_PATIENCE run out (its mark says so)
@@ -841,7 +854,10 @@ outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (c
         [ "$kind$k" = sharedshared ] && continue
         level_of "$6"
         [ "$kind" = shared ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue
-        if [ -n "$rq" ]; then prank "$rq" "$lv"; else rank "$lv"; fi
+        if [ -n "$rq" ]; then
+            prank "$rq" "$lv"; started "$rq"
+            if [ "$kind" = shared ]; then gives_way "$kind" "$k" "$r" "$since" "$rq" && return 0; continue; fi
+        else rank "$lv"; fi
         gives_way "$kind" "$k" "$r" && return 0
     done < <(locks_k "$fk")
     return 1
@@ -1483,7 +1499,8 @@ measure_yielding_count() { # count of live shared requests currently yielding on
 
 measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >= LOCK_MEASURE_REQUEUE_AFTER behind
     # shared holders and either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield or CPUs busy < LOCK_MEASURE_REQUEUE_UTIL% of NCPU,
-    # requeue eligible shared build holders (never urgent, watched game, requeued >= 2, or one that had aged as it waited) so
+    # requeue eligible shared build holders (never urgent, watched game, requeued >= 2, or one that had aged as it waited, but
+    # for an urgent measurement) so
     # measure finishes fast.
     local prev_stat=${1:-} cur_stat busy_s nq underutil=0 trig_q=0 pfd f p k l s state at n rest q c label m cw now waited_s did=0
     [ "$mreq_after" -gt 0 ] || return 1
@@ -1527,7 +1544,8 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
         read -r label 2> /dev/null < "$WHO/$p" || continue
         [[ $label != "$WATCHED"* ]] || continue
         # it waited until it aged, behind measurements most often: this is its turn, and a measurement does not take it back
-        if read -r q rest 2> /dev/null < "$P/$p.aged" && [ "$q" = "$s" ]; then continue; fi
+        # (but for an urgent one: one build of 25 minutes kept two of them out, 2026-12-29)
+        if [ "$mine" -lt 4 ] && read -r q rest 2> /dev/null < "$P/$p.aged" && [ "$q" = "$s" ]; then continue; fi
         if read -r q c rest 2> /dev/null < "$P/$p.requeues" && [ "$q" = "$s" ] && [ "$c" -ge 2 ]; then continue; fi
         gpu_mode "$p"; m=$gm
         cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
