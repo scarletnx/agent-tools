@@ -2719,6 +2719,38 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
     go pb; wait "$fmpid" "$pbpid" "$nmpid"
     check "measure_requeue: ... it runs once the build has ended" "before pb.end nm"
 
+    # (h) A measurement, a build and a measurement, asked in this order behind one that runs, and all of them risen by their
+    #     wait: they go in this order. The build gives way to the first, so it does not stand in the kernel's queue yet
+    local hpid apid bpid2 name
+    risen() { [ "$(cat "$T/prio/$(pid_of "$1")" 2> /dev/null)" = high ]; } # LABEL
+    LOAD_MAX=1000 LOCK_LABEL="row-holder" lk measure sh -c "$(hold_until row)" > /dev/null 2>&1 & hpid=$!
+    wait_for "[ -e '$T/row' ]"
+    LOAD_MAX=1000 LOCK_AGE_STEP=0.02 LOCK_LABEL="row-1" lk measure sh -c "$(stamp row1)" > /dev/null 2>&1 & apid="$!"
+    wait_for "is_state 'row-1' asks"
+    LOCK_AGE_STEP=0.02 LOCK_LABEL="row-2-build" lk build sh -c "$(stamp row2); sleep 0.3; $(stamp row2.done)" > /dev/null 2>&1 & apid="$apid $!"
+    wait_for "is_state 'row-2-build' yields"
+    LOAD_MAX=1000 LOCK_AGE_STEP=0.02 LOCK_LABEL="row-3" lk measure sh -c "$(stamp row3)" > /dev/null 2>&1 & apid="$apid $!"
+    for name in row-1 row-2-build row-3; do wait_for "risen $name"; done
+    go row; wait "$hpid" $apid
+    check "measure_requeue: of those that rose by their wait the first asked goes first, a build among measurements too" \
+        "before row1 row2 && before row2.done row3"
+    # (i) ... but an urgent measurement sends a build back that had risen by its wait
+    LOAD_MAX=1000 LOCK_LABEL="third-meas" lk measure sh -c "$(hold_until tm)" > /dev/null 2>&1 & hpid=$!
+    wait_for "[ -e '$T/tm' ]"
+    LOCK_AGE_STEP=0.02 LOCK_LABEL="long-aged-build" lk build sh -c "
+        n=\$(cat '$T/laruns' 2>/dev/null || echo 0); n=\$((n + 1)); echo \$n > '$T/laruns'
+        touch '$T/la.run'\$n; if [ \$n = 1 ]; then sleep 20; fi; $(stamp la.done)" > "$T/la.out" 2>&1 & apid=$!
+    wait_for "[ \"\$(cat '$T/prio/'\$(pid_of 'long-aged-build') 2> /dev/null)\" = high ]"
+    go tm; wait_for "[ -e '$T/la.run1' ]"
+    LOAD_MAX=1000 LOCK_LABEL="urgent-meas" LOCK_MEASURE_REQUEUE_AFTER=1 LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lk measure sh -c "$(stamp um)" > "$T/um.out" 2>&1 & bpid2=$!
+    wait_for "is_state 'urgent-meas' asks"; sleep 2.2
+    check "measure_requeue: one that is not urgent leaves it alone" "[ ! -e '$T/la.run2' ] && ! grep -q 'requeuing shared holder' '$T/um.out'"
+    lk speedup urgent-meas > /dev/null
+    wait "$bpid2"; rc=$?
+    wait "$hpid" "$apid"
+    check "measure_requeue: ... and once it is sped up it sends back a build that had risen by its wait (exit $rc)" "[ $rc = 0 ] && [ -e '$T/la.run2' ] && before um la.done"
+
     # (f) Regression: high-priority shared holder preempted by high measure (and aged low holder by medium measure)
     #     always waits until the measure finishes before restarting (no priority inversion or mutual yield)
     LOCK_PRIORITY=high LOCK_LABEL="high-holder" lk build sh -c "
