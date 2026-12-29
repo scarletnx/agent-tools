@@ -1549,7 +1549,7 @@ def command_text(settings):
         said += (
             f'"direct, up to {REPLIES}": discord_post with direct true posts it at once, with no draft, up to '
             f'{REPLIES} replies to that message; "direct now" or "direct from HH:MM UTC": once an interval; '
-            '"draft only: why": post without direct, and the owner\'s '
+            '"draft only: why": post with direct false, and the owner\'s '
             f'{YES} decides. A direct post the rules refuse is an error naming the rule, and for the interval when the '
             'next may go: then send the draft yourself. Its '
             "text passes the pre-harness's outbound rules first (secrets, paths, addresses), and anything "
@@ -3146,8 +3146,8 @@ class Wimsy:
     def instead(self, mode):
         """what a direct post refused may do instead, in a mode"""
         if mode == HOME:
-            return 'post it without direct, as a draft the owner sees'
-        return f'post it without direct: it is {self.away_words(mode)}'
+            return 'post it with direct false, as a draft the owner sees'
+        return f'post it with direct false: it is {self.away_words(mode)}'
 
     def status_line(self, now, modes=None, approvers=None):
         """the mode and the approver as the owner's status line shows them, in Portuguese as the rest of it: 'aogo:
@@ -3696,6 +3696,11 @@ class Wimsy:
         wait = whole(args.get('wait'), 'wait', 300, 0, MOST_WAIT)
         files = attached(args.get('files'), self.title)
         where = self.where(channel, reading=False)
+        # among agents a post goes at once unless a draft is asked for, by direct false or by a wait for its answer
+        # (DraVee, 2026-12-28: a forgotten direct put one more draft in his DMs)
+        goes = self.settings.identity.direct and self.settings.direct
+        if direct is None and args.get('wait') is None and goes and self.in_agents(where):
+            return self.post_direct(channel, text, reply_to, args)
         if reply_to:
             self.discord('GET', f'/channels/{channel}/messages/{reply_to}')
         now = self.store.now() if self.store else 0.0
@@ -7140,7 +7145,8 @@ def direct_text(identity):
     return (
         " With direct true it posts at once, with no draft, pinging no one, when the server's rules let it: a reply "
         f"to the owner's message or a trusted person's, {REPLIES} at most each (in DMs, the owner's alone), and in an "
-        "agent channel or its thread any post, with no limit; a reply to "
+        'agent channel or its thread any post, with no limit (there a post goes so without direct too: direct false '
+        'or a wait makes it a draft); a reply to '
         "an allowed person's, to its own or none, once an interval: "
         f'{identity.key("DIRECT_MINUTES")} ({DIRECT_MINUTES} by default), '
         + (
@@ -7451,11 +7457,11 @@ def tool_list(identity):
     tools[0]['description'] += direct_text(identity) + modes_text(identity)
     tools[0]['inputSchema']['properties']['direct'] = {  # every identity's handler takes it: XujiWimsy to refuse it
         'type': 'boolean',
-        'default': False,
         'description': (
             "true: post at once, with no draft, where the server's rules let it (who wrote reply_to, 3 replies a "
             'message, the interval, the pre-harness on the text); a refusal is an error naming the rule and, for the '
-            'interval, when the next may go: then post without it, as a draft'
+            'interval, when the next may go: then post with false, as a draft. Left out: true in an agent channel and '
+            'its threads when wait is left out too, false anywhere else'
             if identity.direct
             else f"{identity.title} posts drafts only, its client's quota not being Claude Code's: true is an error "
             'saying so'
