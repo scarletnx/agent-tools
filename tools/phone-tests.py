@@ -31,8 +31,8 @@ brought back here after each batch, D/cache-KEY/, and sent again), and one batch
 Nothing else is touched there: no app, no setting, no root. A folder P that is there and that this tool did not make is
 refused.
 
-What stops a batch, with its reason said and exit 3 (its tests are then nobody's result): the battery at BATTERY_HOT or
-over, or under BATTERY_LOW and not charging; less than MEM_FLOOR of memory left; or no word from this machine for LEASE
+What stops a batch, with its reason said and exit 3 (its tests are then nobody's result): the battery at --hot degrees C
+(BATTERY_HOT; 0: no limit of ours) or over, or under BATTERY_LOW and not charging; less than MEM_FLOOR of memory left; or no word from this machine for LEASE
 seconds. A process on the phone looks at these for as long as P is there, so a lost connection or a killed run ends the
 tests there too and removes P: `run` and `probe --dir P` are such a word. (adb's own restart on the phone ends all that
 adb started, that process too: P then stays until the run's `clean`.) `touch P/stop` on the phone ends a batch after the tests that run (exit 3).
@@ -44,7 +44,7 @@ import argparse, concurrent.futures, contextlib, difflib, hashlib, io, json, os,
 import time
 import xml.sax.saxutils as sax
 
-BATTERY_HOT = 450      # tenths of a degree C
+BATTERY_HOT = 45       # degrees C, --hot's default
 BATTERY_LOW = 40       # percent, when it is not charging
 MEM_FLOOR = 400        # MiB of MemAvailable: under it the batch ends (--mem-floor)
 MEM_START = 700        # MiB over MEM_FLOOR that a test waits for before it starts (--mem-start)
@@ -322,6 +322,7 @@ class Phone:
             raise Refused('--dir %s: the phone\'s folder is one under %s' % (there, ROOT))
         self.given = serial
         self.reconnected = self.stuck = False
+        self.hot = BATTERY_HOT * 10  # tenths of a degree C, as dumpsys says it; 0: none
         self.find()
 
     def answers(self):
@@ -403,10 +404,10 @@ STATE = r'''set -- $(dumpsys battery | awk '/^ +(AC|USB|Wireless|Dock) powered: 
 mem=$(awk '/^MemAvailable:/ {print int($2 / 1024)}' /proc/meminfo)
 why=
 if [ -z "$level" ] || [ -z "$heat" ] || [ -z "$mem" ]; then why="its battery and memory cannot be read"
-elif [ "$heat" -ge @HOT@ ]; then why="battery at $heat tenths of a degree, the limit is @HOT@"
+elif [ @HOT@ -gt 0 ] && [ "$heat" -ge @HOT@ ]; then why="battery at $heat tenths of a degree, the limit is "@HOT@
 elif [ "$charging" = 0 ] && [ "$level" -lt @LOW@ ]; then why="battery at $level %, not charging, the limit is @LOW@"
 elif [ "$mem" -lt @MEM@ ]; then why="$mem MiB of memory left, the limit is @MEM@"; fi
-'''.replace('@HOT@', str(BATTERY_HOT)).replace('@LOW@', str(BATTERY_LOW))
+'''.replace('@LOW@', str(BATTERY_LOW))
 
 
 def parse_state(text):
@@ -432,6 +433,7 @@ def cmd_probe(a):
             if a.device else []
     try:
         ph = Phone(a.serial, a.dir)
+        ph.hot = round(a.hot * 10)
     except PhoneError:
         say('not reachable')
         raise
@@ -441,7 +443,7 @@ def cmd_probe(a):
         print('load 0\nrun 0\nncpu 0\nphone: 0 lanes (somebody has it alone, or waits for that: lock.sh status)')
         return 0
     # a run's folder there, if any, hears that this machine still is
-    out = ph.sh(('[ -e %s/lease ] && touch %s/lease\n' % (ph.there, ph.there) if a.dir else '') + STATE.replace('@MEM@', str(a.mem_floor)) + r'''
+    out = ph.sh(('[ -e %s/lease ] && touch %s/lease\n' % (ph.there, ph.there) if a.dir else '') + STATE.replace('@MEM@', str(a.mem_floor)).replace('@HOT@', str(ph.hot)) + r'''
 echo "why $why"; echo "mem $mem"; echo "battery $level"; echo "heat $heat"; echo "charging $charging"
 if dumpsys power | grep -q 'mWakefulness=Awake'; then echo "screen on"; else echo "screen off"; fi
 ''').decode(errors='replace')
@@ -490,8 +492,8 @@ lane w; i=0; while [ $i -lt @LANES@ ]; do lane n & i=$((i + 1)); done; wait
 # removes P (2026-12-22: one that ended with its batch left P behind when this machine was gone before the batch's end)
 WATCH_SH = ENDS_SH + r'''B=@DIR@/batch
 while [ -e @DIR@/lease ]; do
-  read floor lease < @DIR@/limits
-  ''' + STATE.replace('@MEM@', '$floor').replace('\n', '\n  ').rstrip(' ') + r'''
+  read floor lease hot < @DIR@/limits
+  ''' + STATE.replace('@MEM@', '$floor').replace('@HOT@', '$hot').replace('\n', '\n  ').rstrip(' ') + r'''
   quiet=$(($(date +%s) - $(stat -c %Y @DIR@/lease)))
   [ $quiet -gt $lease ] && { ends; rm -rf @DIR@; exit; }
   if [ "$why" ] && [ -e $B/group ] && [ ! -e $B/ended ]; then echo "$why" > $B/stop; ends; echo "$why" > $B/ended; fi
@@ -511,9 +513,9 @@ def own_folder(ph, make=True, floor=MEM_FLOOR):
                       'folder: give another --dir' % (ph.serial, ph.there, MARK))
     if said == 'ours' and make:
         text = WATCH_SH.replace('@DIR@', ph.there)
-        ph.sh('cd %s && touch lease && echo %d %d > limits && { kill -0 $(cat watch 2>/dev/null) 2>/dev/null || { cat > watch.sh; '
+        ph.sh('cd %s && touch lease && echo %d %d %d > limits && { kill -0 $(cat watch 2>/dev/null) 2>/dev/null || { cat > watch.sh; '
               'cd /; setsid sh %s/watch.sh > /dev/null 2>&1 < /dev/null & echo $! > %s/watch; }; }' % (
-                  ph.there, floor, LEASE, ph.there, ph.there), text.encode())
+                  ph.there, floor, LEASE, ph.hot, ph.there, ph.there), text.encode())
     return said == 'ours'
 
 
@@ -686,6 +688,8 @@ def cmd_run(a):
     shutil.rmtree(os.path.join(a.out, 'got'), ignore_errors=True)
     tree = Tree(a.build)
     ph = Phone(a.serial, a.dir)
+    ph.hot = round(a.hot * 10)
+    ph.hot = round(a.hot * 10)
     sha, tests = tree.commit(), selectable(tree, max(a.lanes, a.most_lanes))
     lack = [n for n in a.names if n not in tests]
     if lack:
@@ -808,6 +812,7 @@ def main(argv):
             ('--cc', dict(default='', help="the NDK's clang (default: the newest NDK's)")),
             ('--cpu', dict(default='-march=armv8-a', help='the flag of the CPU ctil is compiled for'))]
     lanes = [('--lanes', dict(type=int, default=1)),
+             ('--hot', dict(type=float, default=BATTERY_HOT, help='degrees C of the battery that end a batch; 0: no limit of ours')),
              ('--mem-floor', dict(type=int, default=MEM_FLOOR, help='MiB of memory that stay free, else a batch ends')),
              ('--mem-start', dict(type=int, default=MEM_START, help='MiB over that for each test that starts'))]
     add('where', serial)
@@ -829,6 +834,8 @@ def main(argv):
         for k in ('lanes', 'screen_lanes', 'timeout', 'speed', 'mem_floor', 'mem_start'):
             if getattr(a, k, 1) <= 0:
                 raise Refused('--%s %s is not above 0' % (k.replace('_', '-'), getattr(a, k)))
+        if not 0 <= getattr(a, 'hot', 0) < 1000:
+            raise Refused('--hot %s is no temperature in degrees C: 0 (no limit) or above, the default %d' % (a.hot, BATTERY_HOT))
         if a.cmd == 'where':
             print(Phone(a.serial).serial)
             return 0
