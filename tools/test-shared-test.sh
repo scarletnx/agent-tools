@@ -221,6 +221,106 @@ rc=$?
 echo "$out"
 [ $rc = 0 ] || fail=1
 
+# ---- learned speeds, ends counted, a second copy: made-up hosts and times, offline
+out=$(python3 -I - "$TOOLS/shared-test.py" "$T" <<'PY' 2>&1
+import importlib.util, os, sys, threading, time, types
+spec = importlib.util.spec_from_file_location('st', sys.argv[1])
+st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
+T, bad = sys.argv[2], []
+def ok(name, cond):
+    print(('ok   ' if cond else 'FAIL ') + name)
+    if not cond: bad.append(name)
+def unit(n, w): 
+    u = st.Unit([n], [n], [], w, False, 1); u.max_test = w; return u
+def host(n, **kw):
+    return dict({'name': n, 'gpu': False, 'speed': 1.0, 'lanes': 1, 'registered': None}, **kw)
+
+# the state
+L = st.Learned(os.path.join(T, 'learned', 'speed-state.json'))
+s, o, words = L.numbers('tiny', 0.45)
+ok('learned: nothing measured, the hosts file\'s speed, and said', (s, o) == (0.45, 0.0) and 'nothing measured' in words)
+for v in (0.3, 0.31, 9.0):
+    L.add('tiny', v, 100.0)
+ok('learned: the median of what was measured', L.numbers('tiny', 0.45)[:2] == (0.31, 100.0))
+ok('learned: the reference machine keeps its hand speed', L.numbers('tiny', 1.0, True)[0] == 1.0)
+ts = [threading.Thread(target=lambda: [st.Learned(L.path).add('many', 1.0) for _ in range(5)]) for _ in range(6)]
+[t.start() for t in ts]; [t.join() for t in ts]
+ok('learned: writers at once lose nothing', len(L.read()['many']['speed']) == 30 and L.read()['tiny']['speed'] == [0.3, 0.31, 9.0])
+got = {'a': ('pass', 20.0, ''), 'b': ('pass', 10.0, ''), 'c': ('fail', 1.0, '')}
+ok('learned: speed from the reference\'s weights only, the rest of the batch time beside the tests',
+   st.samples(got, {'a': 10.0, 'b': 99.0, 'c': 5.0}, {'a', 'c'}, 70.0, 1) == (0.5, 39.0))
+ref = set()
+os.makedirs(os.path.join(T, 'arch', 'd', 'r'))
+open(os.path.join(T, 'arch', 'd', 'r', 'report.tsv'), 'w').write('a\tpass\tws\t10\na\tpass\ttiny\t90\nb\tpass\ttiny\t90\n')
+w = st.past_weights({'archive': os.path.join(T, 'arch')}, {'ws': 1.0, 'tiny': 0.5}, {'ws'}, ref)
+ok('learned: a test this machine timed takes that weight alone', w == {'a': 10.0, 'b': 45.0} and ref == {'a'})
+
+# who ends it first
+big = unit('big', 300.0)
+gh, ws = host('gh', over=900.0), host('ws')
+ok('end: a queued GitHub is left the last test to a busy machine that ends it first',
+   st.pick_batch([big], 'gh', 1, [gh, {**ws, 'free_in': 100.0}], 0) == [])
+ok('end: ... which takes it when free', st.pick_batch([big], 'ws', 1, [gh, ws], 0) == [big])
+ok('end: ... GitHub takes it when the other is busy for longer', st.pick_batch([big], 'gh', 1, [gh, {**ws, 'free_in': 2000.0}], 0) == [big])
+sim, left = st.simulate([unit('t%d' % i, 60.0) for i in range(20)], [ws, host('tiny', speed=0.3, over=300.0)], 0)
+ok('end: the plan does not hand the slow host what outlasts the fast one', not left and max(e for _, _, e, _ in sim) <= 1200.0)
+ok('end: the horizon counts when each host can begin', st.horizon(100.0, [host('a'), host('b', over=1000.0)]) == 100.0
+   and st.horizon(100.0, [host('a'), host('b')]) == 50.0)
+
+ok('learned: a slower measured speed forbids nothing the hosts file allows',
+   st.capable(unit('h', 900.0), host('d', speed=0.5, guard=0.9), 1800) == '' and st.capable(unit('h', 900.0), host('d', speed=0.5), 1800) != '')
+
+# a second copy
+ok('copy: a fast idle host takes over a late batch', st.takeover(ws, [(1, [big], 2000.0)], 0) == 1)
+ok('copy: not one that ends about as soon', st.takeover(ws, [(1, [big], 350.0)], 0) is None)
+ok('copy: not one it cannot run', st.takeover(ws, [(1, [st.Unit(['g'], [], [], 9.0, True, 1)], 2000.0)], 0) is None)
+ok('copy: a late batch needs half again', st.remaining(100.0, 40.0) == 60.0 and st.remaining(100.0, 1000.0) == 500.0)
+
+# a real batch on this machine that is called off
+F = os.path.join(T, 'copy'); os.makedirs(F)
+st.say = lambda text: print('     ' + text)
+st.board = lambda *a, **k: None
+st.run_script = lambda h, names, *a, **k: ('echo $$ > %s/pid; sleep 60\n' % F if h.name == 'slow' else 'true\n') + 'echo "@@EXIT 0"\n'
+def fetch(h, dest):
+    os.makedirs(dest, exist_ok=True)
+    p = os.path.join(dest, 'plain.xml')
+    open(p, 'w').write('<testsuite><testcase name="big" time="6" status="run"/></testsuite>')
+    return [p]
+st.fetch_junit = fetch
+hs = []
+for n, speed in (('slow', 0.1), ('fast', 1.0)):
+    h = st.Host(n, {'repo': F, 'src': F, 'build': F, 'speed': speed, 'cap': 1, 'lock': '/bin/true'}, 'ps3')
+    h.state, h.lock = 'ready', ''
+    hs.append(h)
+slow, fast = hs
+a = types.SimpleNamespace(timeout=0, min_batch=1.0)
+big = unit('big', 6.0)
+run = st.Run(a, hs, [big], 'f' * 40, F, types.SimpleNamespace(k=1), learned=st.Learned(F + '/state.json'), weights={'big': 6.0}, ref={'big'})
+run.logdir = F
+run.queue = []
+run.nbatch = 1
+run.inflight[1] = (slow, [big])
+run.fly(1, slow, [big], 1)
+t = threading.Thread(target=run.run_batch, args=(slow, 1, [big], 1)); t.start()
+for _ in range(200):
+    if os.path.exists(F + '/pid') and run.flying[1]['proc']: break
+    time.sleep(0.05)
+with run.cond:
+    second = run.take_over(fast, {**fast.view(), 'lanes': 1})
+ok('copy: the idle host gets the batch, once', second and second[0] == 2 and run.take_over(fast, fast.view()) is None)
+t0 = time.time()
+run.run_batch(fast, 2, second[1], 1)
+t.join(20)
+ok('copy: the other one is stopped', not t.is_alive() and time.time() - t0 < 20)
+ok('copy: the first result counts, nothing goes back to the queue, no strike',
+   run.results['big'][1] == 'fast' and not run.queue and not run.inflight and slow.strikes == 0 and not run.errors)
+sys.exit(1 if bad else 0)
+PY
+)
+rc=$?
+echo "$out"
+[ $rc = 0 ] || fail=1
+
 # ---- a fake xspe and a fake machine
 F=$T/fake; mkdir -p "$F/bin" "$T/area/build" "$T/archive"
 cat > "$F/tests.json" <<'J'

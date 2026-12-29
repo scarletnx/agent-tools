@@ -32,7 +32,7 @@ Exit 0 when every NAME passed, 1 when one did not, 2 refused, 3 GitHub could not
 counts), 4 GitHub takes no request now, nothing was started, and the last line is "@@LATER T", when it does again (seconds since
 1970); `watch` 9 when there is no answer. Results that are ready are waited for past such a time."""
 import argparse, base64, contextlib, datetime, fcntl, getpass, hashlib, importlib.util, json, lzma, math, os, re, shutil, socket
-import subprocess, sys, tempfile, time
+import signal, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 spec = importlib.util.spec_from_file_location('phone_tests', os.path.join(HERE, 'phone-tests.py'))
@@ -633,7 +633,17 @@ def cmd_run(a):
         return 'every part is done' if len(done) == len(parts) + len(in_trees) else ''
     # Smart initial wait scaled by LOOK (default 30s -> 60s kept / 120s ctil-build / 180s tree)
     initial_wait = (6 if in_trees else 2 if kept else 4) * LOOK
+    def called_off(signum, frame):  # a run called off is cancelled there, and never sent again
+        signal.signal(signum, signal.SIG_IGN)
+        try:
+            gh('run', 'cancel', m[1], '--repo', a.repo, timeout=8, tries=1)
+            print('github: stopped, %s cancelled' % m[0], flush=True)
+        except (Later, NoAnswer) as e:
+            print('github: stopped, and %s was not cancelled: %s' % (m[0], e), flush=True)
+        sys.exit(143)
+    before = signal.signal(signal.SIGTERM, called_off)
     conclusion = wait(m[0], a.timeout + (9000 if in_trees else 1800), progress, initial_wait=initial_wait)
+    signal.signal(signal.SIGTERM, before)
     with tempfile.TemporaryDirectory() as tmp:
         try:
             while True:

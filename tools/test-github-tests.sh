@@ -184,6 +184,7 @@ elif a[:2] == ['api', 'graphql']:
         suite = {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
                  'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}
         print(json.dumps({'data': {al: {'checkSuite': suite} for al in aliases}}))
+    elif os.path.exists(F + '/hang'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'QUEUED', 'conclusion': None, 'checkRuns': {'nodes': []}}}}}))
     elif os.path.exists(F + '/busy'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
         {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}, {'name': 'results', 'status': 'QUEUED', 'conclusion': None}]}}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
@@ -265,6 +266,10 @@ check "run: ... it is waited for GITHUB_TESTS_WAY seconds at most, and that is s
 touch "$T/noland"; out=$($RUN good 2>&1); rc=$?; rm "$T/noland"
 check "run: ... and when GitHub does not say, the round goes, said" '[ $rc = 0 ] && has "whether a landing waits for machines is not known" "$out" && has "1 passed, 0 did not" "$out"'
 
+# a round that is called off (another host gave its results) is cancelled on GitHub
+: > "$T/gh.log"; touch "$T/hang"; $RUN good > "$T/off.log" 2>&1 & off=$!
+for _ in $(seq 100); do grep -q "actions/runs/" "$T/off.log" && break; sleep 0.1; done; sleep 0.5; kill -TERM $off; wait $off; rc=$?; rm "$T/hang"; out=$(cat "$T/off.log")
+check "run: stopped with SIGTERM, its run is cancelled there, exit 143" '[ $rc = 143 ] && grep -q "^run cancel " "$T/gh.log" && has "cancelled" "$out"'
 mkdir -p "$T/out/got"; echo old > "$T/out/got/old.github"; : > "$T/gh.log"; touch "$T/limit"; out=$($RUN good 2>&1); rc=$?
 check "run: the account's requests are used up: exit 4 and until when, asked for once, and no older output is left" \
     '[ $rc = 4 ] && [[ $(tail -1 <<<"$out") =~ ^@@LATER\ [0-9]+$ ]] && [ "$(grep -c "^workflow run" "$T/gh.log")" = 0 ] && [ "$(grep -c "machines.yml/runs" "$T/gh.log")" = 1 ] && [ ! -e "$T/out/got/old.github" ]'
