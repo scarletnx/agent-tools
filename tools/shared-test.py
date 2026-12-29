@@ -36,6 +36,9 @@ workstation takes only what no other host of the run can (the GPU's tests, a run
 line with it. A slower host leaves a unit that would outlast the rest of the queue there and take it more than twice as long as on another host with room. JUnit files and logs come back over ssh. A host that cannot be reached, or fails a batch twice, is
 reported and its units go back to the queue.
 
+A host with "runs": N takes the batches of N runs at a time: a weak machine gives one run every lane it has ("runs": 1)
+in place of a lane to each of three. The other runs go on elsewhere, and take it once it is free.
+
 A host with "adb" (a phone's serial) in the place of "ssh" is an Android phone: its tests are read from this machine's
 tree and run here, and only their ctil runs on the phone (phone-tests.py, which says which tests that can be). One that
 is not connected is said and left out, unless --hosts names it. A run whose hosts are phones alone takes one of the
@@ -665,6 +668,10 @@ class Host:
                 name, self.hot))
         self.over = 0.0    # seconds a batch takes here beside its tests (Learned)
         self.cap = int(cfg.get('cap', 0))
+        self.runs = cfg.get('runs', 0)  # the runs whose batches it takes at once; 0: as many as have room
+        if not isinstance(self.runs, int) or isinstance(self.runs, bool) or self.runs < 0:
+            raise Refused('host %s: "runs" %r is no whole number: 0 (as many runs as have room, the default) or more' % (
+                name, self.runs))
         self.nice = int(cfg.get('nice', 0))
         self.pin = cfg.get('pin', '')
         self.gpu = bool(cfg.get('gpu', False))
@@ -1115,10 +1122,14 @@ def host_room(h, probe, line, held=0, by=()):
     """(lanes, kinds, why): the room host H (cap, gpu) has now, from its PROBE, lock.sh LINE (None: no lock.sh) and
     the HELD lanes other runs' batches hold there (BY: whose)"""
     lanes = room_of(probe, h.cap, held)
+    if h.runs and len(by) >= h.runs:  # a weak host works for few runs at a time, with every lane it has
+        lanes = 0
     kinds = (False, True) if h.gpu or h.github else (False,)
     why = 'load %.2f, %d running, %d CPUs' % (probe['load'], probe['run'], probe['ncpu'])
     if held:
         why += ', %d lanes held by other runs (%s)' % (held, ', '.join(by))
+        if h.runs and len(by) >= h.runs:
+            why += ', "runs" %d' % h.runs
     if line is not None:
         builds, gpu = lock_room(line)
         why += '; lock.sh: ' + line
