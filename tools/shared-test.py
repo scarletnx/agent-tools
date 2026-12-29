@@ -1797,7 +1797,7 @@ class Run:
                 self.errors.append(why)
                 for u in [] if twin else batch:  # the other copy has them
                     u.tries += 1
-                    if err is None and not cut:
+                    if err is None and (not cut or h.adb and re.search(r'does not answer, after one adb reconnect', text)):
                         u.excluded.add(h.name)
                     if u.tries >= MAX_TRIES:
                         self.notrun.append((u, 'sent back %d times; last: %s' % (u.tries, why)))
