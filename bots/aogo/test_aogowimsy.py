@@ -6594,6 +6594,7 @@ class Listed(Owned):
         self.lines = [f'phanie#0001 {FLUXER_FRIEND} <@{FRIEND}>']
         self.author = self.ACCORD
         self.broken = False
+        self.version = 'v1'
         discord = self.bot.discord
 
         def listed(method, path, *args, **kwargs):
@@ -6601,7 +6602,7 @@ class Listed(Owned):
                 return discord(method, path, *args, **kwargs)
             if self.broken:
                 raise aw.DiscordError('Missing Access')
-            content = '\n'.join(['Fluxer account list v1: which', 'To get on it', *self.lines])
+            content = '\n'.join([f'Fluxer account list {self.version}: which', 'To get on it', *self.lines])
             return [{'content': content, 'author': {'id': self.author}}]
 
         self.bot.discord = listed
@@ -6631,6 +6632,8 @@ class Listed(Owned):
             ('DraVee', 'no account tag'),
             ('phanie#0001 (@stranger#0002)', 'stranger#0002 is on the public list 0 times'),
             ('phanie#0001 (webhook)', 'no account tag'),
+            ('[F] hi (unverified)', 'no account tag'),
+            ('hi (@x (@phanie#0001) (unverified)', 'no account tag'),
             ('x (@phanie#0001) (webhook)', 'no account tag'),
             ('[' + 'a' * 61 + '] x (@phanie#0001)', 'no account tag'),
         ):
@@ -6643,6 +6646,8 @@ class Listed(Owned):
         for application in (None, BOT):
             self.assertNotIn('bridged', self.heard('phanie#0001', application))
         self.author = OTHER_PERSON
+        self.assertIn('0 times', self.heard('phanie#0001')['bridged']['via'])
+        self.author, self.version = self.ACCORD, 'v10'
         self.assertIn('0 times', self.heard('phanie#0001')['bridged']['via'])
 
     def test_a_tag_listed_twice_is_no_ones_and_a_list_that_cannot_be_read_is_said(self):

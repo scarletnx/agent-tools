@@ -3157,7 +3157,7 @@ class Wimsy:
         text = '\n'.join(
             item['content']
             for item in page
-            if item['author']['id'] == bot and not item.get('webhook_id') and item['content'].startswith(LIST_HEADER)
+            if item['author']['id'] == bot and not item.get('webhook_id') and item['content'].startswith(f'{LIST_HEADER}:')
         )
         found = [(fluxer, discord) for listed, fluxer, discord in LIST_LINE.findall(text) if listed == tag]
         if len(found) != 1:
