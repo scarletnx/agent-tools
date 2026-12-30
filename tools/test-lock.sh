@@ -1019,6 +1019,9 @@ case_load_wait() { # with the CPUs split a measurement waits for the load on its
         "! grep -q 'builds and tests of the builds. lane' '$T/derr' && grep -q 'LOCK_DRAIN=5 has no effect since 2026-12-03' '$T/derr'"
     kill "$p"; wait "$p"; go long; wait
     export LOCK_MEASURE_CPUS= LOCK_BUILD_CPUS=
+    # A child of the terminated split measurement can still hold its descriptor.
+    # Drain it before counting writers, or the build can beat the new measurement.
+    flock -w 15 -x "$T/cpu.lock" true || { echo "FAIL previous CPU writer did not drain"; return 1; }
     LOCK_LOAD_WAIT=0.02 LOAD_MAX=0 bash "$L" measure touch "$T/ran" 2> "$T/lerr" & p=$!
     wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ]"
     timeout 15 bash "$L" build sh -c "$(stamp b)"; rc=$?

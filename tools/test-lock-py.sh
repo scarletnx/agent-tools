@@ -861,6 +861,12 @@ out=$(CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLO
     python3 "$TOOLS/lock.py" --host gh build ctest --test-dir "$T/gh-bld" -R '^kit_ps3_smoke$' 2>&1); rc=$?
 check "CLI --host gh build with tests-not-there match refused with exit 2" '[ $rc = 2 ] && has "gh skipped: tests-not-there:" "$out"'
 
+# Route only spills when local capacity is scarce. Hold it busy for both
+# the negative controls and the default cache, independent of host load.
+CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 LOCK_MEASURE_REQUEUE_AFTER=0 \
+    python3 "$TOOLS/lock.py" measure sh -c "touch '$T/cache.on'; until [ -e '$T/cache.go' ]; do sleep 0.05; done" & cache_pid=$!
+wait_for "[ -e '$T/cache.on' ]"
+
 # (e) Non-default CMakeCache build options (XSPE_MODE, XSPE_GPU, XSPE_GPUS, XSPE_PLATFORM, XSPE_HOST, XSPE_INTERP)
 #     stay local and report the differing variable instead of running on shared-test's default tree.
 for spec in \
@@ -891,5 +897,7 @@ out=$(PATH="$T/gh-bin:$PATH" CLAUDE_LOCK_DIR="$T/gh-locks" LOCK_ENGINE=python LO
     python3 "$TOOLS/lock.py" route ctest --test-dir "$T/gh-bld-def" -R '^ctil_value$' 2>&1); rc=$?
 check "default XSPE_MODE/GPU/PLATFORM/INTERP in CMakeCache still auto-routes" \
     '[ $rc = 0 ] && has "decision: shared-test" "$out"'
+
+touch "$T/cache.go"; wait "$cache_pid"
 
 [ "$fail" = 0 ] && echo "test-lock-py: all ok" || { echo "test-lock-py: FAILED"; exit 1; }
