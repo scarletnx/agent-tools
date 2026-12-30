@@ -713,6 +713,54 @@ case_hold() { # hold keeps the CPU lock shared for another process until it ends
     check "a hold without --pid is refused (exit $rc)" "[ $rc = 2 ]"
 }
 
+case_line_priority() {
+    export LOAD_MAX=1000
+    LOCK_LABEL=anchor lkl build sh -c "$(hold_until anchor)" &
+    wait_for "[ -e '$T/anchor' ]"
+    LOCK_PATIENCE=0 LOCK_LABEL=early LOCK_PRIORITY=low lkl measure sh -c "$(stamp low)" &
+    defers_by early
+    LOCK_LABEL=fill LOCK_PRIORITY=low lkl build sh -c "$(hold_until fill)" &
+    wait_for "[ -e '$T/fill' ]"
+    go anchor
+    wait_for "is_state early asks"
+    LOCK_PRIORITY=urgent LOCK_LABEL=coordinator-build-landing lkl build sh -c "$(stamp landing)" &
+    check "an urgent build passes a low measurement during the drain" \
+        "wait_for \"[ -s '$T/landing' ]\" && [ ! -e '$T/fill.end' ]"
+    go fill
+    wait
+
+    LOCK_LABEL=anchor2 lkl build sh -c "$(hold_until anchor2)" &
+    wait_for "[ -e '$T/anchor2' ]"
+    LOCK_PATIENCE=0 LOCK_LABEL=early2 LOCK_PRIORITY=low lkl measure sh -c "$(stamp low2)" &
+    defers_by early2
+    LOCK_PRIORITY=urgent LOCK_LABEL=coordinator-build-newer lkl measure sh -c "$(stamp urgent)" &
+    wait_for "is_state coordinator-build-newer defers"
+    go anchor2
+    wait
+    check "a newer urgent measurement beats the low one" "before urgent low2"
+}
+
+case_line_load() {
+    local one two
+    export LOAD_MAX=0 LOCK_LOAD_WAIT=0.02
+    LOCK_LABEL=anchor lkl build sh -c "$(hold_until anchor)" &
+    wait_for "[ -e '$T/anchor' ]"
+    LOCK_PATIENCE=0 LOCK_LABEL=one bash "$L" measure touch "$T/ran" 2>"$T/one.log" & one=$!
+    defers_by one
+    LOCK_LABEL=two bash "$L" measure touch "$T/ran" 2>"$T/two.log" & two=$!
+    wait_for "is_state two defers"
+    go anchor
+    wait_for "[ \$(inkernel cpu HOLDS WRITE) = 1 ]"
+    # Keep the second snapshot visible across the handoff, independent of scheduling.
+    kill -STOP "$two"
+    LOCK_PRIORITY=low LOCK_LABEL=queued lkl build sh -c "cat '$T/one.log' '$T/two.log' > '$T/entry'; $(stamp build-start)" &
+    check "a load timeout lets a build in despite the other waiting measurement" \
+        "wait_for \"[ -s '$T/build-start' ]\" && [ \$(grep -c 'stayed busy' '$T/entry') = 1 ] && [ ! -e '$T/ran' ]"
+    kill "$one" "$two"
+    kill -CONT "$two" 2>/dev/null || :
+    wait
+}
+
 case_measure_line() {
     export LOAD_MAX=1000 LOCK_RETRY=30
     LOCK_LABEL=anchor lkl build sh -c "$(hold_until anchor)" &
@@ -2924,7 +2972,7 @@ case_device() { # a device: those that share it run together; one that wants it 
 
 cases="device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu late race shared stale gpu_kill gpu_shared
-    busy notice hold patience measure_line retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
+    busy notice hold patience measure_line line_priority line_load retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared

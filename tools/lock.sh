@@ -77,7 +77,7 @@
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
 #                           builds never wait for a measurement, and without the split they give way as before
 # LOCK_PATIENCE (minutes, default 5): the first exclusive to run out of patience opens the CPU queue to shared
-# work until the shared holders it found finish. Then admissions close and the measurements go in arrival order.
+# work until the shared holders it found finish. Then priority applies again, with FIFO among measurements of equal rank.
 # LOCK_RETRY (minutes, default 15): still accepted and checked. The last original holder leaving now ends backfill.
 # LOCK_DRAIN (minutes, default 2): read and checked, with no effect since 2026-12-03 (T748): a measurement no longer
 # waits for the builds' lane to end; it moves the builds onto their CPUs and runs beside them.
@@ -801,9 +801,9 @@ aged_wait() { # PID: does request PID wait at a level that its wait gave it (its
     started "$1"; [ "$since" = "$s" ]
 }
 asked_before() { [ "$1" -lt "$since0" ] || { [ "$1" = "$since0" ] && [ "$2" -lt "$$" ]; }; } # SINCE PID: before this one
-gives_way() { # MINE THEIRS RANK [SINCE PID STATE]: does this request, of kind MINE, give way to one of kind THEIRS at
+gives_way() { # MINE THEIRS RANK [SINCE PID]: does this request, of kind MINE, give way to one of kind THEIRS at
     # rank RANK? A shared one gives way to an exclusive one of its rank or higher; an exclusive one to a higher rank, and
-    # to an exclusive one of its own rank that asked first (SINCE, then PID) and does not defer. The kernel hands a freed
+    # to an exclusive one of its own rank that asked first (SINCE, then PID). The kernel hands a freed
     # lock to any of its waiters, so without that an urgent amberlith waited from 13:50 behind urgent jobs that asked
     # after it (2026-11-18): the one the kernel picks gives the lock back to the first, which takes it
     if [ "$1" = shared ]; then
@@ -812,7 +812,7 @@ gives_way() { # MINE THEIRS RANK [SINCE PID STATE]: does this request, of kind M
         asked_before "$4" "$5"; return
     fi
     [ "$3" -gt "$mine" ] && return 0
-    [ "$3" = "$mine" ] && [ -n "${4:-}" ] && [ "${6:-}" != defers ] || return 1
+    [ "$3" = "$mine" ] && [ -n "${4:-}" ] || return 1
     [ "$2" = exclusive ] || aged_wait "$5" || return 1
     asked_before "$4" "$5"
 }
@@ -823,28 +823,34 @@ defers() { # PID LOCK: does request PID wait for LOCK deferring, its LOCK_PATIEN
     started "$1"; [ "$since" = "$s" ]
 }
 
-outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (cpu or gpu)? A request of this
-    # version marks itself while it waits, and a shared one keeps its mark while it runs (no exclusive one can hold
-    # the lock then); the kernel's queue adds the requests from before levels, as medium. A shared request gives
-    # no way to an exclusive one that defers: that one waits in the kernel's queue as well, and is passed over there.
+# Share the existing two-second retry delay with every measurement. Publish before
+# releasing the exclusive lock so even the next kernel waiter observes the gap.
+load_gap=2
+load_backoff() {
+    local at now
+    read -r at 2>/dev/null < "$LOCKDIR/load-backoff" || return 1
+    [[ $at =~ ^[0-9]+$ ]] || return 1
+    now=${EPOCHREALTIME/[.,]/}
+    (( now >= at && now - at < load_gap * 1000000 ))
+}
+
+outranked() { # LOCK KIND: should this request yield to a waiter?
     local lock=$1 kind=$2 f p k l s state rest fk
-    if [ "$lock" = cpu ] && measurement_line; then
-        if [ "$kind" = shared ]; then
-            # Check the holders here too: a build can arrive before the waiters wake up.
+    if [ "$lock" = cpu ]; then
+        if load_backoff; then [ "$kind" = exclusive ]; return; fi
+        if [ "$kind" = shared ] && measurement_line; then
             cpu_holders
-            ! blocked "$line_holders"
-        else
-            asked_before "$line_since" "$line_first"
+            blocked "$line_holders" && return 1
         fi
-        return
     fi
+    # Once the original holders leave, even marks still saying defers compete
+    # by level and arrival time. Their owners may not have woken up yet.
     for f in "$P"/*."$lock"; do
         p=${f##*/}; p=${p%%.*}
         [ "$p" = "$$" ] && continue
         read -r k l s state rest 2>/dev/null < "$f" || continue
         started "$p"; [ "$since" = "$s" ] || continue
-        [ "$kind$state" = shareddefers ] && continue
-        prank "$p" "$l"; gives_way "$kind" "$k" "$r" "$s" "$p" "$state" && return 0
+        prank "$p" "$l"; gives_way "$kind" "$k" "$r" "$s" "$p" && return 0
     done
     if [ "$lock" = cpu ]; then
         fk=$CPUK
@@ -862,7 +868,6 @@ outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (c
         if [ "$5" = WRITE ]; then k=exclusive; else k=shared; fi
         [ "$kind$k" = sharedshared ] && continue
         level_of "$6"
-        [ "$kind" = shared ] && [ -n "$rq" ] && defers "$rq" "$lock" && continue
         if [ -n "$rq" ]; then
             prank "$rq" "$lv"; started "$rq"
             if [ "$kind" = shared ]; then gives_way "$kind" "$k" "$r" "$since" "$rq" && return 0; continue; fi
@@ -930,18 +935,15 @@ blocked() { # SNAPSHOT: is any original holder still in cpu_holders' list?
     return 1
 }
 
-measurement_line() { # Oldest live request and earliest snapshot, from atomic CPU marks (see xmark).
+measurement_line() { # Count live requests and find the earliest snapshot, from atomic CPU marks (see xmark).
     local f p k l s state w a d next pat pm rm holders
-    line_at= line_holders= line_first= line_count=0
+    line_at= line_holders= line_count=0
     for f in "$P"/*.cpu; do
         read -r k l s state w a d next pat pm rm holders 2>/dev/null < "$f" || continue
         [ "$k" = exclusive ] || continue
         p=${f##*/}; p=${p%.cpu}
         started "$p"; [ "$since" = "$s" ] || continue
         line_count=$((line_count + 1))
-        if [ -z "$line_first" ] || (( s < line_since || (s == line_since && p < line_first) )); then
-            line_first=$p line_since=$s
-        fi
         [ -n "$holders" ] && [ "$holders" != - ] && [ "$d" -gt 0 ] || continue
         if [ -z "$line_at" ] || [ "$d" -lt "$line_at" ]; then
             line_at=$d line_holders=$holders
@@ -1416,7 +1418,7 @@ slot_outranked() { # does a request this one gives way to wait for a slot: a hig
             if is_infra "$p"; then [ -n "$infra" ] || return 0
             elif [ -n "$infra" ]; then continue; fi
         fi
-        gives_way exclusive exclusive "$r" "$s" "$p" "$state" && return 0
+        gives_way exclusive exclusive "$r" "$s" "$p" && return 0
     done
     return 1
 }
@@ -1529,6 +1531,7 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
     local prev_stat=${1:-} cur_stat busy_s nq underutil=0 trig_q=0 pfd f p k l s state at n rest q c label m cw now waited_s did=0
     [ "$mreq_after" -gt 0 ] || return 1
     [ "$deferred" = 0 ] || return 1
+    load_backoff && return 1
     measurement_line && return 1
     cpu_holders
     [ -n "$hs" ] && [ "$hx" = 0 ] || return 1
@@ -1799,7 +1802,7 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
             else
                 xmark yields
             fi
-            if asked_before "$line_since" "$line_first"; then sleep 1 8>&- 9>&-; continue; fi
+            if outranked cpu exclusive; then sleep 1 8>&- 9>&-; continue; fi
         elif [ "$now" -ge $((asked + patience)) ] && [ -n "$hs" ] && [ "$hx" = 0 ]; then
             deferred=$now blockers=$hs
             xmark defers
@@ -3062,7 +3065,9 @@ status() {
     local f b l
     date +%H:%M:%S
     show "$CPU" CPU cpu
-    if measurement_line; then
+    if load_backoff; then
+        printf '  Measurements retrying after high load; builds continue\n'
+    elif measurement_line; then
         cpu_holders
         local names= b noun=measurements
         [ "$line_count" != 1 ] || noun=measurement
@@ -3073,7 +3078,7 @@ status() {
         if [ -n "$names" ]; then
             printf '  %s %s waiting for %s to finish; builds continue\n' "$line_count" "$noun" "$names"
         else
-            printf '  %s %s waiting for admitted work to finish; new builds wait\n' "$line_count" "$noun"
+            printf '  %s %s waiting for admitted work to finish; builds of equal or lower priority wait\n' "$line_count" "$noun"
         fi
     fi
     show "$GPU" GPU gpu
@@ -3361,9 +3366,13 @@ case $mode in
             fi
             exec 7>&-
             [ -z "$whole" ] || { rm -f "$LOCKDIR/whole"; exec 6>&-; }
+            if [ "$rc" = 2 ]; then
+                printf '%s\n' "${EPOCHREALTIME/[.,]/}" > "$LOCKDIR/load-backoff.$$" &&
+                    mv -f "$LOCKDIR/load-backoff.$$" "$LOCKDIR/load-backoff"
+            fi
             flock -u 8
             [ "$rc" = 2 ] || continue
-            sleep 2 8>&- 9>&- # the builds that waited for it go first
+            sleep "$load_gap" 8>&- 9>&- # the builds that waited for it go first
         done
         pin=(); [ -n "$MC" ] && pin=(taskset -c "$MC")
         [ -n "$inner" ] || jobs_grant $$ "$mode" || exit 2
