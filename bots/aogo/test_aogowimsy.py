@@ -58,6 +58,16 @@ OTHER_EMOJI = 'wimsyother:600000000000000002'
 YES, NO, EYES, THUMBS, HOURGLASS, QUESTION = aw.YES, aw.NO, aw.EYES, aw.THUMBS, aw.HOURGLASS, aw.QUESTION
 OWNERS = f':{aw.WIMSY}:'  # the owner's custom emoji, as discord_react takes it
 DRAWN_IDS = {name: f'6000000000000001{n:02d}' for n, name in enumerate(aw.DRAWN)}  # once uploaded to the server
+ANY_UNICODE = (  # outside MEANINGS: plain, toned, joined, a flag, a keycap, with a selector, a subdivision's flag
+    '\U0001f389',
+    '\U0001f44d\U0001f3fd',
+    '\U0001f468\u200d\U0001f469\u200d\U0001f467',
+    '\U0001f9d1\U0001f3fd\u200d\U0001f4bb',
+    '\U0001f1e7\U0001f1f7',
+    '1\ufe0f\u20e3',
+    '\u2764\ufe0f',
+    '\U0001f3f4\U000e0067\U000e0062\U000e0073\U000e0063\U000e0074\U000e007f',
+)
 CUSTOM = (
     ':wimsyaogo_eyes:, :wimsyaogo_done:, :wimsyaogo_thumbsup:, :wimsyaogo_no:, :wimsyaogo_working:, :wimsyaogo_unclear:'
 )
@@ -1569,7 +1579,7 @@ class Attachments(WithDiscord):
 
 
 class React(WithDiscord):
-    """discord_react and discord_unreact: a fixed few reactions, at once, on a message discord_read gives"""
+    """discord_react and discord_unreact: any one emoji, at once, on a message discord_read gives"""
 
     def put(self, channel, message, emoji):
         return self.fake.posts('PUT', f'/channels/{channel}/messages/{message}/reactions/{emoji}/@me')
@@ -1590,29 +1600,73 @@ class React(WithDiscord):
         self.assertEqual(self.logs[:2], [said, 'discord_react: reacted'])
         self.assertNotIn('can you look', ' '.join(self.logs))
 
-    def test_any_other_emoji_is_refused_naming_it_its_code_points_and_the_ones_taken(self):
+    def test_any_unicode_emoji_goes_on_and_comes_off(self):
         asked = self.fake.say(GENERAL, OWNER, 'hello')
-        taken = (
-            f'not one AogoWimsy reacts with: it takes {CUSTOM}, {EYES}, {YES}, {THUMBS}, {NO}, {HOURGLASS}, {QUESTION}, '
-            ':wimsyaogo:'
+        for emoji in ANY_UNICODE:
+            with self.subTest(emoji=ascii(emoji)):
+                got = self.tool('discord_react', channel=GENERAL, message=asked, emoji=emoji)
+                self.assertEqual(got, {'status': 'reacted', 'channel': GENERAL, 'message': asked, 'emoji': emoji})
+                self.assertEqual(self.fake.reactions[asked][emoji], [BOT])
+                again = self.tool('discord_react', channel=GENERAL, message=asked, emoji=emoji)
+                self.assertEqual(again['status'], 'already there')
+                gone = self.tool('discord_unreact', channel=GENERAL, message=asked, emoji=emoji)
+                self.assertEqual(gone['status'], 'removed')
+        self.assertEqual(self.fake.reactions[asked], {})
+        letter = '\U0001f1e6'  # a regional indicator alone: a reaction, no quick reply
+        self.assertEqual(self.tool('discord_react', channel=GENERAL, message=asked, emoji=letter)['status'], 'reacted')
+
+    def test_what_is_no_single_emoji_is_refused_naming_it_and_its_code_points(self):
+        asked = self.fake.say(GENERAL, OWNER, 'hello')
+        takes = (
+            'not one emoji alone: it takes a unicode one (with U+FE0F where it is text without it), or a custom one as '
+            ':name:, <:name:id>, <a:name:id> or name:id'
         )
         party, selector = chr(0x1F389), chr(0xFE0F)
         cases = (
-            (party, f'emoji is "{party}" (U+1F389), {taken}'),
-            (THUMBS + selector, f'emoji is "{THUMBS}{selector}" (U+1F44D U+FE0F), {taken}'),
-            ('wimsyaogo', f'emoji is "wimsyaogo", {taken}'),
-            ('wimsyaogo_eyes', f'emoji is "wimsyaogo_eyes", {taken}'),
-            (':wimsytetoutau:', f'emoji is ":wimsytetoutau:", {taken}'),
-            (WIMSY, f'emoji is "{WIMSY}", {taken}'),
-            ('', f'emoji is "", {taken}'),
-            (5, f'emoji is 5, {taken}'),
+            (THUMBS + selector, f'emoji is "{THUMBS}{selector}" (U+1F44D U+FE0F), {takes}'),
+            (party * 2, f'emoji is "{party * 2}" (U+1F389 U+1F389), {takes}'),
+            ('wimsyaogo', f'emoji is "wimsyaogo", {takes}'),
+            ('../x', f'emoji is "../x", {takes}'),
+            (':a:600000000000000001', f'emoji is ":a:600000000000000001", {takes}'),
+            ('', f'emoji is "", {takes}'),
+            (5, f'emoji is 5, {takes}'),
         )
         for tool in ('discord_react', 'discord_unreact'):
             for emoji, said in cases:
                 with self.subTest(tool=tool, emoji=emoji):
                     self.assertEqual(self.error(tool, channel=GENERAL, message=asked, emoji=emoji), said)
         self.assertEqual((self.fake.requests, self.fake.reactions), ([], {}))
-        self.assertIn(f'discord_react failed: emoji is "{party}" (U+1F389), {taken}', self.logs)
+
+    def test_a_custom_emoji_goes_by_each_of_its_forms_and_comes_off(self):
+        number = OTHER_EMOJI.split(':')[1]
+        self.fake.server_emojis = {GUILD: [{'id': number, 'name': 'wimsyother'}]}
+        asked = self.fake.say(GENERAL, OWNER, 'hi')
+        for form in (':wimsyother:', f'<:wimsyother:{number}>', f'<a:wimsyother:{number}>', OTHER_EMOJI):
+            with self.subTest(form=form):
+                got = self.tool('discord_react', channel=GENERAL, message=asked, emoji=form)
+                self.assertEqual((got['status'], got['emoji']), ('reacted', form))
+                self.assertEqual(self.fake.reactions[asked], {OTHER_EMOJI: [BOT]})
+                gone = self.tool('discord_unreact', channel=GENERAL, message=asked, emoji=form)
+                self.assertEqual((gone['status'], self.fake.reactions[asked]), ('removed', {}))
+
+    def test_an_unknown_name_is_refused_and_an_id_is_discords_to_refuse(self):
+        self.fake.guild_ids.append(OTHER_GUILD)
+        self.fake.server_emojis = {OTHER_GUILD: [{'id': OTHER_EMOJI.split(':')[1], 'name': 'wimsyother'}]}
+        asked = self.fake.say(GENERAL, OWNER, 'hi')
+        said = self.error('discord_react', channel=GENERAL, message=asked, emoji=':wimsyother:')
+        self.assertEqual(
+            said,
+            f'emoji is ":wimsyother:": the message\'s server ({GUILD}) has no emoji named wimsyother; for one of another '
+            'server give <:wimsyother:id> (<a:wimsyother:id> when animated); Discord takes it only when AogoWimsy may '
+            'use it',
+        )
+        in_dm = self.fake.say(DM, OWNER, 'in the DMs')
+        said = self.error('discord_react', channel=DM, message=in_dm, emoji=':wimsyother:')
+        self.assertIn('a DM has no server, so there is no emoji named wimsyother', said)
+        said = self.error('discord_react', channel=GENERAL, message=asked, emoji='<:gone:600000000000000077>')
+        self.assertTrue(said.endswith('Unknown Emoji (code 10014)'), said)
+        self.assertEqual(self.fake.reactions, {})
+        self.tool('discord_react', channel=GENERAL, message=asked, emoji=OTHER_EMOJI)  # by id: another server's goes
 
     def test_a_channel_it_may_not_read_is_refused_and_nothing_is_put(self):
         elsewhere = self.fake.say(OTHER, OWNER, 'in a channel not listed')
@@ -1701,7 +1755,7 @@ class React(WithDiscord):
         self.assertEqual(self.fake.reactions[theirs], {WIMSY: [OWNER, BOT]})
         self.assertEqual(self.emojis_asked(), 0)
         said = self.error('discord_react', channel=GENERAL, message=mine, emoji='wimsyother')
-        self.assertIn('emoji is "wimsyother", not one AogoWimsy reacts with', said)
+        self.assertIn('emoji is "wimsyother", not one emoji alone', said)
 
     def test_wimsyaogo_in_the_owners_dms_or_a_server_without_it_comes_from_another_server_it_is_in(self):
         self.fake.guild_ids.append(OTHER_GUILD)
@@ -1796,12 +1850,14 @@ class React(WithDiscord):
             HOURGLASS,
             QUESTION,
         ]
-        for name in ('discord_react', 'discord_unreact'):
+        for name in ('discord_react', 'discord_unreact', 'discord_quick'):
             emoji = tools[name]['inputSchema']['properties']['emoji']
-            self.assertEqual(emoji['enum'], [*quick, ':wimsyaogo:'])
+            self.assertEqual((emoji['type'], 'enum' in emoji), ('string', False))
+        for name in ('discord_react', 'discord_unreact'):
             self.assertEqual(tools[name]['inputSchema']['required'], ['channel', 'message', 'emoji'])
-        self.assertEqual(tools['discord_quick']['inputSchema']['properties']['emoji']['enum'], quick)
         self.assertEqual(tools['discord_quick']['inputSchema']['required'], ['channel', 'reply_to', 'emoji'])
+        for name in ('discord_react', 'discord_quick'):
+            self.assertIn(aw.ANY_OTHER, tools[name]['description'])
         names = tools['discord_emoji_upload']['inputSchema']['properties']['name']['enum']
         self.assertEqual(names, [name.strip(':') for name in CUSTOM.split(', ')])
         meanings = (
@@ -1814,7 +1870,7 @@ class React(WithDiscord):
         said = aw.instructions(self.settings)
         self.assertIn(
             "react to it with discord_react instead of posting, the server's emoji first, its unicode one only while "
-            f"that is not uploaded: {meanings}; and :wimsyaogo:, the owner's emoji",
+            f"that is not uploaded: {meanings}; and :wimsyaogo:, the owner's emoji; {aw.ANY_OTHER}",
             said,
         )
         self.assertIn(
@@ -1872,7 +1928,7 @@ class Drawn(WithDiscord):
 
 
 class Quick(WithDiscord):
-    """discord_quick: a reply of one emoji alone, posted at once; a text never"""
+    """discord_quick: a reply of one emoji alone, any, posted at once; a text never"""
 
     def test_one_emoji_alone_posts_at_once_replying_pinging_no_one_with_no_draft(self):
         self.fake.upload(*aw.DRAWN)
@@ -1895,28 +1951,70 @@ class Quick(WithDiscord):
         self.tool('discord_quick', channel=GENERAL, reply_to=asked, emoji=':wimsyaogo_eyes:')
         self.assertEqual(len(self.fake.posts('GET', f'/guilds/{GUILD}/emojis')), 2)  # asked at each custom one
 
-    def test_a_text_or_any_other_emoji_is_refused_and_nothing_is_posted(self):
+    def test_a_text_or_more_than_one_emoji_is_refused_and_nothing_is_posted(self):
         asked = self.fake.say(GENERAL, OWNER, 'is it merged?')
-        taken = (
-            "not one AogoWimsy posts alone; a text goes through discord_post and the owner's "
-            f'{YES}: it takes {CUSTOM}, {EYES}, {YES}, {THUMBS}, {NO}, {HOURGLASS}, {QUESTION}'
-        )
-        for emoji, said in (
-            ('done, merged', f'emoji is "done, merged", {taken}'),
-            (
-                f'{YES} merged',
-                f'emoji is "{YES} merged" (U+2705 U+0020 U+006D U+0065 U+0072 U+0067 U+0065 U+0064), {taken}',
-            ),
-            (OWNERS, f'emoji is ":wimsyaogo:", {taken}'),
-            (f'{EYES}{EYES}', f'emoji is "{EYES}{EYES}" (U+1F440 U+1F440), {taken}'),
+        for emoji in (
+            'done, merged',
+            f'{YES} merged',
+            f'{YES}merged',
+            f'{EYES}{EYES}',
+            f'{EYES}\u200b',
+            f'\u200b{EYES}',
+            f'{EYES} ',
+            f'{EYES}\u200d{EYES}',
+            '\U0001f1e6',
+            '\U0001f1e6\U0001f1e6',
+            '1',
+            '#',
+            '\u2139',
+            '',
+            ':wimsyaogo: ',
+            ':wimsyaogo::wimsyaogo:',
         ):
-            with self.subTest(emoji=emoji):
-                self.assertEqual(self.error('discord_quick', channel=GENERAL, reply_to=asked, emoji=emoji), said)
+            with self.subTest(emoji=ascii(emoji)):
+                said = self.error('discord_quick', channel=GENERAL, reply_to=asked, emoji=emoji)
+                self.assertTrue(said.startswith(f'emoji is {aw.shown(emoji)}'), said)
+                self.assertTrue(said.endswith(f"; a text goes through discord_post and the owner's {YES}"), said)
         said = self.error('discord_quick', channel=GENERAL, reply_to=asked, emoji=YES, text='merged')
         self.assertEqual(said, 'discord_quick has no argument "text"; it takes channel, reply_to, emoji')
         self.assertEqual(self.error('discord_quick', channel=GENERAL, emoji=YES), 'discord_quick needs reply_to')
         self.assertEqual(self.fake.requests, [])
         self.assertEqual(len(self.fake.messages[GENERAL]), 1)
+
+    def test_any_unicode_emoji_is_posted_as_it_is(self):
+        asked = self.fake.say(GENERAL, OWNER, 'is it merged?')
+        for emoji in ANY_UNICODE:
+            with self.subTest(emoji=ascii(emoji)):
+                got = self.tool('discord_quick', channel=GENERAL, reply_to=asked, emoji=emoji)
+                self.assertEqual((got['status'], self.fake.last(GENERAL)['content']), ('posted', emoji))
+
+    def test_a_custom_emoji_is_posted_only_as_discord_knows_it(self):
+        self.fake.guild_ids.append(OTHER_GUILD)
+        number, moving = OTHER_EMOJI.split(':')[1], '600000000000000008'
+        self.fake.server_emojis = {
+            GUILD: [{'id': moving, 'name': 'spin', 'animated': True}],
+            OTHER_GUILD: [{'id': number, 'name': 'wimsyother'}],
+        }
+        asked = self.fake.say(GENERAL, OWNER, 'is it merged?')
+        for form, content in (
+            (':spin:', f'<a:spin:{moving}>'),
+            (f'<:spin:{moving}>', f'<a:spin:{moving}>'),
+            (f'<:wimsyother:{number}>', f'<:wimsyother:{number}>'),
+            (f'<a:wimsyother:{number}>', f'<:wimsyother:{number}>'),
+            (OTHER_EMOJI, f'<:wimsyother:{number}>'),
+        ):
+            with self.subTest(form=form):
+                got = self.tool('discord_quick', channel=GENERAL, reply_to=asked, emoji=form)
+                self.assertEqual((got['status'], self.fake.last(GENERAL)['content']), ('posted', content))
+        count = len(self.fake.messages[GENERAL])
+        for form, said in (
+            (f'<:any_words_at_all:600000000000000077>', 'has an emoji of that id, and Discord would post its name'),
+            (f'<:any_words_at_all:{number}>', 'but that id is the emoji named wimsyother'),
+            (':wimsyother:', f"the message's server ({GUILD}) has no emoji named wimsyother"),
+        ):
+            with self.subTest(form=form):
+                self.assertIn(said, self.error('discord_quick', channel=GENERAL, reply_to=asked, emoji=form))
+        self.assertEqual(len(self.fake.messages[GENERAL]), count)
 
     def test_a_channel_it_may_not_post_in_a_strangers_message_a_draft_and_a_missing_emoji_post_nothing(self):
         elsewhere = self.fake.say(OTHER, OWNER, 'elsewhere')

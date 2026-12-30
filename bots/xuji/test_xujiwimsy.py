@@ -348,12 +348,13 @@ class Reactions(WithXuji):
         self.assertEqual(drawn, [':wimsyxuji_eyes:', ':wimsyxuji_done:', ':wimsyxuji_thumbsup:', ':wimsyxuji_no:'])
         plain = [aw.EYES, aw.YES, aw.THUMBS, aw.NO, aw.HOURGLASS, aw.QUESTION]  # working and unclear undrawn
         tools = {tool['name']: tool for tool in aw.tool_list(aw.XUJI)}
-        for name in ('discord_react', 'discord_unreact'):
-            self.assertEqual(tools[name]['inputSchema']['properties']['emoji']['enum'], [*drawn, *plain, ':wimsyxuji:'])
-        self.assertEqual(tools['discord_quick']['inputSchema']['properties']['emoji']['enum'], [*drawn, *plain])
+        for name in ('discord_react', 'discord_unreact', 'discord_quick'):
+            self.assertNotIn('enum', tools[name]['inputSchema']['properties']['emoji'])
+        for each in (*drawn, *plain):
+            self.assertIn(each, tools['discord_react']['description'])
         asked = self.fake.say(GENERAL, OWNER, 'can you look at the build?')
         said = self.error('discord_react', channel=GENERAL, message=asked, emoji=':wimsyaogo_eyes:')
-        self.assertIn('emoji is ":wimsyaogo_eyes:", not one XujiWimsy reacts with', said)  # Aogo's face is not hers
+        self.assertIn('has no emoji named wimsyaogo_eyes', said)  # Aogo's face is none of her own
         said = self.error('discord_react', channel=GENERAL, message=asked, emoji=':wimsyxuji_eyes:')
         self.assertIn('no server XujiWimsy is in has an emoji named wimsyxuji_eyes', said)
         self.assertIn(f'(discord_emoji_upload uploads it); {aw.EYES} says the same', said)
@@ -364,10 +365,19 @@ class Reactions(WithXuji):
         self.assertIn(
             'React rather than post, at once and with no draft: discord_react :wimsyxuji_eyes: when you start on a '
             'message, then discord_unreact it and put :wimsyxuji_done: when done; :wimsyxuji_thumbsup: agreed, '
-            ':wimsyxuji_no: cannot, each its unicode one while the server lacks it.',
+            ':wimsyxuji_no: cannot, each its unicode one while the server lacks it; any emoji goes.',
             said,
         )
         self.assertNotIn('wimsyaogo_', said + json.dumps(tools, ensure_ascii=False))
+
+    def test_it_reacts_and_quick_replies_with_any_one_emoji(self):
+        asked = self.fake.say(GENERAL, OWNER, 'can you look at the build?')
+        party = '\U0001f389'
+        self.assertEqual(self.tool('discord_react', channel=GENERAL, message=asked, emoji=party)['status'], 'reacted')
+        self.assertEqual(self.tool('discord_unreact', channel=GENERAL, message=asked, emoji=party)['status'], 'removed')
+        self.assertEqual(self.tool('discord_quick', channel=GENERAL, reply_to=asked, emoji=party)['status'], 'posted')
+        said = self.error('discord_quick', channel=GENERAL, reply_to=asked, emoji=party * 2)
+        self.assertIn('not one emoji alone', said)
 
 
 class LetThrough(WithXuji):
