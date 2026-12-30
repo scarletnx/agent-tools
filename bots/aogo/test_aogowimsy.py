@@ -714,6 +714,17 @@ class EnvFile(unittest.TestCase):
         self.assertIn('\n# AOGOWIMSY_BRIDGE_URL=', example)
         self.assertIn('\n# AOGOWIMSY_BRIDGE_SECRET=', example)
 
+    def test_the_public_lists_two_keys_are_both_or_neither(self):
+        good = GOOD_ENV + f'AOGOWIMSY_FLUXER_LIST=700000000000000000\nAOGOWIMSY_FLUXER_BOT=700000000000000001\n'
+        settings = aw.read_settings(self.env(good))
+        self.assertEqual((settings.fluxer_list, settings.fluxer_bot), ('700000000000000000', '700000000000000001'))
+        self.assertTrue(settings.reads_bridge)
+        said = self.refused(GOOD_ENV + f'AOGOWIMSY_FLUXER_LIST=700000000000000000\n')
+        self.assertIn('AOGOWIMSY_FLUXER_LIST is set and AOGOWIMSY_FLUXER_BOT is not', said)
+        self.assertIn('AOGOWIMSY_FLUXER_BOT is "x"', self.refused(good.replace('700000000000000001', 'x')))
+        for key in ('AOGOWIMSY_FLUXER_LIST', 'AOGOWIMSY_FLUXER_BOT'):
+            self.assertIn(f'\n# {key}=', (HERE / 'aogowimsy.env.example').read_text())
+
     def test_the_tracer_channel_is_read_and_checked(self):
         self.assertIsNone(aw.read_settings(self.env(GOOD_ENV)).tracer_channel)
         settings = aw.read_settings(self.env(GOOD_ENV + f'AOGOWIMSY_TRACER_CHANNEL={HELP}\n'))
@@ -6570,6 +6581,76 @@ class Bridged(Owned):
         self.assertEqual(Path(got['files'][0]['path']).read_bytes(), PNG)
         self.assertEqual(Path(got['files'][1]['path']).read_bytes(), b'RIFFwebp')
         self.assertEqual((got['files'][0]['width'], got['files'][0]['height']), (640, 480))
+
+
+class Listed(Owned):
+    """with no secret, the public list the bridge's bot keeps says who wrote its webhooks' copies"""
+
+    LIST, ACCORD = '700000000000000000', '700000000000000001'
+
+    def setUp(self):
+        super().setUp()
+        self.bot.settings = self.settings._replace(fluxer_list=self.LIST, fluxer_bot=self.ACCORD)
+        self.lines = [f'phanie#0001 {FLUXER_FRIEND} <@{FRIEND}>']
+        self.author = self.ACCORD
+        self.broken = False
+        discord = self.bot.discord
+
+        def listed(method, path, *args, **kwargs):
+            if path != f'/channels/{self.LIST}/messages?limit=100':
+                return discord(method, path, *args, **kwargs)
+            if self.broken:
+                raise aw.DiscordError('Missing Access')
+            content = '\n'.join(['Fluxer account list v1: which', 'To get on it', *self.lines])
+            return [{'content': content, 'author': {'id': self.author}}]
+
+        self.bot.discord = listed
+        self.number = 500000000000000000
+
+    def heard(self, name, application=ACCORD):
+        self.number += 1
+        message = {
+            'id': str(self.number),
+            'webhook_id': HOOK,
+            'application_id': application,
+            'author': {'id': HOOK, 'username': name},
+            'content': 'hi',
+        }
+        return self.bot.bridged(message)
+
+    def test_a_listed_tag_is_its_discord_account_by_the_list(self):
+        for name in ('[Fluxer] Phanie (@phanie#0001)', '[F] phanie#0001', 'x (@stranger#0002) (@phanie#0001)'):
+            heard = self.heard(name)
+            self.assertEqual(heard['author']['id'], FRIEND, name)
+            self.assertEqual(heard['bridged']['via'], 'Fluxer (linked, by the public list: friend)')
+            self.assertEqual(heard['bridged']['fluxer'], f'phanie#0001 ({FLUXER_FRIEND})')
+            self.assertNotIn('webhook_id', heard)
+
+    def test_what_is_not_on_the_list_is_unverified_saying_why(self):
+        for name, why in (
+            ('DraVee', 'no account tag'),
+            ('phanie#0001 (@stranger#0002)', 'stranger#0002 is on the public list 0 times'),
+            ('phanie#0001 (webhook)', 'no account tag'),
+            ('x (@phanie#0001) (webhook)', 'no account tag'),
+            ('[' + 'a' * 61 + '] x (@phanie#0001)', 'no account tag'),
+        ):
+            heard = self.heard(name)
+            self.assertTrue(heard['bridged']['unverified'], name)
+            self.assertIn(why, heard['bridged']['via'], name)
+            self.assertEqual(heard['author']['id'], HOOK)
+
+    def test_only_the_bridge_bots_webhooks_and_messages_count(self):
+        for application in (None, BOT):
+            self.assertNotIn('bridged', self.heard('phanie#0001', application))
+        self.author = OTHER_PERSON
+        self.assertIn('0 times', self.heard('phanie#0001')['bridged']['via'])
+
+    def test_a_tag_listed_twice_is_no_ones_and_a_list_that_cannot_be_read_is_said(self):
+        self.lines.append(f'phanie#0001 {FLUXER_ANON} <@{OTHER_PERSON}>')
+        self.assertIn('2 times', self.heard('phanie#0001')['bridged']['via'])
+        self.broken = True
+        via = self.heard('phanie#0001')['bridged']['via']
+        self.assertIn('the lookup failed, by the public list: the list, channel', via)
 
 
 class Tone(Owned):
