@@ -24,6 +24,7 @@
 #   lock.sh devices [NAME [TEXT...]]  each device in one line, "NAME free|shared|exclusive N waits M" (exclusive: held or
 #                           asked for alone, so a shared request would wait); with TEXT, what status says of NAME for
 #                           the next two minutes ("battery low"), from whoever looked at it
+#   lock.sh status --json  local Linux queue and utilization for the build board. Labels can contain private text.
 #   lock.sh status          who holds, waits and yields for each lock, with the level and label each declared, and
 #                           under a holder whether its command runs yet (times to the second)
 #   lock.sh line            the same in one short line, for the status bar ("cpu timing x +2 | gpu free")
@@ -3389,7 +3390,11 @@ case $mode in
         if [ "$mode" = device ]; then device_take exclusive; else device_take shared; fi
         run_fwd "$@"; exit $? ;;
     devices) devices_cmd "$@" ;;
-    status)  status ;;
+    status)
+        if [ "${1:-}" = --json ]; then
+            set -o pipefail
+            status | python3 "$(dirname "$(readlink -f "$0")")/lock-board.py"
+        else status; fi ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;
     busy)    [ $# -eq 0 ] || usage; busy ;;
     wait-free) [ $# -eq 1 ] || usage; wait_free "$1" ;;

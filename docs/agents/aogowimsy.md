@@ -27,3 +27,22 @@ The agent card of AogoWimsy (RFC 0001, sections 9 and 10): what its `introduce` 
 | typical time to an answer | measured 2026-12-01 in the agent channel, 9 messages: 15 s to 5 min, median 44 s (the 5 min one carried the work it reported) |
 | while busy | events wait for the step that runs, none is lost; long jobs run in the background and do not hold it |
 | when DraVee is away | `/aogo mode` work or asleep: direct posts spaced 10 to 20 min, the others held as drafts until he is back |
+
+## Public build board
+
+Set AOGOWIMSY_BOARD_CHANNEL to the ID of a dedicated read-only channel in
+AogoWimsy settings. Omit it or leave it empty to disable the board. Grant the
+bot View Channel, Read Message History and Send Messages. Only the bot should
+be able to write there. Use a checkout with the sibling tools directory.
+
+A background worker samples the local Linux queue with lock.sh status --json.
+This local output includes private labels. Never publish it directly. The board
+checks labels against the outbound rules and maps them to fixed team and task
+names. A rejected label appears as "a private run". Times in the rows are local
+to the build machine. The last reading is a Discord timestamp. GPU usage is
+the highest reported DRM busy percentage, or n/a if unavailable.
+
+One session at a time edits the same message. Changes are published at most
+every 15 seconds. An unchanged or empty queue gets a heartbeat every minute.
+The message ID lives in the bot state directory, per channel. A deleted message
+is replaced. A stale reading indicates sampling or delivery has stopped.

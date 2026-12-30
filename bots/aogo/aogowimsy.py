@@ -264,6 +264,7 @@ class Identity(NamedTuple):
             self.key('ADMIN_ROLE'),
             self.key('NAME'),
             self.key('OWNER_NAME'),
+            *(('AOGOWIMSY_BOARD_CHANNEL',) if self.server == 'aogowimsy' else ()),
             *((self.key('TRACER_CHANNEL'), self.key('GAME_TAG')) if self.tracer else ()),
             *(map(self.key, BRIDGE_KEYS) if self.bridge else ()),
         )
@@ -833,7 +834,8 @@ class Refused(Exception):
 class DiscordError(Exception):
     """Discord said no, or could not be reached: the message says what it answered"""
 
-    def __init__(self, text, status=None, code=None):
+    def __init__(self, text, status=None, code=None, retry_after=0):
+        self.retry_after = retry_after
         super().__init__(text)
         self.status, self.code = status, code  # code: Discord's JSON error code, when it gave one
 
@@ -870,6 +872,7 @@ class Settings(NamedTuple):
     bridge_secret: str | None = None  # what its requests and answers are signed with, from BRIDGE_SECRET's file
     fluxer_list: str | None = None  # the account list's Discord channel, read when bridge_url is None
     fluxer_bot: str | None = None  # the bridge's bot, whose webhooks post the copies and whose messages are the list
+    board_channel: str | None = None
 
     @property
     def reads_bridge(self):
@@ -1101,6 +1104,8 @@ def read_settings(path, identity=AOGO):
         bridge_secret,
         fluxer_list,
         fluxer_bot,
+        snowflake(values['AOGOWIMSY_BOARD_CHANNEL'], 'AOGOWIMSY_BOARD_CHANNEL')
+        if values.get('AOGOWIMSY_BOARD_CHANNEL') else None,
     )
 
 
@@ -1861,12 +1866,12 @@ class Discord:
                     raise DiscordError(
                         f'Discord answered 429 to {method} {path}, asking to wait {retry} s: more than the '
                         f'{MOST_RETRY:.0f} s {self.identity.title} waits for one',
-                        429,
+                        429, retry_after=retry,
                     )
                 if attempt == TRIES:
                     raise DiscordError(
                         f'Discord answered 429 to {method} {path} {TRIES} times, the last asking to wait {retry} s',
-                        429,
+                        429, retry_after=retry,
                     )
                 self.clock.wait(retry)
                 continue
@@ -8797,7 +8802,16 @@ def main(argv=None, identity=AOGO):
     def listen(push):
         ear = Ear(tools, push, stop)
         gateway = Gateway(settings.token, discord, ear.feed, ear.report, stop)
-        return (relay.start(stop, push) if relay else []) + [started(ear.run), started(gateway.run)]
+        threads = (relay.start(stop, push) if relay else []) + [started(ear.run), started(gateway.run)]
+        if settings.board_channel:
+            def board():
+                from build_board import Board
+                folder = state_folder(identity.server)
+                private_folder(folder)
+                Board(tools, folder, DiscordError).run(stop, log)
+
+            threads.append(started(board))
+        return threads
 
     where = 'every channel it sees' if settings.channels is None else f'{len(settings.channels)} channels'
     greets = ''
