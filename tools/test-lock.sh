@@ -88,7 +88,7 @@ bwait_of() { # LABEL: the time in the mark (prio/PID.bwait) of the request in T 
     done
 }
 xfield() { # N: field N of the CPU mark of the exclusive request that waits in T: 4 its state, 6 when it asked, 7 when it
-    # deferred, 8 when it may ask again, 9 its patience (microseconds)
+    # deferred, 8 reserved, 9 its patience (microseconds)
     awk -v n="$1" '$1 == "exclusive" { print $n; exit }' "$T"/prio/*.cpu 2>/dev/null
 }
 past() { [ "$(date +%s%N)" -gt $(($1 * 1000 + ${2:-0} * 1000000)) ]; } # US [MS]: the clock is MS past the epoch US
@@ -713,6 +713,33 @@ case_hold() { # hold keeps the CPU lock shared for another process until it ends
     check "a hold without --pid is refused (exit $rc)" "[ $rc = 2 ]"
 }
 
+case_measure_line() {
+    export LOAD_MAX=1000 LOCK_RETRY=30
+    LOCK_LABEL=anchor lkl build sh -c "$(hold_until anchor)" &
+    wait_for "[ -e '$T/anchor' ]"
+    LOCK_PATIENCE=30 LOCK_LABEL=first lkl measure sh -c "$(stamp m1)" &
+    wait_for "is_state first asks"
+    # One deadline releases both the older waiter and a later arrival.
+    LOCK_PATIENCE=0 LOCK_LABEL=second lkl gpu-measure sh -c "$(stamp m2)" &
+    wait_for "is_state second defers"
+    LOCK_PATIENCE=30 LOCK_LABEL=third lkl gpu-measure sh -c "$(stamp m3)" &
+    check "both peers share the expired wait" "wait_for \"is_state first defers && is_state third defers\""
+    LOCK_LABEL=fill1 lkl build sh -c "$(hold_until fill1)" &
+    LOCK_LABEL=fill2 lkl build sh -c "$(stamp fill2)" &
+    check "both builds start beside the original holder despite three measurements" \
+        "wait_for \"[ -e '$T/fill1' ] && [ -s '$T/fill2' ]\""
+    check "status names the common blocker and all three measurements" \
+        "seen status '3 measurements waiting for anchor to finish; builds continue'"
+    go anchor
+    wait_for "is_state first asks"
+    LOCK_LABEL=late lkl build sh -c "$(stamp late)" &
+    check "the queue closes while the admitted build drains" \
+        "wait_for \"is_state late yields\" && [ ! -e '$T/late' ]"
+    go fill1
+    wait
+    check "the first measurement goes first" "before fill1.end m1 && before m1 m2 && before m2 m3 && before m1 late"
+}
+
 case_patience() { # an exclusive wait that shared holders keep out past LOCK_PATIENCE defers: the builds stop giving way
     # to it, status says so with the values, and it gets in once the holders leave, without asking again first. It
     # runs under a locale with a decimal comma when there is one, as some sessions do
@@ -728,11 +755,11 @@ case_patience() { # an exclusive wait that shared holders keep out past LOCK_PAT
         "wait_for \"is_state 'the early build' yields\" && is_state 'the timing' asks && [ ! -e '$T/b0' ]"
     check "it defers once its LOCK_PATIENCE runs out (LC_ALL=$loc)" "defers_by 'the timing'"
     check "the build that gave way runs then, while the holder still holds" "wait_for \"[ -s '$T/b0' ]\" && [ ! -e '$T/h.end' ]"
-    check "status lists it once, as deferring, with when it deferred and the LOCK_PATIENCE given, who keeps it out since when, and when it asks again with the LOCK_RETRY given" \
+    check "status lists it once, as deferring, with its deadline and blocker" \
         "seen_all status '^  defers +exclusive +medium +pid [0-9]+ +the timing\$' \
             '^ +waiting since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\), deferred at [0-9]{2}:[0-9]{2}:[0-9]{2} \(LOCK_PATIENCE=$pmin min\): shared requests no longer give way to it\$' \
             '^ +kept out by pid [0-9]+ \(the long holder\), holding since [0-9]{2}:[0-9]{2}:[0-9]{2} \([0-9]+ (s|min)\)\$' \
-            '^ +asks again at [0-9]{2}:[0-9]{2}:[0-9]{2} \(LOCK_RETRY=30 min\) if they have let go by then, else once they do\$' \
+            '^ +new builds stop entering once the original holders leave\$' \
             '^ +it gets the lock as soon as the CPU lock is free\$' && ! lk status | grep -q 'waits .*the timing'"
     check "busy says the measurement defers" "seen busy '^measure defers: the timing\$'"
     LOCK_LABEL="the new build" lk build sh -c "$(stamp b1)"; rc=$?
@@ -743,9 +770,7 @@ case_patience() { # an exclusive wait that shared holders keep out past LOCK_PAT
     check "it ran after the holder" "before h.end m"
 }
 
-case_retry() { # a deferring wait asks again LOCK_RETRY after it deferred, and only once the holders that kept it out
-    # are gone: asking while one of them holds would keep the builds out for nothing. Asked again, it defers again when
-    # its new patience runs out
+case_retry() { # LOCK_RETRY cannot extend the admission window or start another one.
     local pmin first
     patience_for
     LOCK_LABEL="the blocker" lkl build sh -c "$(hold_until h)" &
@@ -755,23 +780,19 @@ case_retry() { # a deferring wait asks again LOCK_RETRY after it deferred, and o
     first=$(xfield 7)
     LOCK_LABEL="the later build" lkl build sh -c "$(hold_until b1)" &
     wait_for "[ -e '$T/b1' ]"
-    wait_for "past $(xfield 8) 1000"
+    wait_for "past $first 1600" # 0.01 min plus one polling interval
     lk build sh -c "$(stamp b2)"; rc=$?
-    check "a second past LOCK_RETRY=0.01 min, with the blocker holding, it still defers: a new build runs at once (exit $rc)" \
+    check "past LOCK_RETRY=0.01 min, with the blocker holding, it still defers: a new build runs at once (exit $rc)" \
         "[ $rc = 0 ] && [ -s '$T/b2' ] && [ ! -e '$T/h.end' ] && is_state 'the timing' defers && [ \"\$(xfield 7)\" = '$first' ]"
     go h
-    check "once the blocker is gone it asks again" "wait_for \"is_state 'the timing' asks\" && [ \"\$(xfield 6)\" -gt '$first' ]"
-    LOCK_LABEL="the late build" lkl build sh -c "$(stamp b3)" & # it lives through the patience
-    check "a new build gives way to it again" "wait_for \"is_state 'the late build' yields\" && [ ! -e '$T/b3' ]"
-    check "with the later build still holding, it defers again when its new LOCK_PATIENCE runs out" \
-        "defers_by 'the timing' && [ \"\$(xfield 7)\" -gt '$first' ]"
-    check "the build that gave way runs then" "wait_for \"[ -s '$T/b3' ]\" && [ ! -e '$T/b1.end' ]"
-    check "status says it asked again, deferred again, and who keeps it out now" \
-        "seen_all status '^ +waiting since [0-9:]+ \([0-9]+ (s|min)\), asked again at [0-9:]+, deferred at [0-9:]+ \(LOCK_PATIENCE=$pmin min\)' \
-            '^ +kept out by pid [0-9]+ \(the later build\), holding since ' \
-            '^ +asks again once they let go \(LOCK_RETRY=0.01 min ran out at [0-9:]+\)\$'"
+    check "once the blocker is gone the measure drains the backfill" "wait_for \"is_state 'the timing' asks\""
+    LOCK_LABEL="the late build" lkl build sh -c "$(stamp b3)" &
+    check "a new build gives way to it again" "wait_for \"is_state 'the late build' yields\""
+    wait_for "past $(( $(xfield 6) + $(xfield 9) )) 1000"
+    check "no second deferral behind a backfill build" \
+        "is_state 'the timing' asks && [ ! -e '$T/b3' ] && [ \"\$(xfield 7)\" = '$first' ]"
     go b1; wait
-    check "it gets in once the later build leaves" "before b1.end m"
+    check "it runs between the admitted and the late build" "before b1.end m && before m b3"
 }
 
 case_behind() { # behind an exclusive holder a wait keeps its place past LOCK_PATIENCE: nothing runs beside that one, and
@@ -2646,6 +2667,18 @@ case_measure_requeue() { # automatic measure-starvation / underutilized-holder r
     check "measure_requeue: logged clear requeue notice on stderr" \
         "grep -q 'requeuing shared holder pid ' '$T/m.out'"
 
+    # Even an urgent measurement cannot restart a command past the young-run limit.
+    LOCK_LABEL=established lkl build sh -c "$(hold_until old)" > "$T/old.out" 2>&1 & bpid=$!
+    wait_for "[ -e '$T/old' ]"
+    LOAD_MAX=1000 LOCK_LABEL=protect LOCK_PRIORITY=urgent LOCK_REQUEUE_RUN=0.01 LOCK_MEASURE_REQUEUE_AFTER=1 \
+        LOCK_MEASURE_REQUEUE_QUEUE=0 LOCK_MEASURE_REQUEUE_UTIL=100 LOCK_MEASURE_CPU_BUSY=0.1 \
+        lkl measure sh -c "$(stamp protected)" > "$T/protect.out" 2>&1 & mpid=$!
+    wait_for "is_state protect asks"
+    sleep 3 # past both the 0.6 s young-run limit and the 1 s requeue check
+    go old; wait "$bpid" "$mpid"
+    check "measure_requeue: a long run finishes without a restart" \
+        "before old.end protected && ! grep -q 'requeuing shared holder' '$T/protect.out'"
+
     # (b) Urgent holder (coordinator-build) is NEVER requeued by measure
     LOCK_LABEL="coordinator-build" LOCK_PRIORITY=urgent lk build sh -c "$(hold_until urg)" > "$T/u.out" 2>&1 & upid=$!
     wait_for "[ -e '$T/urg' ]"
@@ -2891,7 +2924,7 @@ case_device() { # a device: those that share it run together; one that wants it 
 
 cases="device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu late race shared stale gpu_kill gpu_shared
-    busy notice hold patience retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
+    busy notice hold patience measure_line retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots
     watched watched_split speedup speedup_old pause pause_default pause_refuse pause_measure pause_blocked pause_gpu
     pause_split pause_inner rerun rerun_refuse rerun_old rerun_inner rerun_conflict rerun_all rerun_kill rerun_protocol rerun_gpu_shared

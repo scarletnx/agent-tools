@@ -76,10 +76,9 @@
 # run for LOCK_REQUEUE_RUN (minutes, default 5), one requeued twice, or one that had itself waited until it aged.
 # LOCK_BUILD_GAP (minutes, default 10): read and checked, with no effect since 2026-12-03 (T748): with the CPUs split
 #                           builds never wait for a measurement, and without the split they give way as before
-# LOCK_PATIENCE (minutes, default 5): an exclusive request on the CPU lock that shared holders still keep out that long
-# after it asked defers: the shared requests stop giving way to it, and it gets in whenever the CPU lock is free.
-# LOCK_RETRY (minutes, default 15): it asks again that long after it deferred, once the holders that kept it out are
-# gone.
+# LOCK_PATIENCE (minutes, default 5): the first exclusive to run out of patience opens the CPU queue to shared
+# work until the shared holders it found finish. Then admissions close and the measurements go in arrival order.
+# LOCK_RETRY (minutes, default 15): still accepted and checked. The last original holder leaving now ends backfill.
 # LOCK_DRAIN (minutes, default 2): read and checked, with no effect since 2026-12-03 (T748): a measurement no longer
 # waits for the builds' lane to end; it moves the builds onto their CPUs and runs beside them.
 # LOCK_LOAD_WAIT (minutes, default 2): a measurement that holds the CPU lock and waits that long for the CPUs busy to fall under LOAD_MAX gives them back, so the builds behind it go on, and asks
@@ -153,7 +152,7 @@
 # LOCK_MEASURE_REQUEUE_UTIL (percent of CPUs busy threshold, default 60, 0 off): while an exclusive measure or gpu-measure
 # waits past LOCK_MEASURE_REQUEUE_AFTER for shared holders to drain AND either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield
 # behind it OR total CPUs busy stay under LOCK_MEASURE_REQUEUE_UTIL% of NCPU, the waiting measure automatically requeues
-# eligible shared build holders (never urgent, watched game, or one already requeued twice) so the measure finishes fast
+# eligible shared build holders younger than LOCK_REQUEUE_RUN (never urgent, watched game, or one already requeued twice) so the measure finishes fast
 # and unblocks the queue (caches keep completed work).
 # LOCK_MEASURE_CPUS and LOCK_BUILD_CPUS (CPU lists, such as 0-3,6-9): the CPUs a measurement runs on and those the
 # builds, holds and gpu-shared tests run on, at the same time. Unset, no split (DraVee, 2026-12-05): builds take the CPU
@@ -485,7 +484,7 @@ waits_given() { # the patience of an exclusive request (LOCK_PATIENCE, LOCK_RETR
     minutes LOCK_PATIENCE 5 || return 2
     patience=$us patience_min=$mins
     minutes LOCK_RETRY 15 || return 2
-    retry=$us retry_min=$mins
+    retry_min=$mins # retain the CPU mark layout for older readers
     minutes LOCK_DRAIN 2 || return 2
     drain=$us drain_min=$mins
     minutes LOCK_LOAD_WAIT 2 || return 2
@@ -829,6 +828,16 @@ outranked() { # LOCK KIND: does a request this one gives way to wait for LOCK (c
     # the lock then); the kernel's queue adds the requests from before levels, as medium. A shared request gives
     # no way to an exclusive one that defers: that one waits in the kernel's queue as well, and is passed over there.
     local lock=$1 kind=$2 f p k l s state rest fk
+    if [ "$lock" = cpu ] && measurement_line; then
+        if [ "$kind" = shared ]; then
+            # Check the holders here too: a build can arrive before the waiters wake up.
+            cpu_holders
+            ! blocked "$line_holders"
+        else
+            asked_before "$line_since" "$line_first"
+        fi
+        return
+    fi
     for f in "$P"/*."$lock"; do
         p=${f##*/}; p=${p%%.*}
         [ "$p" = "$$" ] && continue
@@ -883,13 +892,9 @@ give_way() { # LOCK KIND: wait, marked as yielding, while a request this one giv
     mark "$1" "$2" asks
 }
 
-# An exclusive request makes the shared ones give way, and a holder that runs for hours kept 25 builds waiting behind
-# a measurement that could not get in (three times in one day). So patience is bounded: LOCK_PATIENCE
-# after it asked, while shared holders keep it out, the request defers. It stays in the kernel's queue, which hands it
-# the lock whenever the holders all leave, but the shared requests stop giving way to it. It asks again LOCK_RETRY after
-# it deferred, once the holders that kept it out are gone: asking while one of them holds keeps the builds out for
-# nothing, since it cannot get in before that one leaves. Behind an exclusive holder it never defers: nothing runs
-# beside that one anyway, and builds let in by then would take the lock from it when that one ends.
+# All measurements share the first expired wait's snapshot. Each publishes it in its own mark, so pausing
+# or cancelling one cannot strand the rest. Backfill never extends the snapshot. Once the original holders
+# leave, close admission until the waiting cohort runs, even if some of the backfill is still running.
 xmark() { # STATE: this exclusive request's mark on the CPU lock, with what status shows of its wait; written on a change
     local m="exclusive $level $since0 $1 $waited $asked $deferred $asks_at $patience $patience_min $retry_min ${blockers:--}"
     [ "$m" = "$marked" ] && return 0
@@ -917,12 +922,32 @@ lane_kept() { # HELD: does a pid of HELD (a comma list, as /proc/locks named the
     return 1
 }
 
-blocked() { # does a holder that kept this request out when it deferred (blockers) still hold the CPU lock?
+blocked() { # SNAPSHOT: is any original holder still in cpu_holders' list?
     local b
-    for b in ${blockers//,/ }; do
+    for b in ${1//,/ }; do
         case ",$hs," in *",$b,"*) return 0 ;; esac
     done
     return 1
+}
+
+measurement_line() { # Oldest live request and earliest snapshot, from atomic CPU marks (see xmark).
+    local f p k l s state w a d next pat pm rm holders
+    line_at= line_holders= line_first= line_count=0
+    for f in "$P"/*.cpu; do
+        read -r k l s state w a d next pat pm rm holders 2>/dev/null < "$f" || continue
+        [ "$k" = exclusive ] || continue
+        p=${f##*/}; p=${p%.cpu}
+        started "$p"; [ "$since" = "$s" ] || continue
+        line_count=$((line_count + 1))
+        if [ -z "$line_first" ] || (( s < line_since || (s == line_since && p < line_first) )); then
+            line_first=$p line_since=$s
+        fi
+        [ -n "$holders" ] && [ "$holders" != - ] && [ "$d" -gt 0 ] || continue
+        if [ -z "$line_at" ] || [ "$d" -lt "$line_at" ]; then
+            line_at=$d line_holders=$holders
+        fi
+    done
+    [ -n "$line_at" ]
 }
 
 # A gpu request once took the CPU lock shared and then waited for the GPU holding it: five game A/Bs waiting their
@@ -1499,12 +1524,12 @@ measure_yielding_count() { # count of live shared requests currently yielding on
 
 measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >= LOCK_MEASURE_REQUEUE_AFTER behind
     # shared holders and either >= LOCK_MEASURE_REQUEUE_QUEUE builds yield or CPUs busy < LOCK_MEASURE_REQUEUE_UTIL% of NCPU,
-    # requeue eligible shared build holders (never urgent, watched game, requeued >= 2, or one that had aged as it waited, but
-    # for an urgent measurement) so
-    # measure finishes fast.
+    # requeue only young shared builds. Leave urgent and watched runs, twice-requeued runs and (unless the
+    # measurement is urgent) builds that aged in the queue alone.
     local prev_stat=${1:-} cur_stat busy_s nq underutil=0 trig_q=0 pfd f p k l s state at n rest q c label m cw now waited_s did=0
     [ "$mreq_after" -gt 0 ] || return 1
     [ "$deferred" = 0 ] || return 1
+    measurement_line && return 1
     cpu_holders
     [ -n "$hs" ] && [ "$hx" = 0 ] || return 1
     now=${EPOCHREALTIME/[.,]/}
@@ -1550,6 +1575,7 @@ measure_requeue_check() { # PREV_STAT_SUM: if this waiting measure has waited >=
         gpu_mode "$p"; m=$gm
         cw=-; if read -r q c rest 2> /dev/null < "$P/$p.can" && [ "$q" = "$s" ]; then cw=$c; fi
         restartable "$p" "$m" - "$cw" || continue
+        [ $(( ${EPOCHREALTIME/[.,]/} - jat )) -lt "$rrun" ] || continue
         local forwhat="measure '$(cat "$WHO/$$" 2>/dev/null)' (waiting ${waited_s}s, ${nq} queued, ${busy_s}/${ncpu} CPUs busy)"
         echo "lock.sh: measure waiting ${waited_s}s with ${nq} queued and ${busy_s}/${ncpu} CPUs busy; requeuing shared holder pid $p '$label' so measure can finish" >&2
         if requeue_one "$p" "$label" "$forwhat" "" requeue-measure > /dev/null 2>&1; then
@@ -1746,7 +1772,7 @@ slot_free() { # is a build slot free: fewer than nslots held in all, the count r
     [ "$held" -lt "$nslots" ]
 }
 take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one gives way to waiting
-    local now due rc secs end left mreq_last= prev_st=
+    local now rc secs left mreq_last= prev_st=
     minutes LOCK_BUILD_GAP 10 || exit 2 # still checked; no effect since 2026-12-03 (said once by the caller)
     exec 8> "$CPU"
     marked= deferred=0 asks_at=0 blockers=
@@ -1763,44 +1789,49 @@ take_cpu() { # the CPU lock exclusive on descriptor 8, with no request this one 
         fi
         now=${EPOCHREALTIME/[.,]/}
         cpu_holders
-        if [ "$deferred" = 0 ]; then
-            if [ "$now" -ge $((asked + patience)) ] && [ -n "$hs" ] && [ "$hx" = 0 ]; then
-                deferred=$now asks_at=$((now + retry)) blockers=$hs
+        if measurement_line; then
+            if blocked "$line_holders"; then
+                deferred=$line_at blockers=$line_holders
+                xmark defers
+            elif [ "$deferred" != 0 ]; then
+                # Retain the snapshot through the drain. No second patience window.
+                xmark asks
+            else
+                xmark yields
             fi
-        elif [ "$now" -ge "$asks_at" ] && ! blocked; then
-            deferred=0 asks_at=0 blockers= mreq_last= asked=$now
-        fi
-        if [ "$deferred" = 0 ] && outranked cpu exclusive; then # one second of giving way to a higher request
+            if asked_before "$line_since" "$line_first"; then sleep 1 8>&- 9>&-; continue; fi
+        elif [ "$now" -ge $((asked + patience)) ] && [ -n "$hs" ] && [ "$hx" = 0 ]; then
+            deferred=$now blockers=$hs
+            xmark defers
+        elif outranked cpu exclusive; then
             xmark yields; sleep 1 8>&- 9>&-; continue
+        else
+            xmark asks
         fi
-        if [ "$deferred" = 0 ]; then xmark asks; due=$((asked + patience)); else xmark defers; due=$asks_at; fi
-        # In the kernel's queue until the next step is due, a second at a time once it is (a holder to leave). Within
-        # that wait the lock is asked a second at a time, so that a pause (back to the top, which waits it out) or a
-        # speed-up mark (its mark written again) is seen within one
-        due=$((due - now)); [ "$due" -gt 0 ] || due=1000000; [ "$due" -ge 10000 ] || due=10000
-        end=$((now + due))
-        while :; do
-            left=$((end - ${EPOCHREALTIME/[.,]/})); [ "$left" -ge 10000 ] || left=10000; [ "$left" -le 1000000 ] || left=1000000
-            printf -v secs '%d.%06d' $((left / 1000000)) $((left % 1000000))
-            [ "$mreq_after" -gt 0 ] && [ "$deferred" = 0 ] && prev_st=$(stat_sum "") || prev_st=
-            LC_ALL=C flock -w "$secs" -x 8; rc=$?
-            [ "$rc" = 1 ] && [ "${EPOCHREALTIME/[.,]/}" -lt "$end" ] || break
+        # Recheck the whole line after each flock, even if our own deadline is far away.
+        left=$((asked + patience - now))
+        if [ "$deferred" != 0 ] || [ "$left" -le 0 ] || [ "$left" -gt 1000000 ]; then left=1000000; fi
+        [ "$left" -ge 10000 ] || left=10000
+        printf -v secs '%d.%06d' $((left / 1000000)) $((left % 1000000))
+        [ "$mreq_after" -gt 0 ] && [ "$deferred" = 0 ] && prev_st=$(stat_sum "") || prev_st=
+        LC_ALL=C flock -w "$secs" -x 8; rc=$?
+        if [ "$rc" = 1 ] && [ "$deferred" = 0 ] && [ "${EPOCHREALTIME/[.,]/}" -lt $((asked + patience)) ]; then
             look
-            paused && break
-            [ -z "$lvchg" ] || break
-            measure_requeue_check "$prev_st" && break
-        done
+            if ! paused && [ -z "$lvchg" ]; then measure_requeue_check "$prev_st"; fi
+        fi
         case $rc in
             0) ;;
             1) continue ;;
             *) echo "lock.sh: flock -w $secs -x on $CPU ended with exit $rc" >&2; exit 2 ;;
         esac
-        rm -f "$P/$$.cpu"; marked=
         # The command has not started, so a request of a higher level that waits by now (one the kernel woke with
         # this one) gets the lock back, and so does a pause. Once the command runs it keeps the lock: a holder is never
         # preempted.
         look
-        if ! paused; then outranked cpu exclusive || return 0; fi
+        if ! paused && ! outranked cpu exclusive; then
+            rm -f "$P/$$.cpu"; marked=
+            return 0
+        fi
         flock -u 8
     done
 }
@@ -2138,13 +2169,17 @@ span() { # SECONDS: how long, as "45 s", "12 min" or "2 h 05 min"
 }
 
 detail() { # PID: the wait of exclusive request PID on the CPU lock, from its mark, under its status line: how long it has
-    # waited, when it defers or deferred and who keeps it out since when, and when it asks again
-    local k l s state waited asked deferred asks_at pat pmin rmin blockers now b o t boot tick n=0 at
+    # waited, when it defers or deferred and who keeps it out since when
+    local k l s state waited asked deferred asks_at pat pmin rmin blockers now b o t boot tick at
     read -r k l s state waited asked deferred asks_at pat pmin rmin blockers 2>/dev/null < "$P/$1.cpu" || return 0
     [ -n "$blockers" ] || return 0 # a shared request's mark, or one from before LOCK_PATIENCE
     now=${EPOCHREALTIME/[.,]/}
     printf '         waiting since %s (%s)' "$(clock "$waited")" "$(span $(((now - waited) / 1000000)))"
     [ "$asked" = "$waited" ] || printf ', asked again at %s' "$(clock "$asked")"
+    if [ "$state" != defers ] && [ "$deferred" != 0 ]; then
+        printf ', waiting for admitted builds to finish, new builds are held back\n'
+        return
+    fi
     if [ "$state" != defers ]; then
         if [ "$now" -lt $((asked + pat)) ]; then
             printf '; defers at %s (LOCK_PATIENCE=%s min) if shared holders still keep it out\n' \
@@ -2161,21 +2196,12 @@ detail() { # PID: the wait of exclusive request PID on the CPU lock, from its ma
     cpu_holders
     for b in ${blockers//,/ }; do
         case ",$hs," in *",$b,"*) ;; *) continue ;; esac
-        o=$(owner "$b" "$CPU"); started "$o"; n=$((n + 1))
+        o=$(owner "$b" "$CPU"); started "$o"
         if [ -n "$since" ]; then t=$((boot + since / tick)); at="since $(clock $((t * 1000000))) ($(span $((now / 1000000 - t))))"
         else at="since a time this process cannot read"; fi
         printf '         kept out by pid %s (%s), holding %s\n' "$o" "$(label "$o")" "$at"
     done
-    if [ "$n" = 0 ]; then
-        printf '         the holders it deferred to are gone; '
-        if [ "$now" -lt "$asks_at" ]; then printf 'asks again at %s (LOCK_RETRY=%s min)\n' "$(clock "$asks_at")" "$rmin"
-        else printf 'asks again within a second (LOCK_RETRY=%s min ran out at %s)\n' "$rmin" "$(clock "$asks_at")"; fi
-    elif [ "$now" -lt "$asks_at" ]; then
-        printf '         asks again at %s (LOCK_RETRY=%s min) if they have let go by then, else once they do\n' \
-            "$(clock "$asks_at")" "$rmin"
-    else
-        printf '         asks again once they let go (LOCK_RETRY=%s min ran out at %s)\n' "$rmin" "$(clock "$asks_at")"
-    fi
+    printf '         new builds stop entering once the original holders leave\n'
     printf '         it gets the lock as soon as the CPU lock is free\n'
 }
 
@@ -3036,6 +3062,20 @@ status() {
     local f b l
     date +%H:%M:%S
     show "$CPU" CPU cpu
+    if measurement_line; then
+        cpu_holders
+        local names= b noun=measurements
+        [ "$line_count" != 1 ] || noun=measurement
+        for b in ${line_holders//,/ }; do
+            blocked "$b" || continue
+            names="$names${names:+, }$(label "$(owner "$b" "$CPU")")"
+        done
+        if [ -n "$names" ]; then
+            printf '  %s %s waiting for %s to finish; builds continue\n' "$line_count" "$noun" "$names"
+        else
+            printf '  %s %s waiting for admitted work to finish; new builds wait\n' "$line_count" "$noun"
+        fi
+    fi
     show "$GPU" GPU gpu
     [ -z "$BC" ] || show "$BUILDL" "Builds and tests (CPUs $BC, nice ${LOCK_NICE-0}; measurements on CPUs $MC)" build
     show_devices
