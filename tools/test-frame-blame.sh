@@ -207,16 +207,28 @@ mkdir -p "$F/proc/77/task/11" "$F/proc/77/task/12"
 st() { # TID NAME STATE MAJFLT: a stat line, fields as the kernel writes them (majflt the 12th, utime and stime 14 and 15)
     printf '%s (%s) %s 1 1 1 0 -1 0 0 0 %s 0 5 5 0 0 20 0 2 0 1\n' "$1" "$2" "$3" "$4" >"$F/proc/77/task/$1/stat"
 }
-st 11 GPU S 0; echo futex_do_wait >"$F/proc/77/task/11/wchan"; st 12 guest S 0; echo futex_do_wait >"$F/proc/77/task/12/wchan"
+st 11 GPU S 0; echo futex_do_wait >"$F/proc/77/task/11/wchan"
+st 12 guest D 3
+# snap reads stat before wchan. Hold that first read until the closing
+# snapshot is ready, even when Python startup takes longer than the gap.
+wchan=$F/proc/77/task/12/wchan
+mkfifo "$wchan"
 : >"$F/frames.txt"
-python3 -I "$TOOLS/stall-sampler.py" 77 "$F/frames.txt" "$F/stalls.txt" --gap 40 --every 5 --proc "$F/proc" & sp=$!
-for i in 1 2 3 4 5; do echo x >>"$F/frames.txt"; sleep 0.01; done
-st 12 guest D 3; echo __cv_wait_idle >"$F/proc/77/task/12/wchan"
-sleep 0.3
-st 12 guest D 8
-sleep 0.05
-echo x >>"$F/frames.txt"
-rm -r "$F/proc/77" # the game ends with that frame, before the gap could open another stall
+timeout 15 python3 -I "$TOOLS/stall-sampler.py" 77 "$F/frames.txt" "$F/stalls.txt" --gap 40 --every 5 --proc "$F/proc" & sp=$!
+# Opening the FIFO for writing waits until the first stat has been read.
+# Keep the reader blocked until both the next stat and frame are in place.
+export -f st
+F="$F" timeout 10 bash -c '{
+    echo __cv_wait_idle > "$1.next"; mv "$1.next" "$1"
+    st 12 guest D 8
+    echo x >>"$F/frames.txt"
+    echo __cv_wait_idle
+} > "$1"' _ "$wchan"
+for ((i=0; i<500; i++)); do
+    grep -q '^  12 guest:' "$F/stalls.txt" && break
+    sleep 0.01
+done
+rm -r "$F/proc/77"
 wait $sp; rc=$?
 out=$(cat "$F/stalls.txt")
 check "stall-sampler: a stall opened after no frame for 40 ms and closed by the next, its threads read" '[ $rc = 0 ] && grep -q "^stall 1 mono [0-9]* [0-9]* ms [0-9.]* looks [0-9]*$" "$F/stalls.txt"'
