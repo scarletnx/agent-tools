@@ -638,7 +638,10 @@ case_board() {
     wait_for "[ -e '$T/anchor' ]"
     LOCK_LABEL="gena measure" lkl measure true &
     wait_for "is_state 'gena measure' asks"
-    lk status --json > "$T/snapshot"
+    mkdir "$T/archive"
+    printf '{"archive":"%s","hosts":{"remote":{"os":"FreeBSD"},"ci":{"github":{}}}}' "$T/archive" > "$T/hosts.json"
+    printf '{"pid":%d,"hosts":{"ci":2}}' "$BASHPID" > "$T/archive/.slot-1.json"
+    SHARED_TEST_HOSTS="$T/hosts.json" lk status --json > "$T/snapshot"
     python3 - "$T/snapshot" <<'PY'
 import json
 import sys
@@ -647,6 +650,8 @@ data = json.load(open(sys.argv[1]))
 assert all(k in data for k in ('sampled', 'cpu', 'memory', 'gpu'))
 run, = [r for r in data['jobs'] if r['running']]
 wait, = [r for r in data['jobs'] if not r['running']]
+assert data['other']['GitHub'] and not data['other']['FreeBSD server']
+assert 0 < run['since'] <= wait['since'] <= data['sampled']
 assert run['kind'].startswith('slot ') and run['since'] and run['label'] == 'asuto build'
 assert wait['reason'] and wait['since'] and wait['label'] == 'gena measure'
 PY

@@ -3393,7 +3393,8 @@ case $mode in
     status)
         if [ "${1:-}" = --json ]; then
             set -o pipefail
-            status | python3 "$(dirname "$(readlink -f "$0")")/lock-board.py"
+            clock() { printf '%s' "$(($1 / 1000000))"; }
+            { status && devices_cmd; } | python3 "$(dirname "$(readlink -f "$0")")/lock-board.py"
         else status; fi ;;
     notice)  [ $# -eq 1 ] || usage; notice "$1" ;;
     busy)    [ $# -eq 0 ] || usage; busy ;;
