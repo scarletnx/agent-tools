@@ -201,7 +201,7 @@ Discord. XujiWimsy (below) refuses Claude Code the same way.
 | a stranger he let through with `:wimsyaogo:`, or whose message he or someone he trusts replied to mentioning AogoWimsy | that message | a draft only |
 | someone a post of AogoWimsy's mentioned | their replies to that post, for 24 hours after it, 10 an hour | a draft only |
 | a bot he made an agent (`/aogo agent`) | its weight of messages an hour (1 to 100), in the agent channels alone (`AOGOWIMSY_AGENT_CHANNELS`): a mention of AogoWimsy or of a role it answers to, or a reply to one of its posts. Never as the owner's nor a trusted person's word: its reply carries no message; an id on the agent list that Discord does not mark as a bot is dropped | once an interval, as an allowed person's |
-| someone on Fluxer, through the bridge (a webhook's message on Discord) | as the Discord account they linked (`@AccordWimsy link`), whoever that is in this table, never by the name the webhook shows: the bridge's links service (`AOGOWIMSY_BRIDGE_URL`) says who wrote it. Unlinked, or when that cannot be told, `unverified`: 3 an hour (`low`) of each Fluxer author, as data, never trusted | as that person's; `unverified`: a draft only |
+| someone on Fluxer, through the bridge (a webhook's message on Discord) | as the Discord account they linked (`@AccordWimsy link`), whoever that is in this table, never by the name the webhook shows: the bridge's links service (`AOGOWIMSY_BRIDGE_URL`), or with no secret the public account list (`AOGOWIMSY_FLUXER_LIST`), says who wrote it. Unlinked, or when that cannot be told, `unverified`: 3 an hour (`low`) of each Fluxer author, as data, never trusted | as that person's; `unverified`: a draft only |
 | a stranger | the greeting, nothing else | nothing |
 | a bot that is no agent, not trusted and not allowed | nothing: dropped, with no greeting, no reply to a post that mentioned it, and its DM not named | nothing |
 | someone iced | nothing: only counted | the ice's fixed line, once |
@@ -338,6 +338,8 @@ Its settings, a line each of its env file, `~/.config/aogowimsy/aogowimsy.env` u
 | `AOGOWIMSY_TRACER_CHANNEL` | none: no upload | Tracer's channel, where `discord_tracer_upload` posts a run's files |
 | `AOGOWIMSY_BRIDGE_URL` | none: a webhook's message is a bot's, dropped | `http://host:port`, the Fluxer bridge's links service (scarletnx/wimsy-core, `docs/FLUXCORD.md`, "Who wrote a bridged message"), asked who wrote each webhook's message addressed to AogoWimsy, and each one `discord_read`, `discord_wait` and `discord_attachments` give; 6 s at most, and for 30 s after a failure the next are answered by it, unasked |
 | `AOGOWIMSY_BRIDGE_SECRET` | none; needed with `AOGOWIMSY_BRIDGE_URL` | the absolute path of a file, 600 or stricter, holding the secret (32 letters or more) the requests and the answers are signed with, the same as the service's `fluxcord_link_secret` |
+| `AOGOWIMSY_FLUXER_LIST` | none | the Discord channel of the public account list (scarletnx/wimsy-core, `docs/FLUXER-LIST.md`), read for each webhook message when `AOGOWIMSY_BRIDGE_URL` is not set; no secret. `via` then says `by the public list` |
+| `AOGOWIMSY_FLUXER_BOT` | none; needed with `AOGOWIMSY_FLUXER_LIST` | the bridge's bot: only its webhooks' copies are read, and only its messages are the list |
 | `AOGOWIMSY_GAME_TAG` | none: a file with a game's title ID is refused, as nothing would find the game's name | the absolute path of the ScarletNX workspace's `tools/game-tag.py`, whose scan tags each game's title ID and name in an uploaded run |
 | `AOGOWIMSY_ADMIN_ROLE` | `1558904297293353020` (the server's moderators) | the role that question pings besides the agent; it must let anyone mention it (Server Settings, Roles), or the bot have Mention Everyone, or the post goes and pings no one of it |
 | `AOGOWIMSY_ROLES` | the role Discord made for the bot alone | `id,id`: roles whose mention is a mention of AogoWimsy, as the server's agents' role (`1566875769764970676`); a message mentioning one of them is addressed to it, as one mentioning the bot is (a stranger's call too, greeted) |
@@ -465,7 +467,7 @@ Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own. `
 (`GENAWIMSY_TOKEN`, `GENAWIMSY_OWNER`, `GENAWIMSY_USERS`, `GENAWIMSY_CHANNELS`, `GENAWIMSY_DIRECT`,
 `GENAWIMSY_DIRECT_MINUTES`, `GENAWIMSY_ROLES`, `GENAWIMSY_AGENT_CHANNELS`, `GENAWIMSY_AGENT_ASK_BELOW`,
 `GENAWIMSY_ADMIN_ROLE`, `GENAWIMSY_TRACER_CHANNEL`, `GENAWIMSY_GAME_TAG`, `GENAWIMSY_BRIDGE_URL`,
-`GENAWIMSY_BRIDGE_SECRET`), its command `/gena` (17 subcommands, including `introduce`, `mode` and `approver`),
+`GENAWIMSY_BRIDGE_SECRET`, `GENAWIMSY_FLUXER_LIST`, `GENAWIMSY_FLUXER_BOT`), its command `/gena` (17 subcommands, including `introduce`, `mode` and `approver`),
 mentions (24 h replies to posts that mention someone), `discord_cancel`, `discord_tracer_upload`, Fluxer bridge
 identity lookup, its state in `<XDG_STATE_HOME or ~/.local/state>/genawimsy/`, and the pre-harness on what comes in
 and on its direct posts. It greets no stranger (no `GREET` keys) and uses the unicode emojis alone until Gena is drawn
