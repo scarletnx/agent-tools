@@ -632,6 +632,29 @@ case_stale() { # a mark left by a request that was killed holds nobody back, eve
     rm "$T/prio/$$.cpu"
 }
 
+case_board() {
+    export LOAD_MAX=1000
+    LOCK_LABEL="asuto build" lkl build sh -c "$(hold_until anchor)" &
+    wait_for "[ -e '$T/anchor' ]"
+    LOCK_LABEL="gena measure" lkl measure true &
+    wait_for "is_state 'gena measure' asks"
+    lk status --json > "$T/snapshot"
+    python3 - "$T/snapshot" <<'PY'
+import json
+import sys
+
+data = json.load(open(sys.argv[1]))
+assert all(k in data for k in ('sampled', 'cpu', 'memory', 'gpu'))
+run, = [r for r in data['jobs'] if r['running']]
+wait, = [r for r in data['jobs'] if not r['running']]
+assert run['kind'].startswith('slot ') and run['since'] and run['label'] == 'asuto build'
+assert wait['reason'] and wait['since'] and wait['label'] == 'gena measure'
+PY
+    check "local JSON has one build, one waiter and resource readings" "[ $? = 0 ]"
+    go anchor
+    wait
+}
+
 case_busy() { # busy says what a background job waits for: a measurement or a game, held or waiting; never a build.
     # Each step waits for the kernel's view of the locks (/proc/locks), not for a time, and each holder runs until
     # the file that lets it go appears: on a loaded machine lock.sh takes more than a fixed sleep to get anywhere
@@ -2973,7 +2996,7 @@ case_device() { # a device: those that share it run together; one that wants it 
     check "device: ... for two minutes" "lk status | grep -qx 'Device phone: free'"
 }
 
-cases="device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
+cases="board device nosplit before wait_free share gpu_basic yield disk misc leftover fd superblock comm misread
     linked urgent_reserved refuse low_measure low_load runs running high_measure equal fifo file gpu late race shared stale gpu_kill gpu_shared
     busy notice hold patience measure_line line_priority line_load retry behind minutes gpu_wait gpu_backoff split split_gpu_shared split_whole
     load_wait nice badcpus slots slots_prio slots_kill slots_lane slots_hold slots_measure slots_cpu slots_value slots_live line_slots

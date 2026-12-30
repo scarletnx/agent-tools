@@ -523,6 +523,12 @@ class EnvFile(unittest.TestCase):
         self.assertNotIn(TOKEN, str(caught.exception))
         return str(caught.exception)
 
+    def test_board_channel(self):
+        for value in ('', GENERAL):
+            settings = aw.read_settings(self.env(GOOD_ENV + f'\nAOGOWIMSY_BOARD_CHANNEL={value}\n'))
+            self.assertEqual(settings.board_channel, value or None)
+        self.refused(GOOD_ENV + '\nAOGOWIMSY_BOARD_CHANNEL=bad\n')
+
     def test_a_good_file_with_comments_blanks_and_spaces(self):
         settings = aw.read_settings(self.env(GOOD_ENV))
         self.assertEqual(settings, aw.Settings(TOKEN, OWNER, frozenset({FRIEND}), frozenset({GENERAL, HELP})))
@@ -2267,6 +2273,74 @@ class Wait(WithDiscord):
             'the gateway stopped (Discord closed the gateway with 4014: disallowed intents): discord_wait hears '
             'nothing; discord_read reads',
         )
+
+
+class BuildBoard(WithDiscord):
+    def setUp(self):
+        super().setUp()
+        from build_board import Board
+        self.bot.settings = self.settings._replace(board_channel=GENERAL)
+        self.state.mkdir(exist_ok=True)
+        self.board = Board(self.bot, self.state, aw.DiscordError)
+        self.row = dict(label='asuto build', running=True, priority='low', kind='slot 2',
+                        place='Build slots', since='02:01:00', position=None, reason='')
+        self.data = dict(cpu=30, memory=42, gpu=None, sampled=1000, jobs=[self.row])
+
+    def test_private_labels_and_no_free_text(self):
+        from build_board import render
+        for label in ('/home/person/key', TOKEN, '192.168.1.11'):
+            self.row['label'] = label
+            text = render(self.data, self.bot.leaks)
+            self.assertNotIn(label, text)
+            self.assertIn('a private run', text)
+        self.row['label'] = 'asuto build unknown-host arbitrary-title @everyone'
+        text = render(self.data, self.bot.leaks)
+        self.assertIn('Asuto | build | slot 2', text)
+        self.assertNotIn('unknown-host', text)
+        self.assertNotIn('arbitrary-title', text)
+        self.assertNotIn('@everyone', text)
+
+    def test_one_message_changes_heartbeat_restart_and_deletion(self):
+        calls = []
+
+        def rest(method, path, body=None, **kwargs):
+            calls.append(method)
+            if method == 'GET':
+                return []
+            if method == 'PATCH' and len(calls) == 6:
+                raise aw.DiscordError('gone', 404, 10008)
+            self.assertEqual(body['allowed_mentions'], {'parse': []})
+            self.assertIn('<t:1000:T>', body['content'])
+            return {'id': '123'}
+
+        self.bot.discord = rest
+        self.board.update(self.data, 0)
+        self.data['cpu'] = 80
+        for at in (14, 15, 45, 75):
+            self.board.update(self.data, at)
+        self.assertEqual(calls, ['GET', 'POST', 'PATCH', 'PATCH'])
+        board = type(self.board)(self.bot, self.state, aw.DiscordError)
+        board.update(self.data, 100)
+        board.update(self.data, 160)
+        self.assertEqual(calls[4:], ['PATCH', 'PATCH', 'GET', 'POST'])
+
+    def test_idle_ignores_cpu_noise_until_the_minute(self):
+        calls = []
+        self.bot.discord = lambda *args: calls.append(args)
+        self.board.file.write_text('123')
+        self.data['jobs'] = []
+        self.board.update(self.data, 0)
+        self.data['cpu'] = 50
+        self.board.update(self.data, 30)
+        self.board.update(self.data, 60)
+        self.assertEqual(len(calls), 2)
+
+    def test_rate_limit_uses_the_rest_client(self):
+        self.fake.limits.extend([('GET', self.board.path)] * aw.TRIES)
+        with self.assertRaises(aw.DiscordError) as caught:
+            self.board.update(self.data, 0)
+        self.assertEqual(caught.exception.status, 429)
+        self.assertEqual(self.clock.waits, [1.5] * (aw.TRIES - 1))
 
 
 class RateLimits(WithDiscord):
