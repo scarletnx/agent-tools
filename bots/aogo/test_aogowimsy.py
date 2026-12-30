@@ -2283,22 +2283,62 @@ class BuildBoard(WithDiscord):
         self.state.mkdir(exist_ok=True)
         self.board = Board(self.bot, self.state, aw.DiscordError)
         self.row = dict(label='asuto build', running=True, priority='low', kind='slot 2',
-                        place='Build slots', since='02:01:00', position=None, reason='')
+                        place='Build slots', since=1000, position=None, reason='')
         self.data = dict(cpu=30, memory=42, gpu=None, sampled=1000, jobs=[self.row])
 
     def test_private_labels_and_no_free_text(self):
         from build_board import render
         for label in ('/home/person/key', TOKEN, '192.168.1.11'):
             self.row['label'] = label
-            text = render(self.data, self.bot.leaks)
+            text = render(self.data, self.bot.leaks)['fields'][3]['value']
             self.assertNotIn(label, text)
             self.assertIn('a private run', text)
         self.row['label'] = 'asuto build unknown-host arbitrary-title @everyone'
-        text = render(self.data, self.bot.leaks)
-        self.assertIn('Asuto | build | slot 2', text)
+        text = render(self.data, self.bot.leaks)['fields'][3]['value']
+        self.assertIn('Asuto  build  slot 2', text)
         self.assertNotIn('unknown-host', text)
         self.assertNotIn('arbitrary-title', text)
         self.assertNotIn('@everyone', text)
+
+    def test_descriptions(self):
+        from build_board import description
+        link = lambda n: f'[#{n}](https://github.com/scarletnx/xspe/issues/{n})'
+        for label, expected in [
+            ('as56 6344 6345 check-machines all', f'Asugo  {link(6344)} {link(6345)}  check machines'),
+            ('geina: emitx86-3674 ps1-tests', f'Geina  {link(3674)}  ps1 tests'),
+            ('aogo android kit: headless emulator', 'Aogo  android emulator'),
+            ('gena pid 12345 wii build', 'Gena  wii build'),
+            ('test /tmp/12345', 'Team  work'),
+            ('asuto #12345 nx plans', f'Asuto  {link(12345)}  nx plans'),
+        ]:
+            self.assertEqual(description(label, lambda _: False), expected)
+
+    def test_random_unknown_words_cannot_reach_the_embed(self):
+        import random
+        import string
+        from build_board import description
+        rng = random.Random(120)
+        for _ in range(1000):
+            word = ''.join(rng.choices(string.ascii_letters, k=20))
+            label = f'gena: {word} ps3 {word} tests {word}'
+            self.assertEqual(description(label, lambda _: False), 'Gena  ps3 tests')
+
+    def test_embed_fields_and_colors(self):
+        from build_board import render
+        self.data.update(cpu_temp=70, free_gb=8.2, other={'PS3': True, 'Phones': False, 'unknown': True})
+        card = render(self.data, self.bot.leaks)
+        self.assertTrue(all(f['inline'] for f in card['fields'][:3]))
+        self.assertIn('70', card['fields'][0]['value'])
+        self.assertIn('8.2 GB free', card['fields'][1]['value'])
+        self.assertEqual(card['fields'][2]['value'], 'n/a')
+        self.assertEqual(card['fields'][-1]['value'], 'PS3 busy   Phones free')
+        full = render(dict(self.data, full=True), self.bot.leaks)
+        self.row['running'] = False
+        queued = render(self.data, self.bot.leaks)
+        self.assertEqual(full['color'], queued['color'])
+        self.data['jobs'] = []
+        idle = render(self.data, self.bot.leaks)
+        self.assertEqual(len({c['color'] for c in (idle, queued, card)}), 3)
 
     def test_one_message_changes_heartbeat_restart_and_deletion(self):
         calls = []
@@ -2310,7 +2350,9 @@ class BuildBoard(WithDiscord):
             if method == 'PATCH' and len(calls) == 6:
                 raise aw.DiscordError('gone', 404, 10008)
             self.assertEqual(body['allowed_mentions'], {'parse': []})
-            self.assertIn('<t:1000:T>', body['content'])
+            embed, = body['embeds']
+            self.assertEqual(embed['timestamp'], '1970-01-01T00:16:40Z')
+            self.assertIn('<t:1000:R>', embed['fields'][3]['value'])
             return {'id': '123'}
 
         self.bot.discord = rest

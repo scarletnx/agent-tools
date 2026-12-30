@@ -38,8 +38,11 @@ be able to write there. Use a checkout with the sibling tools directory.
 A background worker samples the local Linux queue with lock.sh status --json.
 This local output includes private labels. Never publish it directly. The board
 checks labels against the outbound rules and maps them to fixed team and task
-names. A rejected label appears as "a private run". Times in the rows are local
-to the build machine. The last reading is a Discord timestamp. GPU usage is
+names, system tags, tasks and issue links. A rejected label appears as
+"a private run". The embed shows relative start times and a timestamp for
+the last reading. Temperatures come from hwmon when available. Other machine
+activity reflects local shared-test reservations and device locks only.
+A free entry means no known local reservation, not a remote health check. GPU usage is
 the highest reported DRM busy percentage, or n/a if unavailable.
 
 One session at a time edits the same message. Changes are published at most
