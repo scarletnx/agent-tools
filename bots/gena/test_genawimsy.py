@@ -202,7 +202,7 @@ class Handshake(WithGena):
         xuji = many._replace(identity=aw.XUJI)
         self.assertIn('bytes and Grok Build shows its model the first 2048: the end', aw.cut_by_grok(xuji, said))
 
-    def test_its_tools_match_aogos_less_drawn_emoji_upload_with_unicode_emojis(self):
+    def test_its_tools_match_aogos_less_drawn_emoji_upload_with_any_emoji(self):
         gena, aogo = aw.tool_list(aw.GENA), aw.tool_list(aw.AOGO)
         self.assertEqual(
             [tool['name'] for tool in gena], [t['name'] for t in aogo if t['name'] != 'discord_emoji_upload']
@@ -213,9 +213,11 @@ class Handshake(WithGena):
         self.assertIn('GENAWIMSY_DIRECT_MINUTES (30 by default), doubled for the quota at 80%', text)
         self.assertNotIn('fixed, as its client reports no quota', text)
         tools = {tool['name']: tool for tool in gena}
-        plain = [aw.EYES, aw.YES, aw.THUMBS, aw.NO, aw.HOURGLASS, aw.QUESTION]
-        self.assertEqual(tools['discord_react']['inputSchema']['properties']['emoji']['enum'], plain)
-        self.assertEqual(tools['discord_quick']['inputSchema']['properties']['emoji']['enum'], plain)
+        for name in ('discord_react', 'discord_unreact', 'discord_quick'):
+            self.assertNotIn('enum', tools[name]['inputSchema']['properties']['emoji'])
+        for name in ('discord_react', 'discord_quick'):
+            self.assertIn(aw.EYES, tools[name]['description'])
+            self.assertIn(aw.ANY_OTHER, tools[name]['description'])
         self.assertIn('discord_cancel', tools)
         self.assertIn('discord_tracer_upload', tools)
         self.assertEqual(
@@ -551,6 +553,16 @@ class Monitors(WithGena):
         self.written()
         self.assertEqual(self.news('discord_post', channel=HELP, text='elsewhere', wait=0)[0][:36], said[:36])
         self.assertEqual(self.news('discord_post', channel=GENERAL, text='to all of you', wait=0), [])
+
+    def test_any_one_emoji_is_a_reaction_and_a_quick_reply_that_answers(self):
+        first, second = self.written(), self.written(FRIEND)
+        party = '\U0001f389'
+        got = self.news('discord_react', channel=GENERAL, message=first, emoji=party)
+        self.assertNotIn(first, got[0])
+        self.assertEqual(self.fake.reactions[first], {party: [BOT]})
+        self.news('discord_quick', channel=GENERAL, reply_to=second, emoji=party * 2)
+        self.assertEqual(self.tool('discord_quick', channel=GENERAL, reply_to=second, emoji=party)['status'], 'posted')
+        self.assertEqual(self.fake.last(GENERAL)['content'], party)
 
     def test_a_read_message_that_waits_says_so_and_an_answered_one_does_not(self):
         first, second = self.written(), self.written(FRIEND)

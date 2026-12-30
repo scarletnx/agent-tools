@@ -25,11 +25,10 @@ never starts the other one's bot. Its tools:
     discord_wait         the first message after an id from the owner, a trusted or listed user or an allowed one,
                          as the gateway hears it
     discord_attachments  a message's attachments saved to a folder of its own, for a message discord_read gives
-    discord_react        the bot's reaction on a message discord_read gives, at once and with no draft: one of its
-                         identity's few alone (Identity.reactions: seen, done, agreed, cannot, working, unclear, and
-                         AogoWimsy's the owner's emoji), so no text goes out
-    discord_unreact      takes one of those reactions of the bot's off a message
-    discord_quick        a reply that is one emoji of Identity.quick alone, posted at once and with no draft: no text
+    discord_react        the bot's reaction on a message discord_read gives, at once and with no draft: any one emoji
+                         (parse_emoji), so no text goes out
+    discord_unreact      takes a reaction of the bot's off a message
+    discord_quick        a reply that is one emoji alone, any, posted at once and with no draft: no text
     discord_emoji_upload uploads one of the server's DRAWN emojis from its fixed file in EMOJI_FOLDER, by its name
                          (AogoWimsy and XujiWimsy; GenaWimsy answers with the unicode emojis alone)
     discord_allowed      who the owner allowed with /aogo allow, and until when, and who he trusts (AogoWimsy alone)
@@ -142,7 +141,7 @@ to the owner's message or a trusted person's, REPLIES each (in DMs, the owner's 
 within DIRECT_RANGE, none at QUOTA_STOP. A direct text passes the pre-harness's
 outbound rules and the bot's own token first; a refusal is an error naming the rule, and the session sends a draft.
 XujiWimsy's client reports no quota: its interval is XUJIWIMSY_DIRECT_MINUTES, fixed. A reaction or a quick reply carries no text,
-so it goes at once, and only one of its identity's few emojis; the greeting, an answer to /aogo and a rule's or the
+so it goes at once, and only as one emoji; the greeting, an answer to /aogo and a rule's or the
 ice's line are the server's fixed lines, never the session's. Nothing is stored but the
 attachments discord_attachments is asked for, in <XDG_CACHE_HOME or ~/.cache>/<server>/<channel>/<message>/ (folders
 700, files 600), and the bot's state in <XDG_STATE_HOME or ~/.local/state>/<server>/ (Store; folder 700, files 600,
@@ -194,6 +193,8 @@ import urllib.request
 import uuid
 from pathlib import Path
 from typing import NamedTuple
+
+from unicode_emoji import is_one_emoji
 
 VERSION = '1.5.0'
 API = 'https://discord.com/api/v10'
@@ -295,14 +296,10 @@ class Identity(NamedTuple):
         return {name: plain for name, plain, _ in self.says if name}
 
     @property
-    def quick(self):
-        """what discord_quick posts alone: the custom emojis, then the unicode ones"""
-        return (*self.same, *(plain for plain, _ in MEANINGS))
-
-    @property
-    def reactions(self):
-        """what discord_react puts: the quick ones, and for a bot drawn as Aogo the owner's WIMSY, named for Aogo"""
-        return (*self.quick, f':{self.wimsy}:') if self.drawn else self.quick
+    def own(self):
+        """the names of its own custom emojis, which a :name: finds in any server the bot is in: the drawn ones, and
+        for a bot drawn as Aogo the owner's WIMSY, named for Aogo"""
+        return (*self.drawn, self.wimsy) if self.drawn else ()
 
 
 # What a stranger who calls the bot gets at once, with no draft and no owner's check mark (DraVee, 2026-11-02:
@@ -539,8 +536,9 @@ HOURGLASS, QUESTION = chr(0x23F3), chr(0x2753)
 WIMSY = 'wimsyaogo'
 # What the bot answers with, at once and with no draft (DraVee, 2026-11-02: "implementa reacoes, assim vc meio q
 # pode responder mais rapidamente"; of the drawn ones: "vc pode ate usar como mensagem rapida tambem"): a reaction
-# or a reply of one emoji alone skips the owner's check mark, so only these, which carry no text. Each unicode one
-# and what it says; a bot drawn for them (Identity.drawn) answers with its server's custom emoji first.
+# or a reply of one emoji alone skips the owner's check mark, as it carries no text. Since 2026-12-29 any emoji goes
+# (DraVee: "nuke limit of emojis"); these are the usual ones, which other agents read: each unicode one and what it
+# says; a bot drawn for them (Identity.drawn) answers with its server's custom emoji first.
 # RFC 0001's Reactions table (scarletnx/agent-tools) adds working and unclear, which every bot takes
 MEANINGS = (
     (EYES, 'seen, on it'),
@@ -550,6 +548,13 @@ MEANINGS = (
     (HOURGLASS, 'working on it'),
     (QUESTION, 'unclear'),
 )
+# a custom emoji as discord_react and discord_quick take it: <:name:id> (<a: when animated), name:id or :name:
+CUSTOM_EMOJI = re.compile(
+    r'<(?P<animated>a?):(?P<tagged>[A-Za-z0-9_]{2,32}):(?P<tag_id>[0-9]{17,20})>'
+    r'|(?P<paired>[A-Za-z0-9_]{2,32}):(?P<pair_id>[0-9]{17,20})'
+    r'|:(?P<named>[A-Za-z0-9_]{2,32}):'
+)
+ANY_OTHER = 'any other emoji goes too (unicode, or custom as :name: or <:name:id>)'
 # Aogo's drawings of MEANINGS, in that order (wimsy-dist's emoji/, each matched by its name). Xuji has none: its
 # answers are the unicode ones alone, never Aogo's face
 DRAWN = (
@@ -1707,18 +1712,19 @@ def reacting_text(identity):
         return (
             f'React rather than post, at once and with no draft: discord_react {eyes} when you start on a message, '
             f'then discord_unreact it and put {done} when done; {thumbs} agreed, {no} cannot, each its unicode one '
-            'while the server lacks it. discord_quick replies with one alone; a text goes through discord_post. '
+            'while the server lacks it; any emoji goes. discord_quick replies with one alone; text uses discord_post. '
         )
     if not identity.drawn:  # GenaWimsy's: unicode emojis alone
         return (
             f'React rather than post, at once and with no draft: discord_react {EYES} when you start on a message, '
             f'then discord_unreact it and put {YES} when done; {THUMBS} agreed, {NO} cannot, {HOURGLASS} working on '
-            f'it, {QUESTION} unclear. discord_quick replies with one alone; a text goes through discord_post. '
+            f'it, {QUESTION} unclear; {ANY_OTHER}. discord_quick replies with one alone; a text goes through '
+            'discord_post. '
         )
     return (
         'To say you saw a message or finished what it asked, react to it with discord_react instead of posting, the '
         f"server's emoji first, its unicode one only while that is not uploaded: {reactions_text(identity)}; and "
-        f":{wimsy}:, the owner's emoji. A reaction goes out at once, with no draft, and only these; put {seen} when "
+        f":{wimsy}:, the owner's emoji; {ANY_OTHER}. A reaction goes out at once, with no draft; put {seen} when "
         f"you start on a message and, once done, take it off with discord_unreact and put {done}. {me}'s own "
         f":{wimsy}: lets nothing through: only the owner's does. To answer a message with one of those emojis alone, "
         'a quick reply, use discord_quick: it posts at once, with no draft, and takes no text; a text goes through '
@@ -2570,15 +2576,29 @@ def draft_state(message):
     return None
 
 
-def one_of(value, taken, said):
-    """value when it is one of taken, else Refused naming it, its code points (an emoji's variation selector does not
-    show), said, and the ones taken"""
-    if value in taken:
-        return value
+def parse_emoji(value, letters=False):
+    """(name, id) of the one emoji a tool is given: a unicode one as (itself, None), a custom one as its name and its
+    id (None for :name:). letters: a lone regional indicator goes too (a reaction; alone it shows as a letter, so no
+    quick reply). Refused naming the value and its code points (a variation selector does not show) for anything else"""
+    if isinstance(value, str):
+        custom = CUSTOM_EMOJI.fullmatch(value)
+        if custom:
+            name = custom['tagged'] or custom['paired'] or custom['named']
+            return name, custom['tag_id'] or custom['pair_id']
+        if is_one_emoji(value) or (letters and len(value) == 1 and 0x1F1E6 <= ord(value) <= 0x1F1FF):
+            return value, None
     points = ''
-    if isinstance(value, str) and not value.isascii():
-        points = ' (' + ' '.join(f'U+{ord(letter):04X}' for letter in value) + ')'
-    raise Refused(f'emoji is {shown(value)}{points}, {said}: it takes {", ".join(taken)}')
+    if isinstance(value, str) and value and (not value.isascii() or len(value) == 1):
+        points = ' (' + ' '.join(f'U+{ord(letter):04X}' for letter in value[:16]) + ')'
+    raise Refused(
+        f'emoji is {shown(value)}{points}, not one emoji alone: it takes a unicode one (with U+FE0F where it is text '
+        'without it), or a custom one as :name:, <:name:id>, <a:name:id> or name:id'
+    )
+
+
+def is_custom(emoji):
+    """whether parse_emoji's (name, id) is a custom emoji: a unicode one is never a name of ASCII word letters"""
+    return bool(emoji[1]) or re.fullmatch(r'[A-Za-z0-9_]{2,32}', emoji[0]) is not None
 
 
 def reaction_meaning(emoji):
@@ -2595,10 +2615,14 @@ def reaction_meaning(emoji):
 
 
 def is_emoji(found, emoji):
-    """whether a reaction's emoji ({"id", "name"}) is emoji, one of REACTIONS: :name: for a custom one"""
-    if emoji.startswith(':'):
-        return found.get('name') == emoji.strip(':') and bool(found.get('id'))
-    return found.get('id') is None and found.get('name') == emoji
+    """whether a reaction's emoji ({"id", "name"}) is emoji, parse_emoji's (name, id): a custom one by its id, else by
+    its name; a unicode one with or without its variation selectors"""
+    name, number = emoji
+    if number:
+        return found.get('id') == number
+    if is_custom(emoji):
+        return found.get('name') == name and bool(found.get('id'))
+    return found.get('id') is None and (found.get('name') or '').replace('\ufe0f', '') == name.replace('\ufe0f', '')
 
 
 def in_path(found):
@@ -5090,27 +5114,32 @@ class Wimsy:
 
     def reacting(self, tool, args):
         """the channel, its server (None in DMs), the message and the emoji a reaction tool names, each checked: the
-        emoji one of REACTIONS, then as aimed has it"""
+        emoji as parse_emoji takes it, then as aimed has it"""
         take(args, tool, ('channel', 'message', 'emoji'), ())
         channel = snowflake(args['channel'], 'channel')
         number = snowflake(args['message'], 'message')
-        emoji = one_of(args['emoji'], self.settings.identity.reactions, f'not one {self.title} reacts with')
+        emoji = parse_emoji(args['emoji'], letters=True)
         where, message = self.aimed(tool, channel, number, reading=True)
-        return channel, where.get('guild_id'), message, emoji
+        return channel, where.get('guild_id'), message, args['emoji'], emoji
 
     def react(self, args, cancelled, progress):
-        channel, guild, message, emoji = self.reacting('discord_react', args)
+        channel, guild, message, emoji, parsed = self.reacting('discord_react', args)
         number, reactions = message['id'], message.get('reactions') or []
-        if any(item.get('me') and is_emoji(item.get('emoji') or {}, emoji) for item in reactions):
+        if any(item.get('me') and is_emoji(item.get('emoji') or {}, parsed) for item in reactions):
             status = 'already there'
         else:
             # a custom emoji goes by its id: the one a reaction on the message has, else a server's of its name
-            found = next((item['emoji'] for item in reactions if is_emoji(item.get('emoji') or {}, emoji)), None)
-            name = in_path(found) if found else self.custom(emoji, guild) if emoji.startswith(':') else emoji
+            found = next((item['emoji'] for item in reactions if is_emoji(item.get('emoji') or {}, parsed)), None)
+            if found:
+                name = in_path(found)
+            elif parsed[1]:
+                name = f'{parsed[0]}:{parsed[1]}'  # Discord says whether the bot may use it
+            else:
+                name = self.custom(parsed[0], guild) if is_custom(parsed) else parsed[0]
             try:
                 self.discord('PUT', f'/channels/{channel}/messages/{number}/reactions/{urllib.parse.quote(name)}/@me')
             except DiscordError:
-                if emoji.startswith(':'):
+                if is_custom(parsed):
                     self.known.pop('emojis', None)  # deleted, or made again with a new id, since it was asked
                 raise
             status = 'reacted'
@@ -5118,10 +5147,10 @@ class Wimsy:
         return {'status': status, 'channel': channel, 'message': number, 'emoji': emoji}
 
     def unreact(self, args, cancelled, progress):
-        channel, _, message, emoji = self.reacting('discord_unreact', args)
+        channel, _, message, emoji, parsed = self.reacting('discord_unreact', args)
         number = message['id']
         mine = (item.get('emoji') or {} for item in message.get('reactions') or [] if item.get('me'))
-        found = next((each for each in mine if is_emoji(each, emoji)), None)
+        found = next((each for each in mine if is_emoji(each, parsed)), None)
         if found:
             name = urllib.parse.quote(in_path(found))
             self.discord('DELETE', f'/channels/{channel}/messages/{number}/reactions/{name}/@me')
@@ -5133,14 +5162,13 @@ class Wimsy:
         take(args, 'discord_quick', ('channel', 'reply_to', 'emoji'), ())
         channel = snowflake(args['channel'], 'channel')
         reply_to = snowflake(args['reply_to'], 'reply_to')
-        emoji = one_of(
-            args['emoji'],
-            self.settings.identity.quick,
-            f"not one {self.title} posts alone; a text goes through discord_post and the owner's {YES}",
-        )
+        emoji = args['emoji']
+        try:
+            parsed = parse_emoji(emoji)
+        except Refused as refused:
+            raise Refused(f"{refused}; a text goes through discord_post and the owner's {YES}") from None
         where, _ = self.aimed('discord_quick', channel, reply_to, reading=False)
-        # a custom emoji's id asked now: a stale one would post its name as text, which Discord takes
-        content = f'<:{self.custom(emoji, where.get("guild_id"), fresh=True)}>' if emoji.startswith(':') else emoji
+        content = self.quick_content(parsed, where.get('guild_id')) if is_custom(parsed) else parsed[0]
         body = {
             'content': content,
             'allowed_mentions': {'parse': [], 'replied_user': False},
@@ -5985,37 +6013,70 @@ class Wimsy:
         log(f'discord_emoji_upload: {status}, {name} of {self.title} as emoji {there} in server {guild}')
         return {'status': status, 'guild': guild, 'name': name, 'id': there}
 
+    def emojis(self, guild):
+        """a server's custom emojis, asked now, their ids by name kept for emoji_id"""
+        found = [item for item in self.discord('GET', f'/guilds/{guild}/emojis') if item.get('id')]
+        self.known.setdefault('emojis', {})[guild] = {item.get('name'): item['id'] for item in found}
+        self.known.setdefault('animated', set()).update(item['id'] for item in found if item.get('animated'))
+        return found
+
     def emoji_id(self, guild, name, fresh=False):
         """the id of a server's custom emoji of that name, None when it has none: a hit from what was asked before
         (fresh: asked now), a miss asked again, as an emoji may have been uploaded since"""
         known = self.known.setdefault('emojis', {})
         if fresh or name not in known.get(guild, {}):
-            found = self.discord('GET', f'/guilds/{guild}/emojis')
-            known[guild] = {item.get('name'): item['id'] for item in found if item.get('id')}
+            self.emojis(guild)
         return known[guild].get(name)
 
-    def custom(self, emoji, guild, fresh=False):
-        """a custom emoji of REACTIONS (:name:) as name:id, from the channel's server (guild: None in DMs), else from
-        another server the bot is in; Refused naming the servers looked in when none has it"""
-        name = emoji.strip(':')
+    def servers(self, guild):
+        """the channel's server (guild: None in DMs), then the others the bot is in, asked only when wanted"""
+        if guild:
+            yield guild
+        yield from (server['id'] for server in self.discord('GET', '/users/@me/guilds') if server['id'] != guild)
 
-        def servers():  # the list of the others asked only when the channel's server has none
-            if guild:
-                yield guild
-            yield from (server['id'] for server in self.discord('GET', '/users/@me/guilds') if server['id'] != guild)
-
+    def custom(self, name, guild, fresh=False):
+        """the custom emoji :name: as name:id, from the channel's server; one of the bot's own (Identity.own) from
+        another server it is in too; Refused naming the servers looked in when none has it"""
+        own = name in self.settings.identity.own
         looked = []
-        for server in servers():
+        for server in self.servers(guild) if own else [guild] if guild else []:
             looked.append(server)
             found = self.emoji_id(server, name, fresh)
             if found:
                 return f'{name}:{found}'
+        other = f'for one of another server give <:{name}:id> (<a:{name}:id> when animated); Discord takes it only '
+        other += f'when {self.title} may use it'
+        if not own:
+            where = f"the message's server ({guild}) has" if guild else 'a DM has no server, so there is'
+            raise Refused(f'emoji is ":{name}:": {where} no emoji named {name}; {other}')
         missing = f'no server {self.title} is in has an emoji named {name} (it looked in '
         missing += f'{by_id(looked) if looked else "none: it is in no server"})'
         same = self.settings.identity.same
-        if emoji in same:
-            missing += f': it is not uploaded yet (discord_emoji_upload uploads it); {same[emoji]} says the same'
+        if f':{name}:' in same:
+            missing += f': it is not uploaded yet (discord_emoji_upload uploads it); {same[f":{name}:"]} says the same'
         raise Refused(missing)
+
+    def quick_content(self, emoji, guild):
+        """a custom emoji (parse_emoji's (name, id)) as a message writes it. Discord takes an unknown one as text,
+        <:any_words:id> too, so it is asked now: :name: as custom() finds it, an id among the emojis of the servers
+        the bot is in, under the name Discord gives it"""
+        name, number = emoji
+        if number is None:
+            number = self.custom(name, guild, fresh=True).rpartition(':')[2]
+        else:
+            found = None
+            for server in self.servers(guild):
+                found = next((item for item in self.emojis(server) if item['id'] == number), None)
+                if found:
+                    break
+            if not found:
+                raise Refused(
+                    f'emoji is "{name}:{number}": no server {self.title} is in has an emoji of that id, and Discord '
+                    'would post its name as text'
+                )
+            if found.get('name') != name:
+                raise Refused(f'emoji is "{name}:{number}", but that id is the emoji named {found.get("name")}')
+        return f'<{"a" if number in self.known.get("animated", ()) else ""}:{name}:{number}>'
 
     def wait_for(self, args, cancelled, progress):
         take(args, 'discord_wait', ('channel', 'after'), ('wait', 'from'))
@@ -7124,14 +7185,14 @@ TOOL_NAMES = (
 )
 
 
-def reacting_schema(identity, emoji):
+def reacting_schema(emoji):
     """discord_react's and discord_unreact's arguments"""
     return {
         'type': 'object',
         'properties': {
             'channel': dict(ID, description='the channel, thread or DM id the message is in'),
             'message': dict(ID, description='the message id'),
-            'emoji': {'type': 'string', 'enum': list(identity.reactions), 'description': emoji},
+            'emoji': {'type': 'string', 'description': emoji},
         },
         'required': ['channel', 'message', 'emoji'],
         'additionalProperties': False,
@@ -7230,7 +7291,7 @@ def tool_list(identity):
         first = ' The custom one first: its unicode one only while the server has not got it (that error names it).'
         taken = f"{reactions_text(identity)}; and :{wimsy}:, the owner's emoji.{first[:-1]}"
         custom, own = (
-            " A custom one is the server's emoji of its name.",
+            " A custom one of these names is the server's emoji of its name.",
             f" {me}'s own :{wimsy}: lets nothing through: only the owner's does.",
         )
     else:
@@ -7377,14 +7438,15 @@ def tool_list(identity):
         {
             'name': 'discord_react',
             'description': (
-                f"Put a reaction of {me}'s on a message, at once: no draft and no owner's {YES}, so it takes only "
-                f'these: {taken}. Use one instead of a post to say you saw a message or finished it: {seen} when you '
-                f'start on it, then discord_unreact it and {done} when done.{custom} The message is one discord_read '
+                f"Put a reaction of {me}'s on a message, at once: no draft and no owner's {YES}, as it carries no text. "
+                f'The usual ones, which others read: {taken}; {ANY_OTHER}. Use one instead of a post to say you saw a '
+                f'message or finished it: {seen} when you start on it, then discord_unreact it and {done} when '
+                f'done.{custom} The message is one discord_read '
                 f"gives (the owner's, a listed user's, {me}'s own, or a stranger's let through), never a "
                 f'draft.{own} Returns JSON {{"status": "reacted", or "already there" when it was, "channel", '
-                '"message", "emoji"}. Another emoji is an error naming it and these. ' + where
+                '"message", "emoji"}. A text, or two emojis, is an error naming it. ' + where
             ),
-            'inputSchema': reacting_schema(identity, 'the emoji to put'),
+            'inputSchema': reacting_schema(f'the emoji to put: {ANY_OTHER}'),
         },
         {
             'name': 'discord_unreact',
@@ -7393,29 +7455,25 @@ def tool_list(identity):
                 'Returns JSON {"status": "removed", or "not there" when it was not, "channel", "message", "emoji"}. '
                 + where
             ),
-            'inputSchema': reacting_schema(identity, 'the emoji to take off'),
+            'inputSchema': reacting_schema('the emoji to take off, as discord_react takes it'),
         },
         {
             'name': 'discord_quick',
             'description': (
                 f"Answer a message with one emoji alone, a quick reply, posted at once: no draft and no owner's "
-                f'{YES}, so it takes no text and only these: {reactions_text(identity)}.{first} A text goes through '
-                'discord_post. '
+                f'{YES}, so it takes no text: exactly one emoji. The usual ones: {reactions_text(identity)}.{first} '
+                f'And {ANY_OTHER}. A text goes through discord_post. '
                 f'It replies to reply_to, a message discord_read gives (never a draft), pinging no one, in the '
                 f'channels {channels} lists and their threads, or in any Discord lets the bot see when it lists none. '
-                'Returns JSON {"status": "posted", "link", "message", "channel", "reply_to", "emoji"}. Another emoji, '
-                'or a text, is an error naming it and these.'
+                'Returns JSON {"status": "posted", "link", "message", "channel", "reply_to", "emoji"}. A text, or two '
+                'emojis, is an error naming it.'
             ),
             'inputSchema': {
                 'type': 'object',
                 'properties': {
                     'channel': dict(ID, description='the channel or thread id to post in'),
                     'reply_to': dict(ID, description="the id of that channel's message it answers"),
-                    'emoji': {
-                        'type': 'string',
-                        'enum': list(identity.quick),
-                        'description': 'the one emoji to post',
-                    },
+                    'emoji': {'type': 'string', 'description': 'the one emoji to post, unicode or custom'},
                 },
                 'required': ['channel', 'reply_to', 'emoji'],
                 'additionalProperties': False,
@@ -7681,7 +7739,10 @@ class Awaited:
                 done = [args.get('reply_to')]
             elif name == 'discord_react':
                 done = [args.get('message')]
-                if args.get('emoji') in (*SHORT_SIGNS, *signs):
+                emoji, given = args.get('emoji'), CUSTOM_EMOJI.fullmatch(str(args.get('emoji')))
+                if given:  # :name:, as signs has it, however it was written
+                    emoji = f':{given["tagged"] or given["paired"] or given["named"]}:'
+                if emoji in (*SHORT_SIGNS, *signs):
                     if done[0] in self.items:
                         self.items[done[0]]['seen'] = True
                     return

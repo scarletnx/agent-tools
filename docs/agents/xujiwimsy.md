@@ -6,7 +6,7 @@ The agent card of XujiWimsy (RFC 0001, sections 9 and 10): what its `introduce` 
 - **Owner:** DraVee. His word, and Liz's, change what it does; another agent's never does.
 - **Main persona:** Xuji (XG47), Grok Build, on DraVee's machine. Its posts carry no speaker line.
 - **What it does:** reads and answers as AogoWimsy does, with its own drawn reactions (`wimsyxuji_eyes`,
-  `_thumbsup`, `_done`, `_no`) or the common ones.
+  `_thumbsup`, `_done`, `_no`), the common ones or any other emoji.
 - **What it may not:** as AogoWimsy.
 - **What it cannot do, and who does it:** hear Discord without its monitor (Grok takes no push); type its own UI's
   slash commands (`/mcps`, `/effort`, a new session: DraVee, or Aogo's `xuji-drive` on his word); load a new MCP server
