@@ -2481,8 +2481,8 @@ case_age() { # LOCK_AGE_STEP (minutes, 10 unset, 0 off): a waiting request rises
 jobs_env() { # the four job variables in the env output on stdin, sorted, on one line
     grep -E '^(LOCK_JOBS|CMAKE_BUILD_PARALLEL_LEVEL|CTEST_PARALLEL_LEVEL|MAKEFLAGS)=' | sort | paste -sd' ' -
 }
-jobs_are() { # N: the four job variables, all N
-    echo "CMAKE_BUILD_PARALLEL_LEVEL=$1 CTEST_PARALLEL_LEVEL=$1 LOCK_JOBS=$1 MAKEFLAGS=-j$1"
+jobs_are() { # N [PATH]: the four job variables, all N; with PATH the jobserver there beside it, for ctil's workers
+    echo "CMAKE_BUILD_PARALLEL_LEVEL=$1 CTEST_PARALLEL_LEVEL=$1 LOCK_JOBS=$1 MAKEFLAGS=-j$1${2:+ --jobserver-auth=fifo:$2}"
 }
 case_jobs() { # the jobs (DraVee, 2026-12-15): a build, a gpu-shared test and a measurement get N in LOCK_JOBS,
     # CMAKE_BUILD_PARALLEL_LEVEL, CTEST_PARALLEL_LEVEL and MAKEFLAGS: the CPUs (4 here) less what is in use, never under
@@ -2585,18 +2585,19 @@ case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a
         "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=4 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j3' ] && grep -q \"^lock.sh: MAKEFLAGS='-j3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
     out=$(CMAKE_BUILD_PARALLEL_LEVEL=3 lk build env 2> "$T/err" | jobs_env)
     check "jobserver: a caller's CMAKE_BUILD_PARALLEL_LEVEL gets the counts, said ($out; $(cat "$T/err"))" \
-        "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=3 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j4' ] && grep -q \"^lock.sh: CMAKE_BUILD_PARALLEL_LEVEL='3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
+        "[ \"\$out\" = 'CMAKE_BUILD_PARALLEL_LEVEL=3 CTEST_PARALLEL_LEVEL=4 LOCK_JOBS=4 MAKEFLAGS=-j4 --jobserver-auth=fifo:$js' ] && grep -q \"^lock.sh: CMAKE_BUILD_PARALLEL_LEVEL='3' given: a count, 4, in place of the jobserver's tokens\" '$T/err'"
     # what a command runs: one that does not show it gets the counts, said, unless LOCK_JOBSERVER vouches for it; a
     # run-tests.py is asked itself, vouched for or not
     printf '#!/usr/bin/env python3\n# no -j beside a jobserver\nimport os\nfor v in os.environ.items(): print("%%s=%%s" %% v)\n' > "$T/new-run-tests.py"
     grep -v jobserver "$T/new-run-tests.py" > "$T/old-run-tests.py"; chmod +x "$T/new-run-tests.py" "$T/old-run-tests.py"
     printf '#!/bin/sh\nenv\n' > "$T/job.sh"; chmod +x "$T/job.sh"
     asks() { # NAME WANTED(tokens, or what is said) CMD...: a build of CMD, which writes its environment
-        local name=$1 said=$2; shift 2
+        local name=$1 said=$2 at=$js; shift 2
+        case $said in "the jobserver "*) at= ;; esac # it gives no tokens, so nobody is sent there
         out=$(lk build "$@" 2> "$T/err" | jobs_env)
         if [ "$said" = tokens ]; then check "jobserver: $name: the tokens ($out; $(cat "$T/err"))" "[ \"\$out\" = '$want' ] && [ ! -s '$T/err' ]"
         else check "jobserver: $name: the counts, said ($out; $(cat "$T/err"))" \
-            "[ \"\$out\" = \"$(jobs_are 4)\" ] && [ \"\$(cat '$T/err')\" = \"lock.sh: $said: a count, 4, in place of the jobserver's tokens\" ]"; fi
+            "[ \"\$out\" = \"$(jobs_are 4 "$at")\" ] && [ \"\$(cat '$T/err')\" = \"lock.sh: $said: a count, 4, in place of the jobserver's tokens\" ]"; fi
     }
     asks "a run-tests.py that knows it" tokens python3 "$T/new-run-tests.py"
     asks "the same, run by itself behind env and a variable" tokens env A=1 "$T/new-run-tests.py"
@@ -2628,7 +2629,7 @@ case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a
     out=$(LOCK_JOBSERVER=steve lk build true 2>&1); rc=$?
     check "jobserver: LOCK_JOBSERVER=steve is refused, its value said (exit $rc): $out" \
         "[ $rc = 2 ] && grep -qF \"LOCK_JOBSERVER='steve' is not 1 (/dev/steve), 0 (none) or an absolute path\" <<< \"\$out\""
-    # a stall: the run stops as any other, and runs again with half its count, outside the jobserver
+    # a stall: the run stops as any other, and runs again with half its count, the jobserver for ctil's workers alone
     export LOCK_STALL_WINDOW=3 LOCK_STALL_FOR=2 LOCK_PROC_PRESSURE=$T/psi LOCK_JOBSERVER=$js
     mkdir -p "$T/psi"
     LOCK_LABEL="the stalled one" lkl build sh -c "echo \"\$LOCK_JOBS \$MAKEFLAGS\" >> '$T/s.jobs'; $(hold_until s)" 2> "$T/s.err" &
@@ -2636,7 +2637,7 @@ case_jobserver() { # LOCK_JOBSERVER, or the file jobserver in the lock folder: a
     wait_for "[ \"\$(wc -l < '$T/s.jobs')\" = 2 ]"; printf 'procs_running 1\n' > "$T/stat"
     go s; wait
     check "jobserver: a run that stalled the machine runs again with half its count ($(paste -sd';' "$T/s.jobs"))" \
-        "[ \"\$(paste -sd';' '$T/s.jobs')\" = '4 --jobserver-auth=fifo:$js;2 -j2' ]"
+        "[ \"\$(paste -sd';' '$T/s.jobs')\" = '4 --jobserver-auth=fifo:$js;2 -j2 --jobserver-auth=fifo:$js' ]"
     check "jobserver: the stop is kept in the file stalls, for a count by day ($(cat "$T/stalls"))" \
         "[ \"\$(wc -l < '$T/stalls')\" = 1 ] && grep -qP '^\\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d:\\d\\d\\t4\\tprocs_running = 39, limit 8\\tthe stalled one\$' '$T/stalls'"
 }

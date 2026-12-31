@@ -135,7 +135,9 @@
 # jobserver or does not open, when its caller set MAKEFLAGS or CMAKE_BUILD_PARALLEL_LEVEL, when it runs again after a
 # stall, and when it could run an xspe run-tests.py from before #4353, which would give ninja every CPU: when it names one,
 # and, with the file alone, whenever its command is not cmake, ninja, ctest, make, cargo or a run-tests.py that knows
-# jobservers. LOCK_JOBSERVER=1 on a request vouches for its script.
+# jobservers. LOCK_JOBSERVER=1 on a request vouches for its script. Where the count stands in only for the command's sake (a
+# rerun, a script, a level that its caller set) and the jobserver itself answers, MAKEFLAGS names it beside -jN: ctil, which
+# reads no count, then takes a token for each worker past its first.
 # The stall watch (DraVee, 2026-12-15): while a build or a gpu-shared test is in its command's first LOCK_STALL_WINDOW
 # (minutes, default 3, 0 off), its lock.sh looks at the machine each second. Once it has stalled for LOCK_STALL_FOR
 # seconds (default 15) in a row (procs_running past 2 x the CPUs, the cpu pressure's some avg10 at 90% or more, or the
@@ -1205,15 +1207,17 @@ jobserver_given() { # in js the jobserver's path from LOCK_JOBSERVER, else from 
             return 2 ;;
     esac
 }
+jobserver_shut() { # is there nobody who gives tokens at $js? In jshut why, empty when there is
+    jshut=
+    if ! [[ $js =~ ^/[^[:space:]]*$ ]] || ! { [ -c "$js" ] || [ -p "$js" ]; }; then jshut="there is no jobserver at '$js'"; return 0; fi
+    # with a time limit: one that stands still would hold every build here
+    timeout 2 "$BASH" -c ': <> "$1"' - "$js" 2>/dev/null && return 1
+    if [ $? = 124 ]; then jshut="the jobserver $js does not answer in 2 s"; else jshut="the jobserver $js does not open for $(id -un)"; fi
+}
 jobserver_not() { # CMD...: in jnot why this request's jobs do not come from the jobserver $js, empty when they do
     local f
     jnot=
-    if ! [[ $js =~ ^/[^[:space:]]*$ ]] || ! { [ -c "$js" ] || [ -p "$js" ]; }; then jnot="there is no jobserver at '$js'"; return; fi
-    # with a time limit: one that stands still would hold every build here
-    timeout 2 "$BASH" -c ': <> "$1"' - "$js" 2>/dev/null || {
-        if [ $? = 124 ]; then jnot="the jobserver $js does not answer in 2 s"; else jnot="the jobserver $js does not open for $(id -un)"; fi
-        return
-    }
+    jobserver_shut && { jnot=$jshut; return; }
     [ -z "${MAKEFLAGS:-}" ] || { jnot="MAKEFLAGS='$MAKEFLAGS' given"; return; }
     [ -z "${CMAKE_BUILD_PARALLEL_LEVEL:-}" ] || { jnot="CMAKE_BUILD_PARALLEL_LEVEL='$CMAKE_BUILD_PARALLEL_LEVEL' given"; return; }
     # an xspe run-tests.py from before #4353 finds no level and gives ninja every CPU. So the file jobserver is for a command
@@ -1231,7 +1235,7 @@ jobserver_not() { # CMD...: in jnot why this request's jobs do not come from the
 }
 jobs_grant() { # REQ MODE [CMD...]: in jenv the assignments that give request REQ's command its jobs (those the caller set left
     # out, said in one line beside the count computed), and REQ's jobs mark written. 2 when the CPU count cannot be read
-    local v given= gnames= n j w how run used room share s c o js= jnot=
+    local v given= gnames= n j w how run used room share s c o js= jnot= jshut= jauth=
     jenv=()
     slots_auto || return 2
     case $2 in
@@ -1260,8 +1264,13 @@ jobs_grant() { # REQ MODE [CMD...]: in jenv the assignments that give request RE
             fi
             jobserver_given || return 2
             if [ -n "$js" ]; then
-                [ -n "$jnot" ] || jobserver_not "${@:3}"
-                if [ -n "$jnot" ]; then echo "lock.sh: $jnot: a count, $n, in place of the jobserver's tokens" >&2; js=
+                if [ -n "$jnot" ]; then jobserver_shut; else jobserver_not "${@:3}"; fi
+                if [ -n "$jnot" ]; then
+                    echo "lock.sh: $jnot: a count, $n, in place of the jobserver's tokens" >&2
+                    # the count holds cmake, ninja and ctest; a ctil in one of those jobs reads none and forks as many workers as
+                    # its --workers says (2026-12-31: 14 and 16 in a slot of 1 and one of 2, load 49). It asks a jobserver for each
+                    [ -n "$jshut" ] || jauth=" --jobserver-auth=fifo:$js"
+                    js=
                 else how="as many as the jobserver $js gives; the count: $how"; fi
             fi ;;
     esac
@@ -1271,7 +1280,7 @@ jobs_grant() { # REQ MODE [CMD...]: in jenv the assignments that give request RE
             js-MAKEFLAGS) jenv+=("MAKEFLAGS=--jobserver-auth=fifo:$js") ;;
             js-CTEST_PARALLEL_LEVEL) jenv+=("$v=$ncpu") ;;
             js-CMAKE_BUILD_PARALLEL_LEVEL) ;;
-            MAKEFLAGS) jenv+=("MAKEFLAGS=-j$n") ;;
+            MAKEFLAGS) jenv+=("MAKEFLAGS=-j$n$jauth") ;;
             *) jenv+=("$v=$n") ;;
         esac
     done
