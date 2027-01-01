@@ -1301,6 +1301,34 @@ try:
         ).fetchone()[0]
     sb_tmp.close()
     ok('board: test_timings pruned to last 20 per (worker_fp, test_name)', cnt == 20, str(cnt))
+
+    # Real-world 2-machine cycle regression checks:
+    # (a) worker=<hostname> exempted from forbidden literal scan, while fail/cpu still caught
+    sp.assert_no_leaks(
+        'version=1\ntype=join\nworker=devola\ncpu=Intel Core i3\n-----BEGIN SSH SIGNATURE-----\n',
+        forbidden=('devola',),
+    )
+    ok('proto: assert_no_leaks allows worker=<hostname> in explicit worker= field', True)
+    caught_cpu_leak = False
+    try:
+        sp.assert_no_leaks(
+            'version=1\ntype=join\nworker=devola\ncpu=devola custom\n-----BEGIN SSH SIGNATURE-----\n',
+            forbidden=('devola',),
+        )
+    except sp.LeakDetected:
+        caught_cpu_leak = True
+    ok('proto: assert_no_leaks still blocks forbidden hostname in non-worker fields', caught_cpu_leak)
+
+    # (b) clean_env appends /usr/sbin:/sbin on FreeBSD so sysctl/dmesg/pciconf are found
+    orig_plat = sp.sys.platform
+    try:
+        sp.sys.platform = 'freebsd16'
+        ce = sp.clean_env()
+        ce_parts = ce['PATH'].split(os.pathsep)
+        ok('proto: clean_env includes /usr/sbin and /sbin on FreeBSD',
+           '/usr/sbin' in ce_parts and '/sbin' in ce_parts, ce['PATH'])
+    finally:
+        sp.sys.platform = orig_plat
 finally:
     for p in procs:
         p.terminate()
