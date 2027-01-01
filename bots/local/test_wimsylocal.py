@@ -27,6 +27,8 @@ NOW = 1795000000.0  # 2026-11-17T...Z: every test's clock
 CLAUDE = {'protocolVersion': '2025-11-25', 'capabilities': {}, 'clientInfo': {'name': 'claude-code', 'version': '2'}}
 AGY = {'protocolVersion': '2025-06-18', 'capabilities': {}, 'clientInfo': {'name': 'antigravity', 'version': '1'}}
 FLAG = '--dangerously-load-development-channels'
+WINDOWS = wl.system.WINDOWS
+LISTEN = f'python "{PROGRAM}" --listen --as gena' if WINDOWS else f'python3 {PROGRAM} --listen --as gena'
 
 
 class Folder(unittest.TestCase):
@@ -36,6 +38,14 @@ class Folder(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.folder = self.root / 'state'
         self.store = wl.Store(self.folder)
+        self.listen = f'{LISTEN} --state "{self.folder}"' if WINDOWS else f'{LISTEN} --state {self.folder}'
+
+    def own(self, path, mode):
+        """the path is its user's alone: on Windows, which has no modes, its access list says so"""
+        if WINDOWS:
+            self.assertIsNone(wl.system.open_to(path, 0o077), path)
+        else:
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), mode, path)
 
 
 class FakeProc:
@@ -63,10 +73,11 @@ class StoreTests(Folder):
         self.assertEqual(first['at'], wl.utc(NOW))
         lines = self.store.messages.read_text().splitlines()
         self.assertEqual([json.loads(line)['text'] for line in lines], ['one', 'two\nlines'])
-        self.assertEqual(stat.S_IMODE(self.folder.stat().st_mode), 0o700)
+        self.own(self.folder, 0o700)
         for each in ('messages.jsonl', 'lock'):
-            self.assertEqual(stat.S_IMODE((self.folder / each).stat().st_mode), 0o600, each)
+            self.own(self.folder / each, 0o600)
 
+    @unittest.skipIf(WINDOWS, 'it has no modes')
     def test_a_folder_others_may_read_is_refused_naming_its_mode(self):
         self.folder.mkdir(mode=0o755)
         os.chmod(self.folder, 0o755)
@@ -116,13 +127,13 @@ class StoreTests(Folder):
     def test_takes_from_many_processes_at_once_never_give_a_message_twice(self):
         for index in range(60):
             self.store.post('aogo', 'gena', f'm{index}', None, NOW)
-        with multiprocessing.get_context('fork').Pool(6) as pool:
+        with multiprocessing.get_context('spawn' if WINDOWS else 'fork').Pool(6) as pool:
             got = pool.map(take_some, [str(self.folder)] * 30)
         ids = [each for batch in got for each in batch]
         self.assertEqual(sorted(ids), list(range(1, 61)))
 
     def test_posts_from_many_processes_at_once_get_every_id_once(self):
-        with multiprocessing.get_context('fork').Pool(6) as pool:
+        with multiprocessing.get_context('spawn' if WINDOWS else 'fork').Pool(6) as pool:
             pool.map(post_one, [(str(self.folder), index) for index in range(40)])
         self.assertEqual(sorted(each['id'] for each in wl.Store(self.folder).all()), list(range(1, 41)))
 
@@ -395,7 +406,7 @@ class ServerTests(Folder):
         server, _ = self.server('gena', 'aogo', parent=12, default=False)
         said = self.start(server, AGY)
         self.assertEqual(said['capabilities'], {'tools': {}})
-        command = f'python3 {PROGRAM} --listen --as gena --state {self.folder}'
+        command = self.listen
         self.assertIn(
             f'run `{command}` as a background command (agy: run_command with WaitMsBeforeAsync 500)',
             said['instructions'],
@@ -403,12 +414,12 @@ class ServerTests(Folder):
         self.assertIn('run it with BypassSandbox', said['instructions'])
         self.assertLessEqual(len(said['instructions'].encode()), 2048)
         default, _ = self.server('gena', 'aogo', parent=12)
-        self.assertIn(f'run `python3 {PROGRAM} --listen --as gena` as', self.start(default, AGY)['instructions'])
+        self.assertIn(f'run `{LISTEN}` as', self.start(default, AGY)['instructions'])
 
     def test_with_no_push_each_result_says_when_none_of_its_listeners_waits_as_agy_shows_no_instructions(self):
         server, _ = self.server('gena', 'aogo', parent=12, default=False)
         self.start(server, AGY)
-        command = f'python3 {PROGRAM} --listen --as gena --state {self.folder}'
+        command = self.listen
         tools = server.handle({'jsonrpc': '2.0', 'id': 2, 'method': 'tools/list'})['result']['tools']
         self.assertIn(f'You hear aogo through a listener: `{command}` in the background ends', tools[1]['description'])
         got, _ = self.call(server, 'local_history')
@@ -483,7 +494,7 @@ class ServerTests(Folder):
         self.assertEqual([each['text'] for each in got['messages']], [f'{hostile} {number}' for number in range(5)])
         store.post('aogo', 'asuto', 'one more', None, NOW)  # before or after the server saw those taken
         wait_for(lambda: len(runs()) == 2, 'the second notice')
-        program.write_text('#!/bin/sh\necho "no daemon" >&2\nexit 3\n')
+        program.write_text(f'#!{sys.executable}\nimport sys\nsys.stderr.write("no daemon")\nsys.exit(3)\n')
         self.call(server, 'local_read')
         store.post('aogo', 'asuto', 'and another', None, NOW)
         wait_for(lambda: server.trouble, 'the error')
@@ -617,8 +628,8 @@ class ListenerTests(Folder):
         self.assertEqual(lines[1], f'#2 from aogo at {wl.utc(NOW)} (300 letters, replying to #1): "{"y" * 200}..."')
         self.assertEqual(
             lines[2],
-            f'wimsylocal: 2 messages for gena unread; local_read takes them whole, then start this listener again: '
-            f'python3 {PROGRAM} --listen --as gena --state {self.folder}',
+            'wimsylocal: 2 messages for gena unread; local_read takes them whole, then start this listener again: '
+            + self.listen,
         )
         self.assertEqual(len(store.unread('gena')), 2)  # it only reads
 
@@ -634,8 +645,10 @@ class ListenerTests(Folder):
     def test_it_waits_for_a_message_even_before_the_first_one_is_written(self):
         self.folder.mkdir(mode=0o700)  # as a server makes it when it starts
         out = io.StringIO()
-        threading.Timer(0.3, lambda: wl.Store(self.folder).post('aogo', 'gena', 'now', None, NOW)).start()
-        threading.Timer(0.2, lambda: wl.Store(self.folder).post('aogo', 'xuji', 'not hers', None, NOW)).start()
+        for after, to, text in ((0.3, 'gena', 'now'), (0.2, 'xuji', 'not hers')):
+            timer = threading.Timer(after, wl.Store(self.folder).post, ('aogo', to, text, None, NOW))
+            timer.start()
+            self.addCleanup(timer.join)  # before the folder goes: Windows removes no open file
         start = time.monotonic()
         self.assertEqual(listened('gena', wl.Store(self.folder), out, poll=0.02), 0)
         self.assertGreater(time.monotonic() - start, 0.25)
@@ -649,7 +662,7 @@ class ListenerTests(Folder):
         self.assertEqual(listened('gena', wl.Store(self.folder), out), 1)
         self.assertIn("wimsylocal: gena's listener stops: ", out.getvalue())
         self.assertIn('line 1 is not JSON', out.getvalue())
-        if os.geteuid() != 0:
+        if not WINDOWS and os.geteuid() != 0:
             os.chmod(self.folder / 'messages.jsonl', 0o000)
             out = io.StringIO()
             self.assertEqual(listened('gena', wl.Store(self.folder), out), 1)
@@ -742,6 +755,7 @@ class Ends(Folder):
         self.assertFalse(result['isError'], result)
         return json.loads(result['content'][0]['text'])
 
+    @unittest.skipIf(WINDOWS, 'it has no /proc')
     def test_aogo_in_claude_code_and_gena_in_agy_talk_through_the_listener_and_the_channel(self):
         aogo = self.client('claude', [FLAG, 'server:aogowimsy', 'server:wimsylocal', '--resume'], 'aogo', 'gena')
         gena = self.client('agy', [], 'gena', 'aogo')
@@ -783,6 +797,7 @@ class Ends(Folder):
         history = self.tool(gena, 'local_history', {}, 3)
         self.assertEqual([each['read'][:7] for each in history['messages']], ['by read', 'by push'])
 
+    @unittest.skipIf(WINDOWS, 'it has no /proc')
     def test_a_claude_code_without_the_flag_keeps_the_messages_for_local_read(self):
         aogo = self.client('claude', [FLAG, 'server:aogowimsy', '--resume'], 'aogo', 'gena')
         said = self.rpc(aogo, 'initialize', CLAUDE, 0)['result']
@@ -802,21 +817,23 @@ class Ends(Folder):
             text=True,
             timeout=10,
         )
-        self.assertEqual((done.returncode, stat.S_IMODE(self.folder.stat().st_mode)), (0, 0o700))
-        os.chmod(self.folder, 0o755)
-        done = subprocess.run(
-            [sys.executable, '-I', str(PROGRAM), '--as', 'gena', '--to', 'aogo', '--state', str(self.folder)],
-            input='',
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(done.returncode, 1)
-        self.assertEqual(
-            done.stderr,
-            f'wimsylocal: the store cannot be used: {self.folder} has mode 755, which lets others read it: chmod 700 '
-            f'{self.folder} first\n',
-        )
+        self.assertEqual(done.returncode, 0)
+        self.own(self.folder, 0o700)
+        if not WINDOWS:  # it has no modes
+            os.chmod(self.folder, 0o755)
+            done = subprocess.run(
+                [sys.executable, '-I', str(PROGRAM), '--as', 'gena', '--to', 'aogo', '--state', str(self.folder)],
+                input='',
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(done.returncode, 1)
+            self.assertEqual(
+                done.stderr,
+                f'wimsylocal: the store cannot be used: {self.folder} has mode 755, which lets others read it: '
+                f'chmod 700 {self.folder} first\n',
+            )
         # --server names the store's folder when no --state is given, and its messages
         state = self.root / 'xdg-server'
         done = subprocess.run(

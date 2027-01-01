@@ -44,7 +44,6 @@ import datetime
 import json
 import os
 import re
-import shlex
 import sys
 import threading
 import time
@@ -125,10 +124,10 @@ def checked_name(value, what):
 
 def listen_command(name, folder=None):
     """the command a session runs to hear its messages: this program with --listen"""
-    command = f'python3 {shlex.quote(str(PROGRAM))} --listen --as {name}'
+    command = f'{system.PYTHON} {system.quoted(str(PROGRAM))} --listen --as {name}'
     if SERVER != DEFAULT_SERVER:
         command += f' --server {SERVER}'
-    return command if folder is None else f'{command} --state {shlex.quote(str(folder))}'
+    return command if folder is None else f'{command} --state {system.quoted(str(folder))}'
 
 
 class Store:
