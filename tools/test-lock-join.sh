@@ -1,0 +1,907 @@
+#!/bin/bash
+# Gate test of tools/swarm_proto.py, tools/lock_join.py (`lock.py join`), and tools/swarm_board.py:
+# zero-trust OpenSSH ssh-keygen -Y envelopes, msg_id replay protection, clock-skew diagnostics,
+# read-only code/trust enforcement, FreeBSD ZFS-ARC RAM + peak RSS + disk LRU, official-branch
+# SHA reachability, dynamic machine.cmake allowlist, CPU-only RUN_SERIAL exclusion, sanitizer,
+# --probe / --setup / --dry-run / --once / --stop [--now], and full live swarm_board.py lifecycle.
+set -u
+export LC_ALL=C.UTF-8
+TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+T=$(mktemp -d)
+cleanup() {
+    kill $(jobs -p) 2>/dev/null || true
+    # Restore write bits on read-only test copies before rm -rf
+    chmod -R u+w "$T" 2>/dev/null || true
+    [ -n "${KEEP:-}" ] || rm -rf "$T"
+}
+trap cleanup EXIT
+
+fail=0
+check() {
+    if eval "$2"; then
+        echo "ok   $1"
+    else
+        echo "FAIL $1"
+        [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -25
+        fail=1
+    fi
+}
+has() { grep -qF -- "$1" <<<"$2"; }
+
+# Prepare a read-only copy of agent-tools for worker happy-path runs (mirrors root-owned RO deploy)
+RO_TOOLS="$T/ro-tools"
+mkdir -p "$RO_TOOLS"
+cp "$TOOLS/lock.py" "$TOOLS/lock_join.py" "$TOOLS/swarm_proto.py" "$TOOLS/shared-test.py" "$RO_TOOLS/"
+chmod 0444 "$RO_TOOLS/lock.py" "$RO_TOOLS/lock_join.py" "$RO_TOOLS/swarm_proto.py" "$RO_TOOLS/shared-test.py"
+chmod 0555 "$RO_TOOLS"
+
+# ---------------------------------------------------------------- 1. swarm_proto, ZFS ARC, Peak RSS, Disk LRU, Sanitizer
+out=$(python3 - "$TOOLS" "$T" <<'PY' 2>&1
+import importlib.util, json, os, subprocess, sys, time
+tools_dir, tmp = sys.argv[1], sys.argv[2]
+sys.dont_write_bytecode = True
+sys.path.insert(0, tools_dir)
+import swarm_proto as sp
+import lock_join as lj
+
+bad = []
+def ok(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not extra else ' :: ' + extra))
+    if not cond:
+        bad.append(name)
+
+# Ephemeral throwaway Ed25519 keys ONLY
+k_owner = os.path.join(tmp, 'owner_ed25519')
+k_req = os.path.join(tmp, 'req_ed25519')
+k_worker = os.path.join(tmp, 'w1_ed25519')
+k_evil = os.path.join(tmp, 'evil_ed25519')
+for kp in (k_owner, k_req, k_worker, k_evil):
+    subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-C', 'ephemeral', '-f', kp],
+                   check=True, capture_output=True)
+    os.chmod(kp, 0o600)
+
+pub_owner = open(k_owner + '.pub').read().strip()
+pub_req = open(k_req + '.pub').read().strip()
+pub_worker = open(k_worker + '.pub').read().strip()
+
+lf_fp = subprocess.run(['ssh-keygen', '-lf', k_worker + '.pub'], capture_output=True, text=True, check=True).stdout.split()[1]
+ok('proto: pubkey_fingerprint matches ssh-keygen -lf', sp.pubkey_fingerprint(pub_worker) == lf_fp)
+
+signers_file = os.path.join(tmp, 'unit_allowed_signers')
+open(signers_file, 'w').write(
+    'owner1 ' + sp.normalize_pubkey(pub_owner) + '\n'
+    'req1 ' + sp.normalize_pubkey(pub_req) + '\n'
+    'w1 ' + sp.normalize_pubkey(pub_worker) + '\n'
+)
+
+# All 6 envelopes roundtrip & msg_id = sha256(payload)
+j_txt, j_mid = sp.build_signed_join({
+    'worker': 'lizbox', 'pubkey': pub_worker, 'os': 'freebsd', 'os_ver': '15.1', 'arch': 'x86_64',
+    'cpu': 'Intel i5-9600K', 'isa': ['avx2', 'fma'], 'cores': 6, 'ram_gb': 24.0,
+    'swap_gb': 0.0, 'disk_gb': 60.0, 'vulkan': False, 'quiet_utc': '22:00-08:00',
+    'probe_tests': {'rec_ppcflags': 1.25},
+}, k_worker)
+vj = sp.parse_and_verify(j_txt, 'JOIN', self_signed=True)
+ok('proto: JOIN self-signed verifies & carries msg_id', vj['msg_id'] == j_mid and vj['parsed']['cores'] == 6)
+
+# Refusal: JOIN signed by evil key claiming worker's pubkey
+try:
+    bad_j, _ = sp.format_envelope('JOIN', [
+        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('worker', 'lizbox'), ('pubkey', sp.normalize_pubkey(pub_worker)),
+        ('os', 'freebsd'), ('os_ver', '15.1'), ('arch', 'x86_64'),
+        ('cpu', 'Intel i5'), ('isa', 'avx2'), ('cores', '6'),
+        ('ram_gb', '24.0'), ('swap_gb', '0.0'), ('disk_gb', '60.0'),
+        ('vulkan', '0'), ('quiet_utc', 'none'),
+    ], k_evil)
+    sp.parse_and_verify(bad_j, 'JOIN', self_signed=True)
+    ok('proto: spoofed self-signed JOIN refused', False)
+except sp.ProtoError:
+    ok('proto: spoofed self-signed JOIN refused', True)
+
+# ADMIN approve/revoke/canary
+a_txt, _ = sp.build_signed_admin('approve', k_owner, target_pubkey=pub_worker, principal='w1', owner='liz', roles='run')
+va = sp.parse_and_verify(a_txt, 'ADMIN', allowed_signers=signers_file)
+ok('proto: ADMIN approve binds owner & roles', va['parsed']['owner'] == 'liz' and va['parsed']['roles'] == ['run'])
+
+# JOB + wrong namespace + tampered payload + untrusted signer + seq rejected + clock skew + >3d exp + bad regex
+sha = 'a' * 40
+job_txt, job_mid = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, requires='no-avx512,freebsd')
+vjob = sp.parse_and_verify(job_txt, 'JOB', allowed_signers=signers_file, job_mode='submit')
+ok('proto: JOB verifies & has no seq', vjob['msg_id'] == job_mid and 'seq' not in vjob['fields'])
+
+# Tampered payload refused
+tampered = job_txt.replace('mode=hle', 'mode=lle')
+try:
+    sp.parse_and_verify(tampered, 'JOB', allowed_signers=signers_file)
+    ok('proto: tampered JOB payload refused', False)
+except sp.ProtoError:
+    ok('proto: tampered JOB payload refused', True)
+
+# Untrusted signer refused
+evil_job, _ = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_evil)
+try:
+    sp.parse_and_verify(evil_job, 'JOB', allowed_signers=signers_file)
+    ok('proto: untrusted signer JOB refused', False)
+except sp.ProtoError:
+    ok('proto: untrusted signer JOB refused', True)
+
+# Cross-namespace replay refused (RESULT sig stuffed into JOB envelope)
+r_txt, _ = sp.build_signed_result({
+    'lease_id': 'lease_12345678', 'job_id': 1, 'sha': sha, 'status': 'pass',
+    'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+    'elapsed_s': 1.5, 'peak_rss_mb': 200, 'log_sha256': 'c' * 64,
+    'cpu': 'Intel i5', 'isa': ['avx2'],
+}, {'rec_ppcflags': ('pass', 1.5)}, [], k_worker)
+sig_only = r_txt.split(sp.SIG_BEGIN, 1)[1]
+ns_swap = job_txt.split(sp.SIG_BEGIN, 1)[0] + sp.SIG_BEGIN + sig_only
+try:
+    sp.parse_and_verify(ns_swap, 'JOB', allowed_signers=signers_file)
+    ok('proto: wrong namespace signature refused', False)
+except sp.ProtoError:
+    ok('proto: wrong namespace signature refused', True)
+
+# Clock skew diagnostic MUST contain board_ts= and msg_ts= and delta_s=
+try:
+    sp.parse_and_verify(job_txt, 'JOB', allowed_signers=signers_file, now=int(time.time()) + 500, job_mode='submit')
+    ok('proto: clock skew refused with both timestamps', False)
+except sp.ClockSkewError as ce:
+    ok('proto: clock skew refused with both timestamps',
+       'board_ts=' in ce.detail and 'msg_ts=' in ce.detail and 'delta_s=' in ce.detail, ce.detail)
+
+# >3-day expiry refused
+try:
+    sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, ttl_sec=4 * 86400)
+    ok('proto: exp > 3 days refused', False)
+except sp.ProtoError as pe:
+    ok('proto: exp > 3 days refused', pe.code == 'invalid_exp')
+
+# Bad regexes refused (leading -, shell metachars, ReDoS, >128 chars)
+for label, bad_rx in (
+    ('leading-dash', '-R'),
+    ('shell-semi', 'a;id'),
+    ('backtick', 'a`id`'),
+    ('cmdsubst', '$(id)'),
+    ('redos', '(a+)+b'),
+    ('too-long', 'a' * 129),
+):
+    try:
+        sp.validate_regex(bad_rx)
+        ok('proto: bad regex refused (%s)' % label, False)
+    except sp.ProtoError:
+        ok('proto: bad regex refused (%s)' % label, True)
+
+# Sanitizer: @everyone, @here, backticks, local paths, IPs, URLs
+dirty = 'fail: @everyone @here <@123456> ```break``` /home/alice/xspe https://evil.example/a 10.0.0.5'
+clean = sp.sanitize_line(dirty, forbidden=['/home/alice/xspe', 'mysecretbox'])
+ok('sanitizer: scrubs mentions, backticks, paths, URLs, IPs',
+   '@everyone' not in clean and '@here' not in clean and '<@123456>' not in clean
+   and '`' not in clean and '/home/alice' not in clean and 'https://' not in clean and '10.0.0.5' not in clean,
+   clean)
+try:
+    sp.assert_no_leaks('-----BEGIN XSPE SWARM RESULT-----\nfail_1=has `backtick`\n-----END XSPE SWARM RESULT-----\n')
+    ok('sanitizer: fail-closed leak guard catches backtick', False)
+except sp.LeakDetected:
+    ok('sanitizer: fail-closed leak guard catches backtick', True)
+
+# FreeBSD ZFS ARC reclaimable RAM: low free+inactive (2 GB), large reclaimable ARC (12 GB) -> 14 GB avail -> ALLOWED!
+gb = 1024 ** 3
+arc_ram = lj.parse_freebsd_ram_sysctl({
+    'vm.stats.vm.v_page_size': '4096',
+    'vm.stats.vm.v_free_count': str((1 * gb) // 4096),
+    'vm.stats.vm.v_inactive_count': str((1 * gb) // 4096),
+    'hw.physmem': str(24 * gb),
+    'vm.swap_total': '0',
+    'kstat.zfs.misc.arcstats.size': str(14 * gb),
+    'kstat.zfs.misc.arcstats.c_min': str(2 * gb),
+})
+ok('freebsd ZFS ARC: reclaimable ARC added to avail_gb',
+   abs(arc_ram['avail_gb'] - 14.0) < 0.05 and abs(arc_ram['arc_reclaim_gb'] - 12.0) < 0.05, str(arc_ram))
+
+# Linux OpenZFS ARC parser (/proc/spl/kstat/zfs/arcstats)
+lin_arc = lj.parse_linux_zfs_arcstats(
+    'name type data\n'
+    f'c_min 4 {2 * gb}\n'
+    f'size 4 {10 * gb}\n'
+)
+ok('linux OpenZFS ARC: reclaimable bytes computed (8 GB)', lin_arc == 8 * gb, str(lin_arc))
+
+# Physical cores + logical threads probe
+phys_c, log_t = lj.probe_cores_and_threads()
+ok('cores/threads: physical <= logical and both >= 1', phys_c >= 1 and log_t >= phys_c, f'{phys_c}/{log_t}')
+
+# GPU safety: allow_gpu=[] MUST force -DXSPE_CTIL_GPU_BACKENDS=none in CMake args; PCI pciconf parser works
+cm_none = lj.build_cmake_configure_args('/src', '/bld', '/cache', 'ps3', 'hle', 2, {'allow_gpu': [], 'cmake_args': []})
+ok('gpu safety: allow_gpu=[] enforces -DXSPE_CTIL_GPU_BACKENDS=none',
+   '-DXSPE_CTIL_GPU_BACKENDS=none' in cm_none and '-DXSPE_PLAN_SET=OFF' not in cm_none, str(cm_none))
+cm_allow = lj.build_cmake_configure_args('/src', '/bld', '/cache', 'ps3', 'hle', 2, {'allow_gpu': ['8086:9bc8'], 'cmake_args': []})
+ok('gpu safety: explicit allow_gpu=[vendor:device] sets -DXSPE_CTIL_GPU_DEVICES & omits none',
+   '-DXSPE_CTIL_GPU_BACKENDS=none' not in cm_allow and '-DXSPE_CTIL_GPU_DEVICES=8086:9bc8' in cm_allow, str(cm_allow))
+env_allow = lj.build_gpu_env_vars(['8086:9bc8'])
+ok('gpu safety: explicit allow_gpu sets XSPE_CTIL_GPU_DEVICES & MESA_VK_DEVICE_SELECT!',
+   env_allow.get('XSPE_CTIL_GPU_DEVICES') == '8086:9bc8' and env_allow.get('MESA_VK_DEVICE_SELECT') == '8086:9bc8!', str(env_allow))
+ok('abort status mapping: task_timeout->timeout (allowed), stopped_now->None',
+   lj.map_abort_status('task_timeout') == 'timeout'
+   and lj.map_abort_status('task_timeout') in sp.ALLOWED_RESULT_STATUSES
+   and lj.map_abort_status('stopped_now') is None)
+fbsd_pci = lj.parse_freebsd_pciconf_gpus(
+    'vgapci0@pci0:0:2:0:\tclass=0x030000 rev=0x03 hdr=0x00 vendor=0x8086 device=0x9bc8 subvendor=0x1028 subdevice=0x09a8\n'
+    'vgapci1@pci0:1:0:0:\tclass=0x030000 chip=0x73df1002 rev=0xc1 hdr=0x00\n'
+    'em0@pci0:0:31:6:\tclass=0x020000 vendor=0x8086 device=0x0d4d\n'
+)
+ok('gpu pci: FreeBSD pciconf -l parses vendor:device & legacy chip= without opening DRM',
+   fbsd_pci == ['8086:9bc8', '1002:73df'], str(fbsd_pci))
+try:
+    lj.parse_allow_gpu_list(['not-a-pci-id'])
+    ok('gpu pci: malformed allow_gpu PCI ID refused', False)
+except lj.Refused:
+    ok('gpu pci: malformed allow_gpu PCI ID refused', True)
+
+cfg_ram = {'ram_reserve_gb': 8.0, 'kit_default_gb': 4.5, 'lane_default_gb': 1.5, 'kit_mem_gb': {}, 'max_cpus': 6}
+lanes_arc, budget_arc, why_arc = lj.plan_ram_and_lanes(arc_ram['avail_gb'], 'ps3', True, {}, cfg_ram)
+ok('freebsd ZFS ARC: task allowed with full ARC (not stuck)', lanes_arc >= 1 and (arc_ram['avail_gb'] - budget_arc) >= 8.0, why_arc)
+
+# Low RAM (< 8 GB reserve after budget) -> deferred (lanes=0)
+lanes_low, _, why_low = lj.plan_ram_and_lanes(9.0, 'ps3', True, {}, cfg_ram)
+ok('ram guard: < 8 GB free after kit budget deferred', lanes_low == 0 and 'insufficient RAM' in why_low, why_low)
+
+# Peak RSS learning persists & increases future budget
+st_rss = os.path.join(tmp, 'rss-state')
+lj.record_peak_rss(st_rss, 'ps3', False, 7 * 1024 * 1024)  # 7 GB measured
+hist = lj.read_json(os.path.join(st_rss, 'rss-history.json'), {})
+lanes_rss, budget_rss, _ = lj.plan_ram_and_lanes(15.0, 'ps3', False, hist, cfg_ram)
+ok('peak RSS learner: persisted peak raises budget (7*1.15=8.05 GB > 7 GB headroom -> deferred)',
+   lanes_rss == 0 and budget_rss >= 8.0, f'lanes={lanes_rss} budget={budget_rss}')
+
+# Default RAM thresholds: 24 GB no-swap -> 8.0/4.0; 3.7 GB with swap -> scaled
+ok('ram defaults: 24 GB no-swap gets 8.0/4.0', lj.default_ram_thresholds(24.0, 0.0) == (8.0, 4.0))
+r_small, a_small = lj.default_ram_thresholds(3.72, 8.0)
+ok('ram defaults: 3.7 GB with swap scales proportionally', 0.5 <= r_small <= 1.2 and a_small < r_small)
+
+# Disk LRU oldest-first eviction + floor refusal
+wd = os.path.join(tmp, 'lru-work')
+os.makedirs(os.path.join(wd, 'caches', 'xspe-search'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'builds', 'old-build'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'builds', 'active-build'), exist_ok=True)
+old_c = os.path.join(wd, 'caches', 'xspe-search', 'old.bin')
+new_c = os.path.join(wd, 'caches', 'xspe-search', 'new.bin')
+open(old_c, 'wb').write(b'x' * (2 * 1024 * 1024))
+open(new_c, 'wb').write(b'y' * (2 * 1024 * 1024))
+os.utime(old_c, (1000, 1000))
+os.utime(new_c, (2000, 2000))
+open(os.path.join(wd, 'builds', 'old-build', 'a.o'), 'wb').write(b'z' * (2 * 1024 * 1024))
+open(os.path.join(wd, 'builds', 'active-build', 'b.o'), 'wb').write(b'w' * (1024 * 1024))
+os.environ['LOCK_JOIN_TEST'] = '1'
+os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '50.0'
+ev = lj.enforce_disk_budget(wd, {
+    'disk_cap_gb': 0.0035, 'disk_floor_gb': 5.0,
+    'search_cache_cap_gb': 0.003, 'ctil_cache_cap_gb': 1.0, 'ccache_cap_gb': 1.0,
+}, active_build=os.path.join(wd, 'builds', 'active-build'))
+ok('disk LRU: oldest cache & inactive build evicted while active build kept',
+   not os.path.exists(old_c) and os.path.exists(os.path.join(wd, 'builds', 'active-build', 'b.o')))
+
+os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '1.0'
+try:
+    lj.enforce_disk_budget(wd, {'disk_cap_gb': 10.0, 'disk_floor_gb': 5.0})
+    ok('disk floor: low free disk raises DeferTask', False)
+except lj.DeferTask:
+    ok('disk floor: low free disk raises DeferTask', True)
+
+sys.exit(1 if bad else 0)
+PY
+)
+rc=$?
+echo "$out"
+check "unit suite (proto, crypto, ZFS ARC, peak RSS, disk LRU, sanitizer)" '[ "$rc" -eq 0 ]'
+
+# ---------------------------------------------------------------- 2. --setup, --probe, read-only & 0600 permission refusals
+ST1="$T/st1"
+WD1="$T/wd1"
+out=$(python3 "$RO_TOOLS/lock.py" join --setup --state-dir "$ST1" --work-dir "$WD1" --worker-id testw1 2>&1)
+rc=$?
+check "--setup creates 0600 Ed25519 keypair" '[ "$rc" -eq 0 ] && [ -f "$ST1/worker_ed25519" ] && [ "$(stat -c %a "$ST1/worker_ed25519")" = "600" ] && has "SHA256:" "$out"'
+
+out=$(python3 "$RO_TOOLS/lock.py" join --setup --state-dir "$ST1" --work-dir "$WD1" --worker-id testw1 2>&1)
+rc=$?
+check "--setup refuses to overwrite existing key" '[ "$rc" -eq 2 ] && has "refusing to overwrite" "$out"'
+
+out=$(python3 "$RO_TOOLS/lock.py" join --probe --no-bench --json --worker-id testw1 2>&1)
+rc=$?
+check "--probe --no-bench --json succeeds & disables GPU by default" '[ "$rc" -eq 0 ] && has "\"vulkan\": false" "$out" && has "\"os\":" "$out"'
+
+out=$(python3 "$RO_TOOLS/lock.py" join --probe --no-bench --sign --key "$ST1/worker_ed25519" --worker-id testw1 2>&1)
+rc=$?
+check "--probe --sign emits signed JOIN envelope" '[ "$rc" -eq 0 ] && has "-----BEGIN XSPE SWARM JOIN-----" "$out" && has "-----BEGIN SSH SIGNATURE-----" "$out"'
+
+out=$(LOCK_JOIN_TEST=1 LOCK_JOIN_FAKE_CORES=4 LOCK_JOIN_FAKE_THREADS=8 LOCK_JOIN_FAKE_LOAD1=6.5 \
+    python3 "$RO_TOOLS/lock.py" join --probe --build "$T" --worker-id testw1 2>&1)
+rc=$?
+check "--probe skips speed benchmark when load1 > threads/2" '[ "$rc" -eq 0 ] && has "skipped (load1=6.50 > 4.00 = threads/2" "$out"'
+
+# Prepare read-only config dir with allowed_signers
+CFG_RO="$T/cfg-ro"
+mkdir -p "$CFG_RO"
+printf 'req1 %s\n' "$(awk '{print $1, $2}' "$ST1/worker_ed25519.pub")" > "$CFG_RO/allowed_signers"
+printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1"}\n' > "$CFG_RO/config.json"
+chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/config.json"
+chmod 0555 "$CFG_RO"
+
+# Refusal: writable agent-tools directory (calling directly from writable $TOOLS!)
+out=$(python3 "$TOOLS/lock.py" join --once --config-dir "$CFG_RO" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: writable agent-tools directory refused" '[ "$rc" -eq 2 ] && has "must be read-only" "$out"'
+
+# Refusal: writable allowed_signers / parent dir
+CFG_RW="$T/cfg-rw"
+mkdir -p "$CFG_RW"
+cp "$CFG_RO/allowed_signers" "$CFG_RW/allowed_signers"
+chmod 0644 "$CFG_RW/allowed_signers"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --board http://127.0.0.1:1 --config-dir "$CFG_RW" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: writable allowed_signers refused" '[ "$rc" -eq 2 ] && has "must be read-only" "$out"'
+
+# Refusal: 0444 allowed_signers inside a WRITABLE directory (rename attack!)
+chmod 0444 "$CFG_RW/allowed_signers"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --board http://127.0.0.1:1 --config-dir "$CFG_RW" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: writable directory containing allowed_signers refused" '[ "$rc" -eq 2 ] && has "directory containing allowed_signers must be read-only" "$out"'
+
+# Refusal: symlink to RO allowed_signers placed inside a WRITABLE directory
+CFG_SYM="$T/cfg-sym"
+mkdir -p "$CFG_SYM"
+ln -s "$CFG_RO/allowed_signers" "$CFG_SYM/allowed_signers"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --board http://127.0.0.1:1 --config-dir "$CFG_SYM" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: symlink allowed_signers in writable dir refused" '[ "$rc" -eq 2 ] && has "must not be a symlink" "$out"'
+
+# Refusal: writable config.json
+CFG_RW2="$T/cfg-rw2"
+mkdir -p "$CFG_RW2"
+cp "$CFG_RO/config.json" "$CFG_RW2/config.json"
+chmod 0644 "$CFG_RW2/config.json"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --config "$CFG_RW2/config.json" --allowed-signers "$CFG_RO/allowed_signers" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: writable config.json refused" '[ "$rc" -eq 2 ] && has "must be read-only" "$out"'
+
+# Refusal: 0644 private key
+chmod 0644 "$ST1/worker_ed25519"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --config-dir "$CFG_RO" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+chmod 0600 "$ST1/worker_ed25519"
+check "refusal: 0644 private key refused" '[ "$rc" -eq 2 ] && has "insecure mode 0644" "$out"'
+
+# Refusal: unknown config.json key
+CFG_BAD="$T/cfg-bad"
+mkdir -p "$CFG_BAD"
+printf '{"bogus_key": 1}\n' > "$CFG_BAD/config.json"
+cp "$CFG_RO/allowed_signers" "$CFG_BAD/allowed_signers"
+chmod 0444 "$CFG_BAD/config.json" "$CFG_BAD/allowed_signers"
+chmod 0555 "$CFG_BAD"
+out=$(python3 "$RO_TOOLS/lock.py" join --once --config-dir "$CFG_BAD" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
+rc=$?
+check "refusal: unknown config.json key refused" '[ "$rc" -eq 2 ] && has "unknown config.json key" "$out"'
+
+# ---------------------------------------------------------------- 3. Git official-branch SHA reachability & dynamic machine.cmake
+UPSTREAM="$T/upstream.git"
+SEED="$T/seed-repo"
+git init --bare -q "$UPSTREAM"
+git init -q "$SEED"
+git -C "$SEED" config user.email test@example.invalid
+git -C "$SEED" config user.name Tester
+mkdir -p "$SEED/src/sys/ps3" "$SEED/tools/ci"
+echo "# ps3 machine" > "$SEED/src/sys/ps3/machine.cmake"
+cat > "$SEED/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(fake_xspe NONE)
+EOF
+cat > "$SEED/tools/ci/run-tests.py" <<'EOF'
+#!/usr/bin/env python3
+import os, sys
+build = sys.argv[sys.argv.index('--build') + 1]
+tests = [a for a in sys.argv[1:] if not a.startswith('-') and a != build and not a.isdigit()]
+jdir = os.path.join(build, 'Testing', 'run-tests')
+os.makedirs(jdir, exist_ok=True)
+open(os.path.join(build, 'ran.txt'), 'w').write('\n'.join(tests) + '\n')
+cases = []
+for n in tests:
+    if 'fail' in n:
+        cases.append(
+            f'<testcase name="{n}" time="0.12" status="fail">'
+            f'<failure message="Failed"/>'
+            f'<system-out>@everyone ```break``` /home/secret/path 192.168.9.9 mismatch</system-out>'
+            f'</testcase>'
+        )
+    else:
+        cases.append(f'<testcase name="{n}" time="0.08" status="run"/>')
+open(os.path.join(jdir, 'res.xml'), 'w').write('<testsuite>' + ''.join(cases) + '</testsuite>\n')
+sys.exit(1 if any('fail' in n for n in tests) else 0)
+EOF
+chmod +x "$SEED/tools/ci/run-tests.py"
+git -C "$SEED" add .
+git -C "$SEED" commit -q -m "official main commit"
+OFFICIAL_SHA=$(git -C "$SEED" rev-parse HEAD)
+git -C "$SEED" push -q "$UPSTREAM" HEAD:refs/heads/main
+
+# Create a PR-only commit pushed ONLY to refs/pull/99/head (NOT in refs/heads/*!)
+git -C "$SEED" checkout -q -b pr-only
+echo "pr change" > "$SEED/pr.txt"
+git -C "$SEED" add pr.txt
+git -C "$SEED" commit -q -m "PR-only commit"
+PR_ONLY_SHA=$(git -C "$SEED" rev-parse HEAD)
+git -C "$SEED" push -q "$UPSTREAM" HEAD:refs/pull/99/head
+
+out=$(python3 - "$TOOLS" "$T/git-wd" "$UPSTREAM" "$OFFICIAL_SHA" "$PR_ONLY_SHA" <<'PY' 2>&1
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, sys.argv[1])
+import lock_join as lj
+wd, url, ok_sha, pr_sha = sys.argv[2:6]
+bad = []
+def ok(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not extra else ' :: ' + extra))
+    if not cond: bad.append(name)
+
+src, ref, err = lj.ensure_official_sha_and_checkout(wd, url, ok_sha)
+ok('git: official refs/heads/main SHA accepted & checked out', src is not None and err == '' and ref.endswith('/main'), err)
+machines = lj.discover_machines(src)
+ok('machines: dynamic src/sys/*/machine.cmake discovers ps3 & rejects unknown',
+   'ps3' in machines and 'bogusbox' not in machines, str(machines))
+
+src2, ref2, err2 = lj.ensure_official_sha_and_checkout(wd, url, pr_sha)
+ok('git: refs/pull/99/head SHA refused (not in refs/heads/*)', src2 is None and 'official_branch' in err2, err2)
+sys.exit(1 if bad else 0)
+PY
+)
+rc=$?
+echo "$out"
+check "git official-branch reachability & dynamic machine.cmake" '[ "$rc" -eq 0 ]'
+
+# ---------------------------------------------------------------- 4. --stop, --stop --now, and concurrent join.lock refusal
+ST_STOP="$T/st-stop"
+WD_STOP="$T/wd-stop"
+mkdir -p "$ST_STOP" "$WD_STOP"
+cp "$ST1/worker_ed25519" "$ST_STOP/worker_ed25519"
+chmod 0600 "$ST_STOP/worker_ed25519"
+
+# Launch worker in background polling dead port, verify 2nd instance refused by join.lock, then --stop --now kills it fast
+LOCK_JOIN_TEST=1 python3 "$RO_TOOLS/lock.py" join \
+    --config-dir "$CFG_RO" --state-dir "$ST_STOP" --work-dir "$WD_STOP" \
+    --board http://127.0.0.1:1 --poll-sec 60 >/dev/null 2>&1 &
+WPID=$!
+for _ in $(seq 1 40); do [ -f "$ST_STOP/worker.pid" ] && break; sleep 0.05; done
+
+out=$(LOCK_JOIN_TEST=1 python3 "$RO_TOOLS/lock.py" join --once \
+    --config-dir "$CFG_RO" --state-dir "$ST_STOP" --work-dir "$WD_STOP" --board http://127.0.0.1:1 2>&1)
+rc=$?
+check "concurrency: second worker refused by join.lock" '[ "$rc" -eq 2 ] && has "already running" "$out"'
+
+t_start=$SECONDS
+out=$(python3 "$RO_TOOLS/lock.py" join --stop --now --state-dir "$ST_STOP" 2>&1)
+wait "$WPID" 2>/dev/null || true
+elapsed=$((SECONDS - t_start))
+check "--stop --now terminates worker within seconds" '[ "$elapsed" -le 5 ] && ! kill -0 "$WPID" 2>/dev/null'
+
+# ---------------------------------------------------------------- 5. Full live swarm_board.py + lock.py join integration
+# Fake cmake & ctest on PATH so worker runs full configure + ctest + run-tests.py pipeline locally
+FAKE_BIN="$T/fake-bin"
+mkdir -p "$FAKE_BIN"
+cat > "$FAKE_BIN/cmake" <<'EOF'
+#!/usr/bin/env python3
+import json, os, sys
+args = sys.argv[1:]
+bdir = args[args.index('-B') + 1]
+os.makedirs(bdir, exist_ok=True)
+open(os.path.join(bdir, 'cmake_args.json'), 'w').write(json.dumps({
+    'argv': args,
+    'env_gpu_backends': os.environ.get('XSPE_CTIL_GPU_BACKENDS', ''),
+}))
+sys.exit(0)
+EOF
+cat > "$FAKE_BIN/ctest" <<'EOF'
+#!/usr/bin/env python3
+import json, sys
+if '--show-only=json-v1' in sys.argv:
+    print(json.dumps({
+        'tests': [
+            {'name': 'cpu_pass', 'command': ['true'], 'properties': []},
+            {'name': 'cpu_fail', 'command': ['false'], 'properties': []},
+            {'name': 'gpu_vk_test', 'command': ['true'], 'properties': [
+                {'name': 'RUN_SERIAL', 'value': True},
+                {'name': 'LABELS', 'value': ['vulkan', 'gpu']},
+            ]},
+        ]
+    }))
+    sys.exit(0)
+sys.exit(0)
+EOF
+chmod +x "$FAKE_BIN/cmake" "$FAKE_BIN/ctest"
+
+out=$(PATH="$FAKE_BIN:$PATH" LOCK_JOIN_TEST=1 python3 - "$TOOLS" "$RO_TOOLS" "$T" "$UPSTREAM" "$OFFICIAL_SHA" <<'PY' 2>&1
+import json, os, subprocess, sys, time, urllib.error, urllib.request
+tools_dir, ro_tools, tmp, upstream, ok_sha = sys.argv[1:6]
+sys.dont_write_bytecode = True
+sys.path.insert(0, tools_dir)
+import swarm_proto as sp
+
+bad = []
+def ok(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or not extra else ' :: ' + extra))
+    if not cond:
+        bad.append(name)
+
+def gen_key(name):
+    kp = os.path.join(tmp, 'live_' + name)
+    subprocess.run(['ssh-keygen', '-t', 'ed25519', '-N', '', '-C', name, '-f', kp],
+                   check=True, capture_output=True)
+    os.chmod(kp, 0o600)
+    pub = sp.normalize_pubkey(open(kp + '.pub').read().strip())
+    return kp, pub, sp.pubkey_fingerprint(pub)
+
+k_own, pub_own, fp_own = gen_key('owner')
+k_req, pub_req, fp_req = gen_key('req')
+k_w1, pub_w1, fp_w1 = gen_key('w1')
+k_w1b, pub_w1b, fp_w1b = gen_key('w1b')
+k_w2, pub_w2, fp_w2 = gen_key('w2')
+k_w3, pub_w3, fp_w3 = gen_key('w3')
+
+owners_rw = os.path.join(tmp, 'owners_rw')
+open(owners_rw, 'w').write('owner1 ' + pub_own + '\n')
+os.chmod(owners_rw, 0o644)
+
+# Board MUST refuse writable owners_signers by default
+r_ref = subprocess.run(
+    [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
+     '--db', os.path.join(tmp, 'ref.db'), '--owners-signers', owners_rw, '--port', '0'],
+    capture_output=True, text=True, timeout=10,
+)
+ok('board: refuses writable owners_signers without --allow-writable-for-test', r_ref.returncode == 2, r_ref.stderr)
+
+ro_cfg_dir = os.path.join(tmp, 'live-ro-cfg')
+os.makedirs(ro_cfg_dir, exist_ok=True)
+owners_ro = os.path.join(ro_cfg_dir, 'owners_signers')
+allowed_ro = os.path.join(ro_cfg_dir, 'allowed_signers')
+open(owners_ro, 'w').write('owner1 ' + pub_own + '\n')
+open(allowed_ro, 'w').write('req1 ' + pub_req + '\n')
+os.chmod(owners_ro, 0o444)
+os.chmod(allowed_ro, 0o444)
+os.chmod(ro_cfg_dir, 0o555)
+
+def start_board(name, extra_args=()):
+    db = os.path.join(tmp, f'board_{name}.db')
+    pf = os.path.join(tmp, f'board_{name}.port')
+    proc = subprocess.Popen(
+        [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
+         '--db', db, '--owners-signers', owners_ro, '--port', '0', '--port-file', pf,
+         '--max-joins-per-ip-day', '50', '--max-jobs-per-key-hour', '100'] + list(extra_args),
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+    )
+    for _ in range(80):
+        if os.path.isfile(pf) and os.path.getsize(pf) > 0:
+            port = int(open(pf).read().strip())
+            return proc, f'http://127.0.0.1:{port}'
+        time.sleep(0.05)
+    raise RuntimeError(f'board {name} failed to start: {proc.stderr.read()}')
+
+def req_json(url, method='GET', body=None):
+    data = body.encode('utf-8') if isinstance(body, str) else body
+    hdrs = {'Content-Type': 'text/plain; charset=utf-8'} if data is not None else {}
+    r = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    try:
+        with urllib.request.urlopen(r, timeout=15) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        return e.code, json.loads(e.read().decode('utf-8', errors='replace'))
+
+procs = []
+try:
+    # --- Board A: full single-machine worker cycle (join -> approve -> job -> claim -> ping -> result)
+    pA, urlA = start_board('A', ['--audit-rate', '0', '--owner-priority-sec', '0'])
+    procs.append(pA)
+
+    code, h = req_json(urlA + '/api/v1/health')
+    ok('board: /api/v1/health returns 200 ok', code == 200 and h.get('ok') is True)
+
+    # Register worker w1 via `lock.py join --probe --no-bench --register`
+    r_reg = subprocess.run(
+        [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--probe', '--no-bench',
+         '--register', '--board', urlA, '--key', k_w1, '--worker-id', 'w1'],
+        capture_output=True, text=True, timeout=20,
+    )
+    ok('e2e: lock.py join --probe --register succeeds (201 pending)', r_reg.returncode == 0 and 'pending' in r_reg.stdout, r_reg.stdout + r_reg.stderr)
+
+    # Approve req1 (ask, owner=dravee) & w1 (run, owner=dravee) via `lock.py join --sign-admin`
+    for args_adm in (
+        ['--action', 'approve', '--target-pubkey', pub_req, '--principal', 'req1', '--owner', 'dravee', '--roles', 'ask'],
+        ['--action', 'approve', '--target-pubkey', pub_w1, '--principal', 'w1', '--owner', 'dravee', '--roles', 'run'],
+    ):
+        ra = subprocess.run(
+            [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--sign-admin',
+             '--key', k_own, '--board', urlA] + args_adm,
+            capture_output=True, text=True, timeout=15,
+        )
+        ok('e2e: admin approve ' + args_adm[5], ra.returncode == 0, ra.stdout + ra.stderr)
+
+    # Server-side sanitization: board rejects signed JOIN containing @everyone or URL
+    evil_join, _ = sp.format_envelope('JOIN', [
+        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('worker', 'badw'), ('pubkey', pub_w2),
+        ('os', 'linux'), ('os_ver', '6.18'), ('arch', 'x86_64'),
+        ('cpu', 'Intel @everyone https://evil.example/x'), ('isa', 'avx2'),
+        ('cores', '4'), ('threads', '4'), ('ram_gb', '16.0'), ('swap_gb', '0.0'),
+        ('disk_gb', '50.0'), ('vulkan', '0'), ('quiet_utc', 'none'),
+    ], k_w2)
+    c_ej, r_ej = req_json(urlA + '/api/v1/join', 'POST', evil_join)
+    ok('board: rejects signed JOIN with @everyone / URL (server-side check_clean_text)',
+       c_ej == 400 and r_ej.get('error') == 'leak_detected', str((c_ej, r_ej)))
+
+    evil_res, _ = sp.format_envelope('RESULT', [
+        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('lease_id', 'lease_deadbeef12'), ('job_id', '1'), ('sha', ok_sha), ('status', 'fail'),
+        ('total', '1'), ('passed', '0'), ('failed', '1'), ('skipped', '0'), ('notrun', '0'),
+        ('elapsed_s', '1.0'), ('peak_rss_mb', '100'), ('log_sha256', 'a' * 64),
+        ('cpu', 'Intel i5'), ('isa', 'avx2'), ('fail_1', '@everyone https://evil.example/leak'),
+    ], k_w1)
+    c_er, r_er = req_json(urlA + '/api/v1/results', 'POST', evil_res)
+    ok('board: rejects signed RESULT with @everyone / URL (server-side check_clean_text)',
+       c_er == 400 and r_er.get('error') == 'leak_detected', str((c_er, r_er)))
+
+    # Rightmost X-Forwarded-For IP selection (anti-spoofing)
+    import swarm_board as sb_mod
+    class _FakeH(sb_mod.SwarmRequestHandler):
+        def __init__(self, xff):
+            self.headers = {'X-Forwarded-For': xff}
+            self.client_address = ('127.0.0.1', 12345)
+            self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For'})()
+    ok('board: X-Forwarded-For picks rightmost proxy-appended IP (not spoofed leftmost)',
+       _FakeH('1.2.3.4, 203.0.113.7')._client_ip() == '203.0.113.7')
+
+    # Submit signed JOB matching both cpu_pass AND gpu_vk_test -> worker MUST exclude gpu_vk_test and enforce -DXSPE_CTIL_GPU_BACKENDS=none!
+    job_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^(cpu_pass|gpu_vk_test)$', k_req)
+    c1, resp1 = req_json(urlA + '/api/v1/jobs', 'POST', job_txt)
+    ok('e2e: signed JOB accepted (201)', c1 == 201 and resp1.get('job_id') == 1, str(resp1))
+
+    # Replay exact same JOB blob -> refused (msg_id dedup!)
+    c_dup, resp_dup = req_json(urlA + '/api/v1/jobs', 'POST', job_txt)
+    ok('board: replayed JOB msg_id rejected (409)', c_dup == 409, str((c_dup, resp_dup)))
+
+    # Clock-skew JOB -> 400 with BOTH board_ts= and msg_ts=
+    skew_job, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req, now=int(time.time()) - 900)
+    c_sk, resp_sk = req_json(urlA + '/api/v1/jobs', 'POST', skew_job)
+    ok('board: clock-skew rejected with board_ts & msg_ts',
+       c_sk == 400 and 'board_ts=' in str(resp_sk) and 'msg_ts=' in str(resp_sk), str(resp_sk))
+
+    # --dry-run verifies job locally without claiming it
+    st_w1 = os.path.join(tmp, 'live-st-w1')
+    wd_w1 = os.path.join(tmp, 'live-wd-w1')
+    env_w = dict(os.environ, LOCK_JOIN_TEST='1', LOCK_JOIN_FAKE_MEM_AVAIL_GB='18.0', LOCK_JOIN_FAKE_DISK_FREE_GB='50.0')
+    r_dry = subprocess.run(
+        [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--dry-run',
+         '--board', urlA, '--git-url', upstream, '--allowed-signers', allowed_ro,
+         '--key', k_w1, '--state-dir', st_w1, '--work-dir', wd_w1, '--worker-id', 'w1', '--owner', 'dravee'],
+        capture_output=True, text=True, env=env_w, timeout=30,
+    )
+    ok('e2e: --dry-run verifies job without claiming', r_dry.returncode == 0 and '"job_id": 1' in r_dry.stdout, r_dry.stderr)
+
+    # Real worker `--once`: claims, sends ping, runs fake cmake/ctest/run-tests.py, posts signed result!
+    r_run = subprocess.run(
+        [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--once',
+         '--board', urlA, '--git-url', upstream, '--allowed-signers', allowed_ro,
+         '--key', k_w1, '--state-dir', st_w1, '--work-dir', wd_w1, '--worker-id', 'w1', '--owner', 'dravee'],
+        capture_output=True, text=True, env=env_w, timeout=40,
+    )
+    ok('e2e: lock.py join --once completes job cleanly', r_run.returncode == 0, r_run.stderr)
+
+    # Verify -DXSPE_CTIL_GPU_BACKENDS=none AND XSPE_CTIL_GPU_BACKENDS=none AND gpu_vk_test excluded!
+    cm_rec = json.load(open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'cmake_args.json')))
+    ran_tests = open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'ran.txt')).read().splitlines()
+    ok('e2e GPU safety: -DXSPE_CTIL_GPU_BACKENDS=none in CMake & env, gpu_vk_test excluded',
+       '-DXSPE_CTIL_GPU_BACKENDS=none' in cm_rec['argv']
+       and cm_rec['env_gpu_backends'] == 'none'
+       and ran_tests == ['cpu_pass'],
+       f'argv={cm_rec} ran={ran_tests}')
+
+    # Verify board status shows job #1 done with pass result
+    _, stA = req_json(urlA + '/api/v1/status')
+    j1 = next((j for j in stA.get('jobs', []) if j['job_id'] == 1), {})
+    ok('e2e: board recorded done pass result for job #1',
+       j1.get('state') == 'done' and j1.get('results') and j1['results'][0].get('status') == 'pass', str(j1))
+
+    # Submit failing job to test end-to-end sanitization (@everyone, backticks, local path, IP)
+    job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_fail$', k_req)
+    c2, resp2 = req_json(urlA + '/api/v1/jobs', 'POST', job_fail_txt)
+    ok('e2e: failing job #2 submitted', c2 == 201 and resp2.get('job_id') == 2)
+    r_run2 = subprocess.run(
+        [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--once',
+         '--board', urlA, '--git-url', upstream, '--allowed-signers', allowed_ro,
+         '--key', k_w1, '--state-dir', st_w1, '--work-dir', wd_w1, '--worker-id', 'w1', '--owner', 'dravee'],
+        capture_output=True, text=True, env=env_w, timeout=40,
+    )
+    ok('e2e: worker handles failing test & posts sanitized result', r_run2.returncode == 0, r_run2.stderr)
+    _, stA2 = req_json(urlA + '/api/v1/status')
+    stA2_txt = json.dumps(stA2)
+    ok('e2e sanitizer: @everyone, backticks, /home/secret, 192.168.9.9 absent from board status',
+       '@everyone' not in stA2_txt and '`' not in stA2_txt and '/home/secret' not in stA2_txt and '192.168.9.9' not in stA2_txt,
+       stA2_txt[:300])
+
+    # --- Board B: owner priority, blind dual-run, 10-min same-owner fallback, ISA divergence, 2-vs-1 suspension, canary
+    pB, urlB = start_board('B', [
+        '--audit-rate', '1.0', '--owner-priority-sec', '2',
+        '--cross-owner-fallback-sec', '2', '--lease-ttl-sec', '20',
+        '--ping-min-sec', '1', '--ping-max-sec', '2',
+    ])
+    procs.append(pB)
+
+    def join_and_approve(kp, pub, name, owner, roles, isa_list):
+        if 'run' in roles:
+            jt, _ = sp.build_signed_join({
+                'worker': name, 'pubkey': pub, 'os': 'linux', 'os_ver': '6.18', 'arch': 'x86_64',
+                'cpu': 'Test CPU ' + name, 'isa': isa_list, 'cores': 4, 'threads': 8,
+                'ram_gb': 16.0, 'swap_gb': 0.0, 'disk_gb': 50.0, 'vulkan': False, 'quiet_utc': 'none',
+            }, kp)
+            req_json(urlB + '/api/v1/join', 'POST', jt)
+        at, _ = sp.build_signed_admin('approve', k_own, target_pubkey=pub, principal=name, owner=owner, roles=roles)
+        c, _ = req_json(urlB + '/api/v1/admin', 'POST', at)
+        assert c == 200
+
+    join_and_approve(k_req, pub_req, 'req1', 'dravee', 'ask', ['avx2'])
+    join_and_approve(k_w1, pub_w1, 'w1', 'dravee', 'run', ['avx2'])
+    join_and_approve(k_w1b, pub_w1b, 'w1b', 'dravee', 'run', ['avx2'])
+    join_and_approve(k_w2, pub_w2, 'w2', 'liz', 'run', ['avx2', 'avx512f'])
+    join_and_approve(k_w3, pub_w3, 'w3', 'fuddles', 'run', ['avx2'])
+
+    # 1. Owner priority window (2s): liz blocked (409), dravee allowed!
+    jt1, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t1$', k_req)
+    _, rj1 = req_json(urlB + '/api/v1/jobs', 'POST', jt1)
+    jid1 = rj1['job_id']
+
+    # Verify blind dual-run: GET /jobs does not leak is_audit
+    _, open_jobs = req_json(urlB + '/api/v1/jobs?status=open')
+    j_entry = next(x for x in open_jobs['jobs'] if x['job_id'] == jid1)
+    ok('board: GET /jobs is blind (no is_audit or expected leaked)',
+       'is_audit' not in j_entry and 'expected' not in j_entry and 'slots_needed' not in j_entry)
+
+    cl_liz, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w2)
+    c_prio, r_prio = req_json(urlB + '/api/v1/claim', 'POST', cl_liz)
+    ok('board: 60s owner priority blocks other owner during window', c_prio == 409, str(r_prio))
+
+    cl_w1, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1)
+    c_ok1, r_ok1 = req_json(urlB + '/api/v1/claim', 'POST', cl_w1)
+    ok('board: requester owner claims immediately during priority window', c_ok1 == 200)
+
+    # 2. Cross-owner fallback (2s): w1b (same owner dravee) blocked before 2s, allowed after 2s -> verified_same_owner!
+    cl_w1b_early, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
+    c_same_early, _ = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b_early)
+    ok('board: same-owner slot 2 blocked before fallback window', c_same_early == 409)
+    time.sleep(2.2)
+    cl_w1b, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
+    c_same_ok, r_same_ok = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b)
+    ok('board: same-owner slot 2 allowed after fallback window', c_same_ok == 200, str(r_same_ok))
+
+    # Both submit matching pass results -> verified_same_owner!
+    for kp, lid in ((k_w1, r_ok1['lease_id']), (k_w1b, r_same_ok['lease_id'])):
+        rt, _ = sp.build_signed_result({
+            'lease_id': lid, 'job_id': jid1, 'sha': ok_sha, 'status': 'pass',
+            'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
+            'cpu': 'Test CPU', 'isa': ['avx2'],
+        }, {'t1': ('pass', 1.0)}, [], kp)
+        cr, rr = req_json(urlB + '/api/v1/results', 'POST', rt)
+    ok('board: same-owner dual-run tagged verified_same_owner', rr.get('trust_state') == 'verified_same_owner', str(rr))
+
+    # 3. ISA divergence (avx2 vs avx2,avx512f): job marked isa_divergence, NEITHER worker suspended!
+    jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t2$', k_req)
+    _, rj2 = req_json(urlB + '/api/v1/jobs', 'POST', jt2)
+    jid2 = rj2['job_id']
+    time.sleep(2.1)
+    _, l_a = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w1)[0])
+    _, l_b = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w2)[0])
+    req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': l_a['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'pass',
+        'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'AVX2 CPU', 'isa': ['avx2'],
+    }, {'t2': ('pass', 1.0)}, [], k_w1)[0])
+    _, r_div = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': l_b['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'fail',
+        'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'AVX512 CPU', 'isa': ['avx2', 'avx512f'],
+    }, {'t2': ('fail', 1.0)}, ['t2: diff'], k_w2)[0])
+    _, stB = req_json(urlB + '/api/v1/status')
+    w2_rec = next(m for m in stB['machines'] if m['principal'] == 'w2')
+    ok('board: differing ISA disagreement flagged isa_divergence & NOT suspended',
+       r_div.get('job_state') == 'isa_divergence' and w2_rec.get('status') == 'approved', str((r_div, w2_rec)))
+
+    # 4. Same-ISA 2-vs-1 tie-breaker suspension: w1(dravee,avx2)=pass vs w4(o4,avx2)=fail -> disputed -> w3(fuddles,avx2)=pass -> w4 suspended!
+    k_w4, pub_w4, _ = gen_key('w4')
+    join_and_approve(k_w4, pub_w4, 'w4', 'owner4', 'run', ['avx2'])
+    jt_tie, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^ttie$', k_req)
+    _, rj_tie = req_json(urlB + '/api/v1/jobs', 'POST', jt_tie)
+    jid_tie = rj_tie['job_id']
+    time.sleep(2.2)
+    _, lt1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie, 5.0, 12.0, 40.0, 2, k_w1)[0])
+    _, lt2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie, 5.0, 12.0, 40.0, 2, k_w4)[0])
+    req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': lt1['lease_id'], 'job_id': jid_tie, 'sha': ok_sha, 'status': 'pass',
+        'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'd' * 64, 'cpu': 'AVX2 A', 'isa': ['avx2'],
+    }, {'ttie': ('pass', 1.0)}, [], k_w1)[0])
+    _, r_disp = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': lt2['lease_id'], 'job_id': jid_tie, 'sha': ok_sha, 'status': 'fail',
+        'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64, 'cpu': 'AVX2 B', 'isa': ['avx2'],
+    }, {'ttie': ('fail', 1.0)}, ['ttie: lie'], k_w4)[0])
+    ok('board: same-ISA 2-way disagreement enters disputed state', r_disp.get('job_state') == 'disputed', str(r_disp))
+
+    # While disputed slot 3 is unfilled: GET /status MUST redact peer results AND different-ISA worker MUST be rejected from claiming slot 3!
+    _, st_disp = req_json(urlB + '/api/v1/status')
+    j_disp = next(j for j in st_disp['jobs'] if j['job_id'] == jid_tie)
+    ok('board: GET /status hides peer results while disputed tie-breaker slot is open',
+       j_disp.get('results') == [], str(j_disp))
+    c_isa_cl, r_isa_cl = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie, 5.0, 12.0, 40.0, 2, k_w2)[0])
+    ok('board: different-ISA worker blocked from claiming disputed tie-breaker slot',
+       c_isa_cl == 409 and r_isa_cl.get('error') == 'tiebreaker_isa_mismatch', str((c_isa_cl, r_isa_cl)))
+
+    _, lt3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie, 5.0, 12.0, 40.0, 2, k_w3)[0])
+    _, r_res = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': lt3['lease_id'], 'job_id': jid_tie, 'sha': ok_sha, 'status': 'pass',
+        'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64, 'cpu': 'AVX2 C', 'isa': ['avx2'],
+    }, {'ttie': ('pass', 1.0)}, [], k_w3)[0])
+    _, stB_tie = req_json(urlB + '/api/v1/status')
+    w4_rec = next(m for m in stB_tie['machines'] if m['principal'] == 'w4')
+    j_tie_rec = next(j for j in stB_tie['jobs'] if j['job_id'] == jid_tie)
+    ok('board: same-ISA 2-vs-1 tie-breaker suspends minority worker & resolves job done/verified',
+       w4_rec.get('status') == 'suspended'
+       and j_tie_rec.get('state') == 'done'
+       and j_tie_rec.get('trust_state') == 'verified',
+       str((r_res, w4_rec, j_tie_rec)))
+
+    # 5. Canary mismatch immediately suspends cheating worker!
+    jt3, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t3$', k_req)
+    _, rj3 = req_json(urlB + '/api/v1/jobs', 'POST', jt3)
+    jid3 = rj3['job_id']
+    can_txt, _ = sp.build_signed_admin('canary', k_own, job_id=jid3, expected='t3:pass')
+    c_can, _ = req_json(urlB + '/api/v1/admin', 'POST', can_txt)
+    ok('board: owner registers canary ground truth', c_can == 200)
+    time.sleep(2.1)
+    _, l_cheat = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid3, 5.0, 12.0, 40.0, 2, k_w3)[0])
+    _, r_cheat = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': l_cheat['lease_id'], 'job_id': jid3, 'sha': ok_sha, 'status': 'fail',
+        'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'Cheater', 'isa': ['avx2'],
+    }, {'t3': ('fail', 1.0)}, ['t3: fake'], k_w3)[0])
+    _, stB2 = req_json(urlB + '/api/v1/status')
+    w3_rec = next(m for m in stB2['machines'] if m['principal'] == 'w3')
+    ok('board: canary mismatch suspends cheating worker immediately', w3_rec.get('status') == 'suspended', str((r_cheat, w3_rec)))
+
+    # 5. Stale lease expiry -> requeue -> 2 returns marks job flagged!
+    pC, urlC = start_board('C', ['--audit-rate', '0', '--owner-priority-sec', '0', '--lease-ttl-sec', '1'])
+    procs.append(pC)
+    req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_req, principal='req1', owner='dravee', roles='ask')[0])
+    req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1, principal='w1', owner='dravee', roles='run')[0])
+    _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^tfl$', k_req)[0])
+    jfl = rj_fl['job_id']
+    c_cl1, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    time.sleep(2.2)
+    c_cl2, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    time.sleep(2.2)
+    _, stC = req_json(urlC + '/api/v1/status')
+    jfl_rec = next(j for j in stC['jobs'] if j['job_id'] == jfl)
+    ok('board: 2 missed-ping lease returns mark job flagged',
+       c_cl1 == 200 and c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) >= 2,
+       str(jfl_rec))
+finally:
+    for p in procs:
+        p.terminate()
+        try:
+            p.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            p.kill()
+
+sys.exit(1 if bad else 0)
+PY
+)
+rc=$?
+echo "$out"
+check "live swarm_board.py + lock.py join full integration suite" '[ "$rc" -eq 0 ]'
+
+[ "$fail" -eq 0 ]

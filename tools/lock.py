@@ -27,6 +27,7 @@ One CLI for local machine locks (Linux, FreeBSD, macOS, Windows) and LAN offload
     lock.py cache-server [--bind 127.0.0.1] [--port 17842] [--crsh-sock PATH] [...]
     lock.py cache-sync <host|all> [--push | --pull | --both] [--namespaces search,ctil] [...]
     lock.py poco-ctil [--serial cf8a5797] [--bin ARM64_CTIL] [--src DIR] [--workers 8] -- [CTIL_ARGS...]
+    lock.py join [--probe | --setup | --once | --dry-run | --stop [--now] | --sign-job] [...]
 
   Global flags (before the mode):
     --local           pin `build` to the local machine (also via env LOCK_LOCAL=1)
@@ -48,6 +49,7 @@ if sys.platform != 'win32':
 HERE = os.path.dirname(os.path.realpath(__file__))
 LOCK_SH = os.path.join(HERE, 'lock.sh')
 SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
+LOCK_JOIN_PY = os.path.join(HERE, 'lock_join.py')
 
 LEVEL_RANK = {'urgent': 4, 'high': 3, 'medium': 2, 'low': 1}
 LEVELS_STR = 'urgent, high, medium, low'
@@ -964,6 +966,16 @@ def _load_shared_test():
         raise Refused('shared-test.py not found at %s' % SHARED_TEST_PY)
     sys.dont_write_bytecode = True
     spec = importlib.util.spec_from_file_location('shared_test_mod', SHARED_TEST_PY)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_lock_join():
+    if not os.path.isfile(LOCK_JOIN_PY):
+        raise Refused('lock_join.py not found at %s' % LOCK_JOIN_PY)
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location('lock_join_mod', LOCK_JOIN_PY)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -2715,7 +2727,9 @@ def main(argv=None):
             return 2
         mode, tail = rest[0], rest[1:]
 
-        # 1. Direct shared-test.py subcommands (test, remote, cache-server, cache-sync, poco-ctil)
+        # 1. Direct shared-test.py & swarm join subcommands
+        if mode == 'join':
+            return _load_lock_join().main(tail)
         if mode == '_measure-repeat':
             return _cmd_internal_measure_repeat(tail)
         if mode in SHARED_TEST_SUBCMDS:
