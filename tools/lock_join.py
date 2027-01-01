@@ -1,0 +1,2362 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""lock_join.py: zero-trust pull-only swarm worker (`lock.py join`).
+
+Pulls OpenSSH-signed test jobs from `swarm_board.py`, re-verifies every job
+locally against read-only `allowed_signers` (a compromised board cannot forge
+a job), verifies official-branch SHA reachability in a local bare clone, runs
+CPU-only tests via `shared-test.py` + `tools/ci/run-tests.py` at nice 20 under
+FreeBSD ZFS-ARC-aware RAM and disk/cache budgets, renews claims with randomized
+signed pings, and posts OpenSSH-signed sanitized results back to the board.
+"""
+import argparse
+import errno
+import fcntl
+import glob
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import random
+import re
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+sys.dont_write_bytecode = True
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
+SWARM_PROTO_PY = os.path.join(HERE, 'swarm_proto.py')
+
+DEFAULT_DISK_CAP_GB = 60.0
+DEFAULT_DISK_FLOOR_GB = 5.0
+DEFAULT_CCACHE_CAP_GB = 10.0
+DEFAULT_SEARCH_CACHE_CAP_GB = 8.0
+DEFAULT_CTIL_CACHE_CAP_GB = 8.0
+DEFAULT_RAM_RESERVE_GB = 8.0
+DEFAULT_RAM_ABORT_GB = 4.0
+DEFAULT_KIT_GB = 4.5
+DEFAULT_LANE_GB = 1.5
+DEFAULT_POLL_SEC = 15
+DEFAULT_TEST_TIMEOUT_SEC = 300
+DEFAULT_TASK_TIMEOUT_SEC = 3600
+
+GPU_LABEL_WORDS = frozenset((
+    'gpu', 'vulkan', 'vk', 'display', 'window', 'sdl', 'audio', 'hw', 'device', 'render',
+))
+GPU_NAME_RE = re.compile(r'(?:^|_)(?:gpu|vk|vulkan|sdl|window|audio|render)(?:_|$)', re.IGNORECASE)
+
+CONFIG_KEYS = frozenset((
+    'board_url', 'repo', 'git_url', 'worker_id', 'owner', 'work_dir', 'state_dir',
+    'allowed_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb',
+    'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
+    'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
+    'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
+))
+
+INTERESTING_X86_ISA = (
+    'sse4_2', 'avx', 'avx2', 'fma', 'bmi2',
+    'avx512f', 'avx512dq', 'avx512bw', 'avx512vl', 'avx512vbmi',
+)
+INTERESTING_ARM_ISA = ('neon', 'asimd', 'crc32', 'sha2', 'aes', 'dotprod', 'sve', 'sve2')
+PREFERRED_PROBE_TESTS = ('xcc_ir', 'reject_locknever', 'rec_rv64_idiom')
+
+GIT_SAFE_CONFIG = (
+    '-c', 'core.hooksPath=/dev/null',
+    '-c', 'filter.lfs.smudge=',
+    '-c', 'filter.lfs.process=',
+    '-c', 'filter.lfs.required=false',
+    '-c', 'submodule.recurse=false',
+)
+
+
+class Refused(Exception):
+    """Refused argument, security check, or configuration -> exit 2."""
+
+
+class DeferTask(Exception):
+    """Transient resource shortfall (RAM/disk) -> defer without marking job done."""
+
+
+_ST_MOD = None
+_SP_MOD = None
+
+
+def _load_mod(name, path):
+    if not os.path.isfile(path):
+        raise Refused('%s not found at %s' % (os.path.basename(path), path))
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location(name, path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _load_shared_test():
+    global _ST_MOD
+    if _ST_MOD is None:
+        _ST_MOD = _load_mod('shared_test_mod', SHARED_TEST_PY)
+    return _ST_MOD
+
+
+def _load_proto():
+    global _SP_MOD
+    if _SP_MOD is None:
+        _SP_MOD = _load_mod('swarm_proto_mod', SWARM_PROTO_PY)
+    return _SP_MOD
+
+
+def _is_test_mode():
+    return os.environ.get('LOCK_JOIN_TEST') == '1'
+
+
+def _log(msg):
+    ts = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    sys.stderr.write('[lock.py join %s] %s\n' % (ts, msg))
+    sys.stderr.flush()
+
+
+# ---------------------------------------------------------------- atomic JSON state & locks
+
+def read_json(path, default):
+    if not os.path.isfile(path):
+        return default
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def atomic_write_json(path, obj, mode=0o600):
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix='.tmp-', dir=parent)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, 'w', encoding='utf-8') as f:
+            json.dump(obj, f, indent=2, sort_keys=True)
+            f.write('\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def acquire_worker_lock(state_dir):
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    lock_path = os.path.join(state_dir, 'join.lock')
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        os.close(fd)
+        if e.errno in (errno.EACCES, errno.EAGAIN):
+            raise Refused('another lock.py join instance is already running (%s)' % lock_path)
+        raise
+    return fd
+
+
+# ---------------------------------------------------------------- security & permission guards
+
+def check_not_root():
+    if hasattr(os, 'geteuid') and os.geteuid() == 0:
+        raise Refused('refusing to run worker as root (uid 0); use a dedicated unprivileged user or jail')
+
+
+def check_readonly_path(path, label, check_parent=False):
+    """Refuse if PATH (or its parent directory when check_parent=True) is writable by the current
+    process or group/world-writable. Rejects symlinks for trust/config paths to prevent
+    symlink-in-writable-dir bypass."""
+    if not os.path.exists(path):
+        raise Refused('%s does not exist: %s' % (label, path))
+    if check_parent and os.path.islink(path):
+        raise Refused('%s must not be a symlink: %s' % (label, path))
+    real = os.path.realpath(path)
+    st = os.stat(real)
+    if (st.st_mode & 0o022) != 0:
+        raise Refused('%s must not be group/world-writable (mode %04o): %s' % (
+            label, stat.S_IMODE(st.st_mode), path))
+    if os.access(real, os.W_OK):
+        raise Refused('%s must be read-only to the worker user (current process can write): %s' % (
+            label, path))
+    if check_parent:
+        parents = []
+        for p in (os.path.dirname(os.path.abspath(path)), os.path.dirname(real)):
+            if p not in parents:
+                parents.append(p)
+        for parent in parents:
+            pst = os.stat(parent)
+            if (pst.st_mode & 0o022) != 0:
+                raise Refused('directory containing %s must not be group/world-writable (mode %04o): %s' % (
+                    label, stat.S_IMODE(pst.st_mode), parent))
+            if os.access(parent, os.W_OK):
+                raise Refused('directory containing %s must be read-only to the worker user: %s' % (
+                    label, parent))
+
+
+def check_trust_and_code_readonly(allowed_signers, config_path=None):
+    """Enforce read-only agent-tools directory/scripts, allowed_signers, and config.json."""
+    check_readonly_path(HERE, 'agent-tools directory', check_parent=False)
+    for fname in ('lock.py', 'lock_join.py', 'swarm_proto.py', 'shared-test.py'):
+        fpath = os.path.join(HERE, fname)
+        if os.path.exists(fpath):
+            check_readonly_path(fpath, fname, check_parent=False)
+    check_readonly_path(allowed_signers, 'allowed_signers', check_parent=True)
+    if config_path and os.path.exists(config_path):
+        check_readonly_path(config_path, 'config.json', check_parent=True)
+
+
+# ---------------------------------------------------------------- Hardware / OS / RAM / ISA / Vulkan probe (`--probe`)
+
+def parse_freebsd_ram_sysctl(kv):
+    """Compute reclaimable RAM on FreeBSD 15.1 including ZFS ARC above c_min:
+    avail = (v_free_count + v_inactive_count) * v_page_size + max(0, arc.size - arc.c_min)."""
+    page = int(kv['vm.stats.vm.v_page_size'])
+    free_pages = int(kv['vm.stats.vm.v_free_count'])
+    inact_pages = int(kv['vm.stats.vm.v_inactive_count'])
+    physmem = int(kv['hw.physmem'])
+    swap_total = int(kv.get('vm.swap_total', 0))
+    arc_size = int(kv.get('kstat.zfs.misc.arcstats.size', 0))
+    arc_c_min = int(kv.get('kstat.zfs.misc.arcstats.c_min', 0))
+    arc_reclaim = max(0, arc_size - arc_c_min)
+    avail_bytes = (free_pages + inact_pages) * page + arc_reclaim
+    if physmem > 0:
+        avail_bytes = min(avail_bytes, physmem)
+    gb = float(1024 ** 3)
+    return {
+        'avail_gb': avail_bytes / gb,
+        'total_gb': physmem / gb,
+        'swap_gb': swap_total / gb,
+        'arc_reclaim_gb': arc_reclaim / gb,
+    }
+
+
+def parse_linux_zfs_arcstats(text):
+    """Parse /proc/spl/kstat/zfs/arcstats and return reclaimable bytes max(0, size - c_min)."""
+    vals = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0] in ('size', 'c_min'):
+            try:
+                vals[parts[0]] = int(parts[2])
+            except ValueError:
+                pass
+    if 'size' in vals and 'c_min' in vals:
+        return max(0, vals['size'] - vals['c_min'])
+    return 0
+
+
+def probe_cores_and_threads():
+    """Return (physical_cores, logical_threads) across Linux, FreeBSD, and macOS."""
+    sp = _load_proto()
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_CORES'):
+        c = int(os.environ['LOCK_JOIN_FAKE_CORES'])
+        t = int(os.environ.get('LOCK_JOIN_FAKE_THREADS', str(c)))
+        return c, max(c, t)
+
+    logical = os.cpu_count() or 1
+    physical = 0
+
+    if sys.platform.startswith('freebsd'):
+        try:
+            r = subprocess.run(['sysctl', '-n', 'kern.smp.cores', 'hw.ncpu'],
+                               capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+            if r.returncode == 0:
+                vals = [int(x) for x in r.stdout.split() if x.isdigit()]
+                if len(vals) >= 2 and vals[0] > 0:
+                    return vals[0], max(vals[0], vals[1])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return logical, logical
+
+    if sys.platform == 'darwin':
+        try:
+            r = subprocess.run(['sysctl', '-n', 'hw.physicalcpu', 'hw.logicalcpu'],
+                               capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+            if r.returncode == 0:
+                vals = [int(x) for x in r.stdout.split() if x.isdigit()]
+                if len(vals) >= 2 and vals[0] > 0:
+                    return vals[0], max(vals[0], vals[1])
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        return logical, logical
+
+    # Linux: count unique (physical id, core id) pairs in /proc/cpuinfo
+    if os.path.isfile('/proc/cpuinfo'):
+        try:
+            pairs = set()
+            phys_id = None
+            core_id = None
+            for line in open('/proc/cpuinfo', 'r', encoding='utf-8', errors='replace'):
+                if not line.strip():
+                    if phys_id is not None and core_id is not None:
+                        pairs.add((phys_id, core_id))
+                    phys_id = core_id = None
+                    continue
+                if ':' not in line:
+                    continue
+                k, v = line.split(':', 1)
+                k = k.strip().lower()
+                if k == 'physical id':
+                    phys_id = v.strip()
+                elif k == 'core id':
+                    core_id = v.strip()
+            if phys_id is not None and core_id is not None:
+                pairs.add((phys_id, core_id))
+            if pairs:
+                physical = len(pairs)
+        except OSError:
+            pass
+    if physical <= 0:
+        # Fallback to sysfs topology
+        try:
+            pairs = set()
+            for p in glob.glob('/sys/devices/system/cpu/cpu[0-9]*/topology/core_id'):
+                tdir = os.path.dirname(p)
+                cid = open(p).read().strip()
+                pid_f = os.path.join(tdir, 'physical_package_id')
+                pid = open(pid_f).read().strip() if os.path.isfile(pid_f) else '0'
+                pairs.add((pid, cid))
+            if pairs:
+                physical = len(pairs)
+        except OSError:
+            pass
+    if physical <= 0:
+        physical = logical
+    return physical, max(physical, logical)
+
+
+def probe_ram():
+    """Return {'avail_gb', 'total_gb', 'swap_gb', 'arc_reclaim_gb'} for FreeBSD 15.1, Linux, or macOS."""
+    sp = _load_proto()
+    if _is_test_mode():
+        fake_sysctl = os.environ.get('LOCK_JOIN_FAKE_FREEBSD_SYSCTL')
+        if fake_sysctl:
+            kv = {}
+            for line in fake_sysctl.splitlines():
+                if '=' in line:
+                    k, v = line.split('=', 1)
+                    kv[k.strip()] = v.strip()
+            return parse_freebsd_ram_sysctl(kv)
+        fake_avail = os.environ.get('LOCK_JOIN_FAKE_MEM_AVAIL_GB')
+        if fake_avail is not None:
+            total = float(os.environ.get('LOCK_JOIN_FAKE_MEM_TOTAL_GB', '24.0'))
+            return {'avail_gb': float(fake_avail), 'total_gb': total, 'swap_gb': 0.0, 'arc_reclaim_gb': 0.0}
+
+    if sys.platform.startswith('freebsd'):
+        base_keys = (
+            'vm.stats.vm.v_page_size',
+            'vm.stats.vm.v_free_count',
+            'vm.stats.vm.v_inactive_count',
+            'hw.physmem',
+            'vm.swap_total',
+        )
+        r = subprocess.run(['sysctl', '-n'] + list(base_keys), capture_output=True, text=True,
+                           env=sp.clean_env(), timeout=10)
+        if r.returncode != 0:
+            raise Refused('FreeBSD sysctl memory probe failed')
+        vals = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+        if len(vals) < len(base_keys):
+            raise Refused('FreeBSD sysctl memory probe returned incomplete output')
+        kv = dict(zip(base_keys, vals))
+        arc_keys = ('kstat.zfs.misc.arcstats.size', 'kstat.zfs.misc.arcstats.c_min')
+        ra = subprocess.run(['sysctl', '-n'] + list(arc_keys), capture_output=True, text=True,
+                            env=sp.clean_env(), timeout=10)
+        if ra.returncode == 0:
+            avals = [l.strip() for l in ra.stdout.splitlines() if l.strip()]
+            if len(avals) >= 2:
+                kv[arc_keys[0]] = avals[0]
+                kv[arc_keys[1]] = avals[1]
+        return parse_freebsd_ram_sysctl(kv)
+
+    if sys.platform == 'darwin':
+        r = subprocess.run(['sysctl', '-n', 'hw.memsize'], capture_output=True, text=True,
+                           env=sp.clean_env(), timeout=10)
+        total_b = int(r.stdout.strip()) if r.returncode == 0 and r.stdout.strip().isdigit() else 0
+        avail_b = total_b // 2
+        vm = subprocess.run(['vm_stat'], capture_output=True, text=True, env=sp.clean_env(), timeout=10)
+        if vm.returncode == 0:
+            m_pg = re.search(r'page size of (\d+) bytes', vm.stdout)
+            pg = int(m_pg.group(1)) if m_pg else 4096
+            pages = 0
+            for label in ('Pages free:', 'Pages inactive:', 'Pages speculative:'):
+                m = re.search(re.escape(label) + r'\s+(\d+)', vm.stdout)
+                if m:
+                    pages += int(m.group(1))
+            if pages > 0:
+                avail_b = pages * pg
+        gb = float(1024 ** 3)
+        return {'avail_gb': avail_b / gb, 'total_gb': total_b / gb, 'swap_gb': 0.0, 'arc_reclaim_gb': 0.0}
+
+    info = {}
+    try:
+        with open('/proc/meminfo', 'r', encoding='utf-8') as f:
+            for line in f:
+                if ':' not in line:
+                    continue
+                k, rest = line.split(':', 1)
+                parts = rest.strip().split()
+                if parts:
+                    info[k] = int(parts[0])
+    except OSError as e:
+        raise Refused('cannot read /proc/meminfo: %s' % e)
+    avail_kb = info.get('MemAvailable', info.get('MemFree', 0))
+    total_kb = info.get('MemTotal', 0)
+    swap_kb = info.get('SwapTotal', 0)
+    arc_reclaim_b = 0
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_LINUX_ZFS_ARC'):
+        arc_reclaim_b = parse_linux_zfs_arcstats(os.environ['LOCK_JOIN_FAKE_LINUX_ZFS_ARC'])
+    elif os.path.isfile('/proc/spl/kstat/zfs/arcstats'):
+        try:
+            arc_reclaim_b = parse_linux_zfs_arcstats(open('/proc/spl/kstat/zfs/arcstats', 'r', encoding='utf-8').read())
+        except OSError:
+            pass
+    avail_bytes = avail_kb * 1024 + arc_reclaim_b
+    total_bytes = total_kb * 1024
+    if total_bytes > 0:
+        avail_bytes = min(avail_bytes, total_bytes)
+    gb = float(1024 ** 3)
+    return {
+        'avail_gb': avail_bytes / gb,
+        'total_gb': total_bytes / gb,
+        'swap_gb': (swap_kb * 1024) / gb,
+        'arc_reclaim_gb': arc_reclaim_b / gb,
+    }
+
+
+def probe_os_and_arch():
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_OS'):
+        os_name = os.environ['LOCK_JOIN_FAKE_OS']
+        os_ver = os.environ.get('LOCK_JOIN_FAKE_OS_VER', '15.1')
+    elif sys.platform.startswith('freebsd'):
+        os_name = 'freebsd'
+        os_ver = platform.release()
+    elif sys.platform == 'darwin':
+        os_name = 'macos'
+        os_ver = platform.mac_ver()[0] or platform.release()
+    else:
+        os_name = 'linux'
+        os_ver = platform.release()
+    m_ver = re.match(r'^(\d+(?:\.\d+){1,2}(?:-(?:RELEASE|STABLE|CURRENT|BETA\d*|RC\d*))?)', str(os_ver))
+    if m_ver:
+        os_ver = m_ver.group(1)
+    else:
+        os_ver = re.sub(r'[^A-Za-z0-9._-]+', '-', str(os_ver)).strip('-')[:32] or 'unknown'
+
+    raw_arch = os.environ.get('LOCK_JOIN_FAKE_ARCH') if _is_test_mode() else None
+    raw_arch = (raw_arch or platform.machine() or 'x86_64').lower()
+    arch_map = {'amd64': 'x86_64', 'arm64': 'aarch64'}
+    arch = arch_map.get(raw_arch, raw_arch)
+    return os_name, os_ver, arch
+
+
+def probe_cpu_model():
+    sp = _load_proto()
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_CPU'):
+        return os.environ['LOCK_JOIN_FAKE_CPU']
+    if sys.platform.startswith('freebsd'):
+        try:
+            r = subprocess.run(['sysctl', '-n', 'hw.model'], capture_output=True, text=True,
+                               env=sp.clean_env(), timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if sys.platform == 'darwin':
+        try:
+            r = subprocess.run(['sysctl', '-n', 'machdep.cpu.brand_string'], capture_output=True, text=True,
+                               env=sp.clean_env(), timeout=5)
+            if r.returncode == 0 and r.stdout.strip():
+                return r.stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if os.path.isfile('/proc/cpuinfo'):
+        try:
+            with open('/proc/cpuinfo', 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    low = line.lower()
+                    if (low.startswith('model name') or low.startswith('hardware')) and ':' in line:
+                        val = line.split(':', 1)[1].strip()
+                        if val:
+                            return val
+        except OSError:
+            pass
+    return platform.processor() or platform.machine() or 'unknown'
+
+
+def probe_isa_extensions():
+    """Return sorted list of canonical CPU ISA extensions (e.g. ['avx', 'avx2', 'bmi2', 'fma', 'sse4_2'])."""
+    sp = _load_proto()
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_ISA') is not None:
+        raw = os.environ['LOCK_JOIN_FAKE_ISA'].strip()
+        return sorted(set(x for x in raw.split(',') if x and x != 'none'))
+
+    found = set()
+    if os.path.isfile('/proc/cpuinfo'):
+        try:
+            with open('/proc/cpuinfo', 'r', encoding='utf-8', errors='replace') as f:
+                for line in f:
+                    if line.startswith(('flags', 'Features')) and ':' in line:
+                        tokens = set(line.split(':', 1)[1].lower().split())
+                        for ext in INTERESTING_X86_ISA + INTERESTING_ARM_ISA:
+                            if ext in tokens:
+                                found.add(ext)
+                        if 'asimd' in tokens:
+                            found.add('neon')
+                        break
+        except OSError:
+            pass
+        if found:
+            return sorted(found)
+
+    if sys.platform.startswith('freebsd'):
+        # Parse /var/run/dmesg.boot feature lists (readable by unprivileged users)
+        raw_text = ''
+        for p in ('/var/run/dmesg.boot',):
+            if os.path.isfile(p):
+                try:
+                    raw_text = open(p, 'r', encoding='utf-8', errors='replace').read()
+                    break
+                except OSError:
+                    pass
+        if not raw_text:
+            try:
+                r = subprocess.run(['dmesg'], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+                if r.returncode == 0:
+                    raw_text = r.stdout
+            except (OSError, subprocess.SubprocessError):
+                pass
+        for m in re.finditer(r'(?:Features\d*|Structured Extended Features\d*)=[^<]*<([^>]+)>', raw_text):
+            for tok in m.group(1).split(','):
+                norm = tok.strip().lower().replace('.', '_')
+                if norm == 'aesni':
+                    norm = 'aes'
+                if norm in INTERESTING_X86_ISA or norm == 'aes':
+                    found.add(norm)
+        if 'aarch64' in (platform.machine() or '').lower() or 'arm64' in (platform.machine() or '').lower():
+            found.add('neon')
+        return sorted(found)
+
+    if sys.platform == 'darwin':
+        try:
+            r = subprocess.run(
+                ['sysctl', '-n', 'machdep.cpu.features', 'machdep.cpu.leaf7_features'],
+                capture_output=True, text=True, env=sp.clean_env(), timeout=5,
+            )
+            if r.returncode == 0:
+                tokens = set(t.lower().replace('.', '_') for t in r.stdout.split())
+                for ext in INTERESTING_X86_ISA:
+                    if ext in tokens:
+                        found.add(ext)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        if platform.machine().lower() in ('arm64', 'aarch64'):
+            found.add('neon')
+    return sorted(found)
+
+
+def parse_allow_gpu_list(val):
+    """Validate allow_gpu as a list of lowercase PCI vendor:device IDs (e.g. ['8086:3e92']).
+    Empty list = GPU disabled (default)."""
+    sp = _load_proto()
+    if not val:
+        return []
+    if isinstance(val, str):
+        items = [x.strip().lower() for x in val.split(',') if x.strip()]
+    elif isinstance(val, (list, tuple)):
+        items = [str(x).strip().lower() for x in val if str(x).strip()]
+    else:
+        raise Refused('allow_gpu must be a list of vendor:device PCI IDs (e.g. ["8086:3e92"])')
+    out = []
+    for item in items:
+        if not sp.PCI_ID_RE.match(item):
+            raise Refused('invalid allow_gpu PCI ID %r (expected vvvv:dddd hex)' % (item,))
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def parse_freebsd_pciconf_gpus(text):
+    """Parse `pciconf -l` output for display controllers (class=0x03*) without opening DRM devices."""
+    found = []
+    for line in text.splitlines():
+        if 'class=0x03' not in line.lower() and not line.lstrip().startswith('vgapci'):
+            continue
+        m_vd = re.search(r'vendor=0x([0-9a-fA-F]{4})\s+device=0x([0-9a-fA-F]{4})', line)
+        if m_vd:
+            pid = '%s:%s' % (m_vd.group(1).lower(), m_vd.group(2).lower())
+            if pid not in found:
+                found.append(pid)
+            continue
+        m_chip = re.search(r'chip=0x([0-9a-fA-F]{4})([0-9a-fA-F]{4})', line)
+        if m_chip:
+            # FreeBSD legacy pciconf chip=0xDDDDVVVV
+            pid = '%s:%s' % (m_chip.group(2).lower(), m_chip.group(1).lower())
+            if pid not in found:
+                found.append(pid)
+    return found
+
+
+def probe_pci_gpus():
+    """Enumerate display/GPU PCI vendor:device IDs strictly from PCI metadata (never opens /dev/dri or Vulkan)."""
+    sp = _load_proto()
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_PCI_GPUS') is not None:
+        raw = os.environ['LOCK_JOIN_FAKE_PCI_GPUS'].strip()
+        return [x.strip().lower() for x in raw.split(',') if x.strip() and sp.PCI_ID_RE.match(x.strip().lower())]
+
+    found = []
+    if sys.platform.startswith('freebsd'):
+        try:
+            r = subprocess.run(['pciconf', '-l'], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+            if r.returncode == 0:
+                return parse_freebsd_pciconf_gpus(r.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        return found
+
+    pci_root = '/sys/bus/pci/devices'
+    if os.path.isdir(pci_root):
+        for dev_dir in sorted(glob.glob(os.path.join(pci_root, '*'))):
+            try:
+                cls = open(os.path.join(dev_dir, 'class'), 'r', encoding='utf-8').read().strip().lower()
+                if not cls.startswith('0x03'):
+                    continue
+                ven = open(os.path.join(dev_dir, 'vendor'), 'r', encoding='utf-8').read().strip().lower().removeprefix('0x')
+                dev = open(os.path.join(dev_dir, 'device'), 'r', encoding='utf-8').read().strip().lower().removeprefix('0x')
+                pid = '%s:%s' % (ven.zfill(4), dev.zfill(4))
+                if sp.PCI_ID_RE.match(pid) and pid not in found:
+                    found.append(pid)
+            except OSError:
+                pass
+    return found
+
+
+def probe_vulkan(allow_gpu=()):
+    """Check hardware Vulkan availability ONLY when allow_gpu contains at least one PCI vendor:device ID
+    matching a local PCI GPU. When allow_gpu is empty (default), NEVER opens DRM/GPU devices or vulkaninfo."""
+    allowed = parse_allow_gpu_list(allow_gpu)
+    pci_gpus = probe_pci_gpus()
+    if not allowed:
+        return False, pci_gpus, [], 'disabled by default (set allow_gpu=["vendor:device"] in config.json to opt in)'
+    matched = [g for g in pci_gpus if g in allowed]
+    if not matched:
+        return False, pci_gpus, [], 'none of allow_gpu (%s) present on PCI bus' % ','.join(allowed)
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_VULKAN') is not None:
+        v = os.environ['LOCK_JOIN_FAKE_VULKAN'] == '1'
+        return v, pci_gpus, matched, 'probed (test)'
+    vkinfo = shutil.which('vulkaninfo')
+    if not vkinfo:
+        return False, pci_gpus, matched, 'vulkaninfo not installed'
+    if len(pci_gpus) > 1 and len(matched) != 1:
+        return False, pci_gpus, matched, 'multi-GPU host requires pinning a single vendor:device in allow_gpu before Vulkan probe'
+    try:
+        probe_env = dict(os.environ)
+        probe_env['MESA_VK_DEVICE_SELECT'] = matched[0] + '!'
+        r = subprocess.run([vkinfo, '--summary'], capture_output=True, text=True, env=probe_env, timeout=10)
+        if r.returncode != 0:
+            return False, pci_gpus, matched, 'vulkaninfo returned rc=%d' % r.returncode
+        hw = bool(re.search(r'PHYSICAL_DEVICE_TYPE_(?:DISCRETE|INTEGRATED)_GPU', r.stdout))
+        return hw, pci_gpus, matched, ('allowed GPU(s) %s with Vulkan' % ','.join(matched) if hw else 'no hardware Vulkan device')
+    except (OSError, subprocess.SubprocessError):
+        return False, pci_gpus, matched, 'vulkaninfo failed'
+
+
+def probe_load1():
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_LOAD1') is not None:
+        return float(os.environ['LOCK_JOIN_FAKE_LOAD1'])
+    try:
+        return float(os.getloadavg()[0])
+    except OSError:
+        return 0.0
+
+
+def probe_disk_free_gb(path):
+    if _is_test_mode() and os.environ.get('LOCK_JOIN_FAKE_DISK_FREE_GB') is not None:
+        return float(os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'])
+    p = path
+    while p and not os.path.exists(p):
+        parent = os.path.dirname(p)
+        if parent == p:
+            break
+        p = parent
+    return shutil.disk_usage(p or '/').free / float(1024 ** 3)
+
+
+def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
+    """Run up to 3 fast deterministic CPU-only tests on an already-configured build tree via ctest
+    (without triggering a rebuild or touching GPU) to measure real wall-clock speed."""
+    sp = _load_proto()
+    st = _load_shared_test()
+    if not build_dir or not os.path.isdir(build_dir):
+        return {}
+    ct = subprocess.run(
+        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
+        capture_output=True, text=True, env=sp.clean_env(), timeout=60,
+    )
+    if ct.returncode != 0:
+        return {}
+    try:
+        show_only = json.loads(ct.stdout)
+    except ValueError:
+        return {}
+    props = st.props_of(show_only)
+    cpu_names = [n for n in sorted(props) if not _is_gpu_or_serial_test(n, props[n])]
+    chosen = [n for n in PREFERRED_PROBE_TESTS if n in cpu_names]
+    for n in cpu_names:
+        if len(chosen) >= 3:
+            break
+        if n not in chosen:
+            chosen.append(n)
+    if not chosen:
+        return {}
+    rx = '^(%s)$' % '|'.join(re.escape(n) for n in chosen)
+    bench_env = sp.clean_env(build_gpu_env_vars(allow_gpu))
+    xml_path = None
+    try:
+        fd, xml_path = tempfile.mkstemp(prefix='xspe-probe-', suffix='.xml')
+        os.close(fd)
+        subprocess.run(
+            ['ctest', '--test-dir', build_dir, '-R', rx, '-j', '1',
+             '--timeout', str(int(timeout_sec)), '--output-junit', xml_path],
+            capture_output=True, env=bench_env, timeout=timeout_sec * len(chosen) + 30,
+            preexec_fn=_child_preexec,
+        )
+        timings = {}
+        if os.path.isfile(xml_path) and os.path.getsize(xml_path) > 0:
+            for name, status, secs, _out in st.parse_junit(open(xml_path, 'rb').read()):
+                if status == 'pass' and secs > 0:
+                    timings[name] = round(float(secs), 3)
+        return timings
+    except (OSError, ET.ParseError, subprocess.SubprocessError):
+        return {}
+    finally:
+        if xml_path:
+            try:
+                os.unlink(xml_path)
+            except OSError:
+                pass
+
+
+def default_ram_thresholds(total_gb, swap_gb):
+    """Derive cautious RAM reserve & abort thresholds when not explicitly configured.
+    Machines with >=16 GB RAM or no swap get the strict 8.0 GB reserve / 4.0 GB abort defaults;
+    smaller machines with swap scale proportionally so the defaults never exceed total RAM."""
+    if total_gb >= 16.0 or swap_gb <= 0.0:
+        return DEFAULT_RAM_RESERVE_GB, DEFAULT_RAM_ABORT_GB
+    reserve = round(max(0.5, min(DEFAULT_RAM_RESERVE_GB, total_gb * 0.25)), 1)
+    abort = round(max(0.25, min(DEFAULT_RAM_ABORT_GB, reserve * 0.5)), 2)
+    return reserve, abort
+
+
+def collect_probe_profile(worker_id='worker', work_dir=None, disk_cap_gb=DEFAULT_DISK_CAP_GB,
+                          ram_reserve_gb=None, disk_floor_gb=DEFAULT_DISK_FLOOR_GB,
+                          allow_gpu=(), quiet_utc='none', pubkey='', src_dir=None, build_dir=None,
+                          no_bench=False, force_bench=False):
+    sp = _load_proto()
+    allowed_gpus = parse_allow_gpu_list(allow_gpu)
+    os_name, os_ver, arch = probe_os_and_arch()
+    ram = probe_ram()
+    def_reserve, def_abort = default_ram_thresholds(ram['total_gb'], ram['swap_gb'])
+    eff_reserve = float(ram_reserve_gb) if ram_reserve_gb is not None else def_reserve
+    isa = probe_isa_extensions()
+    cores, threads = probe_cores_and_threads()
+    disk_target = work_dir or build_dir or os.path.expanduser('~')
+    disk_free = probe_disk_free_gb(disk_target)
+    offered_disk = min(float(disk_cap_gb), max(0.0, disk_free - float(disk_floor_gb)))
+    vk_ok, pci_gpus, matched_gpus, vk_note = probe_vulkan(allow_gpu=allowed_gpus)
+    forbidden = sp.build_forbidden_literals(paths=(work_dir, src_dir, build_dir, HERE))
+    cpu = sp.sanitize_cpu_model(probe_cpu_model(), forbidden=forbidden)
+
+    load1 = probe_load1()
+    load_limit = threads / 2.0
+    probe_tests = {}
+    bench_note = ''
+    if not no_bench and build_dir:
+        if not force_bench and load1 > load_limit:
+            bench_note = 'skipped (load1=%.2f > %.2f = threads/2; pass --force-bench to override)' % (load1, load_limit)
+        else:
+            probe_tests = run_probe_benchmarks(src_dir, build_dir, allow_gpu=allowed_gpus)
+            if probe_tests:
+                bench_note = 'from %d test%s (load1=%.2f)' % (
+                    len(probe_tests), '' if len(probe_tests) == 1 else 's', load1,
+                )
+            else:
+                bench_note = 'from 0 tests'
+
+    return {
+        'worker': worker_id,
+        'pubkey': pubkey,
+        'os': os_name,
+        'os_ver': os_ver,
+        'arch': arch,
+        'cpu': cpu,
+        'isa': isa,
+        'cores': cores,
+        'threads': threads,
+        'load1': round(load1, 2),
+        'ram_gb': round(ram['total_gb'], 2),
+        'avail_ram_gb': round(ram['avail_gb'], 2),
+        'arc_reclaim_gb': round(ram['arc_reclaim_gb'], 2),
+        'swap_gb': round(ram['swap_gb'], 2),
+        'disk_free_gb': round(disk_free, 2),
+        'disk_gb': round(offered_disk, 2),
+        'gpus': pci_gpus,
+        'allowed_gpus': matched_gpus,
+        'vulkan': vk_ok,
+        'vulkan_note': vk_note,
+        'quiet_utc': quiet_utc,
+        'probe_tests': probe_tests,
+        'bench_note': bench_note,
+        'defaults': {
+            'ram_reserve_gb': eff_reserve,
+            'ram_abort_gb': def_abort,
+            'disk_cap_gb': float(disk_cap_gb),
+            'disk_floor_gb': float(disk_floor_gb),
+            'allow_gpu': allowed_gpus,
+            'quiet_utc': quiet_utc,
+        },
+    }
+
+
+# ---------------------------------------------------------------- RAM/lane planner, Peak RSS, Disk & Cache LRU
+
+def plan_ram_and_lanes(avail_gb, machine, has_kit, rss_history, cfg):
+    """Guarantees: avail_gb - task_budget_gb >= ram_reserve_gb (default 8.0 GB)."""
+    reserve = float(cfg['ram_reserve_gb'])
+    kit_default = float(cfg['kit_default_gb'])
+    lane_default = float(cfg['lane_default_gb'])
+    kit_map = cfg.get('kit_mem_gb') or {}
+    cfg_kit = float(kit_map.get(machine, 0.0)) if has_kit else 0.0
+
+    hist_key = '%s:%s' % (machine, 'kit' if has_kit else 'nokit')
+    observed_gb = float((rss_history.get(hist_key) or {}).get('peak_rss_gb', 0.0))
+    learned_gb = observed_gb * 1.15 if observed_gb > 0.0 else 0.0
+
+    base_gb = max(kit_default, cfg_kit, learned_gb) if has_kit else max(lane_default, learned_gb)
+    headroom = avail_gb - reserve
+    if headroom < base_gb:
+        return 0, base_gb, (
+            'insufficient RAM: %.2f GB available, need %.2f GB budget + %.2f GB reserve'
+            % (avail_gb, base_gb, reserve)
+        )
+
+    max_cpus = int(cfg.get('max_cpus') or 0) or (os.cpu_count() or 1)
+    extra = int(max(0.0, headroom - base_gb) // lane_default) if lane_default > 0 else 0
+    lanes = max(1, min(max_cpus, 1 + extra))
+    budget_gb = base_gb + (lanes - 1) * lane_default
+    while lanes > 1 and (avail_gb - budget_gb) < reserve:
+        lanes -= 1
+        budget_gb = base_gb + (lanes - 1) * lane_default
+    if (avail_gb - budget_gb) < reserve:
+        return 0, budget_gb, 'RAM reserve guard triggered'
+    return lanes, budget_gb, ''
+
+
+def record_peak_rss(state_dir, machine, has_kit, peak_rss_kb):
+    if peak_rss_kb <= 0:
+        return
+    path = os.path.join(state_dir, 'rss-history.json')
+    hist = read_json(path, {})
+    key = '%s:%s' % (machine, 'kit' if has_kit else 'nokit')
+    peak_gb = round(peak_rss_kb / (1024.0 * 1024.0), 3)
+    prev = hist.get(key) or {}
+    hist[key] = {
+        'peak_rss_gb': max(float(prev.get('peak_rss_gb', 0.0)), peak_gb),
+        'last_rss_gb': peak_gb,
+        'samples': int(prev.get('samples', 0)) + 1,
+        'updated_at': int(time.time()),
+    }
+    atomic_write_json(path, hist, mode=0o600)
+
+
+def measure_pgid_rss_kb(pgid):
+    sp = _load_proto()
+    try:
+        r = subprocess.run(['ps', '-ax', '-o', 'pgid=,rss='], capture_output=True, text=True,
+                           env=sp.clean_env(), timeout=5)
+        if r.returncode != 0:
+            return 0
+        total = 0
+        for line in r.stdout.splitlines():
+            parts = line.split()
+            if len(parts) == 2:
+                try:
+                    if int(parts[0]) == pgid:
+                        total += int(parts[1])
+                except ValueError:
+                    pass
+        return total
+    except (OSError, subprocess.SubprocessError):
+        return 0
+
+
+def dir_size_bytes(path):
+    total = 0
+    if not os.path.exists(path):
+        return 0
+    for root, _dirs, files in os.walk(path):
+        for fn in files:
+            p = os.path.join(root, fn)
+            try:
+                st = os.lstat(p)
+                if stat.S_ISREG(st.st_mode):
+                    total += st.st_size
+            except OSError:
+                pass
+    return total
+
+
+def _entry_lru_ts(path):
+    try:
+        st = os.lstat(path)
+        return min(st.st_atime, st.st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _evict_dir_lru(dir_path, cap_bytes):
+    evicted = []
+    if not os.path.isdir(dir_path) or dir_size_bytes(dir_path) <= cap_bytes:
+        return evicted
+    items = []
+    for root, _dirs, files in os.walk(dir_path):
+        for fn in files:
+            p = os.path.join(root, fn)
+            items.append((_entry_lru_ts(p), p))
+    items.sort(key=lambda x: x[0])
+    cur = dir_size_bytes(dir_path)
+    for _ts, p in items:
+        if cur <= cap_bytes:
+            break
+        try:
+            sz = os.lstat(p).st_size
+            os.unlink(p)
+            cur -= sz
+            evicted.append(p)
+        except OSError:
+            pass
+    return evicted
+
+
+def enforce_disk_budget(work_dir, cfg, active_build=None):
+    """Enforce per-cache sub-caps (search, ctil, ccache) AND overall work-dir cap + free disk floor."""
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    gb = 1024 ** 3
+    evicted = []
+
+    # Per-cache sub-caps first
+    sub_caps = (
+        ('xspe-search', float(cfg.get('search_cache_cap_gb', DEFAULT_SEARCH_CACHE_CAP_GB))),
+        ('xspe-ctil', float(cfg.get('ctil_cache_cap_gb', DEFAULT_CTIL_CACHE_CAP_GB))),
+        ('ccache', float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB))),
+    )
+    for sub, sub_gb in sub_caps:
+        if sub_gb > 0:
+            evicted += _evict_dir_lru(os.path.join(work_dir, 'caches', sub), int(sub_gb * gb))
+
+    cap_bytes = int(float(cfg['disk_cap_gb']) * gb)
+    floor_bytes = int(float(cfg['disk_floor_gb']) * gb)
+
+    def _free_b():
+        return int(probe_disk_free_gb(work_dir) * gb)
+
+    def _need():
+        return dir_size_bytes(work_dir) > cap_bytes or _free_b() < floor_bytes
+
+    if not _need():
+        return evicted
+
+    # 1. Old logs (keep newest 10)
+    logs_dir = os.path.join(work_dir, 'logs')
+    if os.path.isdir(logs_dir) and _need():
+        entries = sorted((os.path.join(logs_dir, n) for n in os.listdir(logs_dir)), key=_entry_lru_ts)
+        for p in entries[:-10]:
+            if not _need():
+                break
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.unlink(p)
+                evicted.append(p)
+            except OSError:
+                pass
+
+    # 2. Oldest cache files across all caches
+    if _need():
+        cfiles = []
+        for sub in ('xspe-ctil', 'xspe-search', 'ccache'):
+            cdir = os.path.join(work_dir, 'caches', sub)
+            if not os.path.isdir(cdir):
+                continue
+            for root, _dirs, files in os.walk(cdir):
+                for fn in files:
+                    p = os.path.join(root, fn)
+                    cfiles.append((_entry_lru_ts(p), p))
+        cfiles.sort(key=lambda x: x[0])
+        for _ts, p in cfiles:
+            if not _need():
+                break
+            try:
+                os.unlink(p)
+                evicted.append(p)
+            except OSError:
+                pass
+
+    # 3. Oldest inactive build dirs
+    builds_dir = os.path.join(work_dir, 'builds')
+    if os.path.isdir(builds_dir) and _need():
+        active_real = os.path.realpath(active_build) if active_build else None
+        bdirs = []
+        for n in os.listdir(builds_dir):
+            p = os.path.join(builds_dir, n)
+            if active_real and os.path.realpath(p) == active_real:
+                continue
+            bdirs.append((_entry_lru_ts(p), p))
+        bdirs.sort(key=lambda x: x[0])
+        for _ts, p in bdirs:
+            if not _need():
+                break
+            try:
+                if os.path.isdir(p) and not os.path.islink(p):
+                    shutil.rmtree(p)
+                else:
+                    os.unlink(p)
+                evicted.append(p)
+            except OSError:
+                pass
+
+    if dir_size_bytes(work_dir) > cap_bytes:
+        raise DeferTask('disk cap exceeded after LRU eviction (used %.2f GB > %.2f GB)' % (
+            dir_size_bytes(work_dir) / float(gb), cfg['disk_cap_gb']))
+    if _free_b() < floor_bytes:
+        raise DeferTask('disk floor unmet after LRU eviction (free %.2f GB < %.2f GB)' % (
+            _free_b() / float(gb), cfg['disk_floor_gb']))
+    return evicted
+
+
+# ---------------------------------------------------------------- Git official-branch reachability & dynamic machines
+
+def _git(args, cwd=None, timeout=300, work_dir=None):
+    sp = _load_proto()
+    extra = {}
+    if work_dir:
+        empty_home = os.path.join(work_dir, 'empty-home')
+        os.makedirs(empty_home, mode=0o700, exist_ok=True)
+        extra['HOME'] = empty_home
+    cmd = ['git'] + list(GIT_SAFE_CONFIG) + list(args)
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+                          env=sp.clean_env(extra), timeout=timeout)
+
+
+def ensure_official_sha_and_checkout(work_dir, git_url, sha):
+    """Fetch ONLY refs/heads/* from GIT_URL, verify SHA is reachable from an official branch via
+    merge-base --is-ancestor, and checkout detached worktree (no core.symlinks=false)."""
+    repo_git = os.path.join(work_dir, 'repo.git')
+    src_dir = os.path.join(work_dir, 'src')
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+
+    if not os.path.isdir(repo_git):
+        r = _git(['init', '--bare', repo_git], work_dir=work_dir)
+        if r.returncode != 0:
+            return None, None, 'git_init_failed'
+
+    rf = _git(
+        ['--git-dir', repo_git, 'fetch', '--prune', '--no-tags', '--',
+         git_url, '+refs/heads/*:refs/remotes/origin/*'],
+        timeout=600, work_dir=work_dir,
+    )
+    if rf.returncode != 0:
+        return None, None, 'git_fetch_failed'
+
+    rt = _git(['--git-dir', repo_git, 'cat-file', '-t', sha], work_dir=work_dir)
+    if rt.returncode != 0 or rt.stdout.strip() != 'commit':
+        return None, None, 'sha_not_in_official_branches'
+
+    rr = _git(
+        ['--git-dir', repo_git, 'for-each-ref', '--format=%(refname)',
+         '--contains', sha, 'refs/remotes/origin/'],
+        work_dir=work_dir,
+    )
+    if rr.returncode != 0:
+        return None, None, 'sha_reachability_check_failed'
+    refs = [l.strip() for l in rr.stdout.splitlines() if l.strip().startswith('refs/remotes/origin/')]
+    if not refs:
+        return None, None, 'sha_not_reachable_from_official_branch'
+
+    verified_ref = None
+    for ref in refs:
+        mb = _git(['--git-dir', repo_git, 'merge-base', '--is-ancestor', sha, ref], work_dir=work_dir)
+        if mb.returncode == 0:
+            verified_ref = ref
+            break
+    if not verified_ref:
+        return None, None, 'sha_not_ancestor_of_official_branch'
+
+    if os.path.isdir(src_dir) and os.path.exists(os.path.join(src_dir, '.git')):
+        rc = _git(['checkout', '--detach', '--force', sha], cwd=src_dir, work_dir=work_dir)
+        if rc.returncode == 0:
+            _git(['clean', '-fdx'], cwd=src_dir, work_dir=work_dir)
+            return src_dir, verified_ref, ''
+        shutil.rmtree(src_dir, ignore_errors=True)
+        _git(['--git-dir', repo_git, 'worktree', 'prune'], work_dir=work_dir)
+    elif os.path.exists(src_dir):
+        shutil.rmtree(src_dir, ignore_errors=True)
+
+    rw = _git(['--git-dir', repo_git, 'worktree', 'add', '--detach', '--force', src_dir, sha],
+              work_dir=work_dir)
+    if rw.returncode != 0:
+        return None, None, 'git_worktree_add_failed'
+    return src_dir, verified_ref, ''
+
+
+def discover_machines(src_dir):
+    sp = _load_proto()
+    found = set()
+    sys_dir = os.path.join(src_dir, 'src', 'sys')
+    if not os.path.isdir(sys_dir):
+        return found
+    for pat in (os.path.join(sys_dir, '*', 'machine.cmake'),
+                os.path.join(sys_dir, '*', '*', 'machine.cmake')):
+        for p in glob.glob(pat):
+            rel = os.path.relpath(os.path.dirname(p), sys_dir).replace(os.sep, '/')
+            if sp.MACHINE_RE.match(rel):
+                found.add(rel)
+    return found
+
+
+# ---------------------------------------------------------------- Monitored child execution
+
+def _child_preexec():
+    os.setsid()
+    try:
+        os.nice(20)
+    except OSError:
+        pass
+
+
+def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event, extra_env=None):
+    """Run ARGV in its own session at nice 20 with 4 GB emergency RAM watchdog, peak RSS tracking,
+    and SIGTERM/SIGKILL cleanup."""
+    sp = _load_proto()
+    ram_abort_gb = float(cfg['ram_abort_gb'])
+    tick_sec = 0.2 if _is_test_mode() else 5.0
+    active_file = os.path.join(state_dir, 'active.json')
+    os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
+
+    peak_rss_kb = 0
+    abort_reason = ''
+
+    with open(log_path, 'wb') as logf:
+        proc = subprocess.Popen(
+            argv, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, env=sp.clean_env(extra_env),
+            preexec_fn=_child_preexec,
+        )
+        pgid = proc.pid
+        atomic_write_json(active_file, {'pid': proc.pid, 'pgid': pgid, 'started': int(time.time())})
+
+        def _kill_group():
+            try:
+                os.killpg(pgid, signal.SIGTERM)
+            except OSError:
+                pass
+            end_grace = time.monotonic() + (1.0 if _is_test_mode() else 10.0)
+            while time.monotonic() < end_grace:
+                try:
+                    wp, ws, ru = os.wait4(proc.pid, os.WNOHANG)
+                    if wp == proc.pid:
+                        return ws, ru
+                except ChildProcessError:
+                    return 0, None
+                time.sleep(0.1)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                _wp, ws, ru = os.wait4(proc.pid, 0)
+                return ws, ru
+            except ChildProcessError:
+                return 0, None
+
+        wstatus = None
+        rusage = None
+        try:
+            while True:
+                try:
+                    wp, ws, ru = os.wait4(proc.pid, os.WNOHANG)
+                except ChildProcessError:
+                    wstatus, rusage = 0, None
+                    break
+                if wp == proc.pid:
+                    wstatus, rusage = ws, ru
+                    break
+
+                rss_now = measure_pgid_rss_kb(pgid)
+                if rss_now > peak_rss_kb:
+                    peak_rss_kb = rss_now
+
+                if stop_event[0]:
+                    abort_reason = 'stopped_now'
+                    wstatus, rusage = _kill_group()
+                    break
+                if time.monotonic() > deadline:
+                    abort_reason = 'task_timeout'
+                    wstatus, rusage = _kill_group()
+                    break
+                ram = probe_ram()
+                if ram['avail_gb'] < ram_abort_gb:
+                    abort_reason = 'aborted_low_ram'
+                    _log('emergency abort: available RAM %.2f GB < %.2f GB' % (ram['avail_gb'], ram_abort_gb))
+                    wstatus, rusage = _kill_group()
+                    break
+                time.sleep(tick_sec)
+        finally:
+            try:
+                os.unlink(active_file)
+            except OSError:
+                pass
+
+        rc = os.waitstatus_to_exitcode(wstatus) if wstatus is not None else -1
+        proc.returncode = rc
+        if rusage is not None:
+            ru_kb = int(rusage.ru_maxrss)
+            if sys.platform == 'darwin':
+                ru_kb = ru_kb // 1024
+            if ru_kb > peak_rss_kb:
+                peak_rss_kb = ru_kb
+        return rc, peak_rss_kb, abort_reason
+
+
+def _is_gpu_or_serial_test(name, prop):
+    if prop.get('RUN_SERIAL'):
+        return True
+    for lb in (prop.get('LABELS') or ()):
+        low = str(lb).lower()
+        for w in GPU_LABEL_WORDS:
+            if w == low or ('_' + w) in low or (w + '_') in low:
+                return True
+    if GPU_NAME_RE.search(name):
+        return True
+    return False
+
+
+def _sha256_files(paths):
+    h = hashlib.sha256()
+    for p in paths:
+        if p and os.path.isfile(p):
+            try:
+                with open(p, 'rb') as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        h.update(chunk)
+            except OSError:
+                pass
+    return h.hexdigest()
+
+
+def _first_error_line(log_path):
+    try:
+        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
+            lines = [l.strip() for l in f if l.strip()]
+        for l in reversed(lines[-40:]):
+            if any(w in l.lower() for w in ('error', 'fatal', 'failed', 'cmake error')):
+                return l
+        return lines[-1] if lines else ''
+    except OSError:
+        return ''
+
+
+# ---------------------------------------------------------------- Board HTTP client & randomized lease pinger
+
+def board_get_json(board_url, path):
+    url = board_url.rstrip('/') + path
+    req = urllib.request.Request(url, headers={'User-Agent': 'xspe-lock-join/1'}, method='GET')
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode('utf-8', errors='replace'))
+        except ValueError:
+            body = {'error': 'http_%d' % e.code}
+        return e.code, body
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 0, {'error': type(e).__name__}
+
+
+def board_post_signed(board_url, path, signed_text):
+    url = board_url.rstrip('/') + path
+    req = urllib.request.Request(
+        url,
+        data=signed_text.encode('utf-8'),
+        headers={'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 'xspe-lock-join/1'},
+        method='POST',
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return resp.status, json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode('utf-8', errors='replace'))
+        except ValueError:
+            body = {'error': 'http_%d' % e.code}
+        return e.code, body
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        return 0, {'error': type(e).__name__}
+
+
+class LeasePinger:
+    """Background thread sending signed randomized-interval PINGs with fresh nonces."""
+
+    def __init__(self, board_url, key_path, work_dir, lease_id, job_id, ping_min_s, ping_max_s):
+        self.board_url = board_url
+        self.key_path = key_path
+        self.work_dir = work_dir
+        self.lease_id = lease_id
+        self.job_id = job_id
+        self.ping_min_s = max(1, int(ping_min_s))
+        self.ping_max_s = max(self.ping_min_s, int(ping_max_s))
+        self.t0 = time.monotonic()
+        self._stop = threading.Event()
+        self._thread = None
+
+    def start(self):
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def stop(self):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def _run(self):
+        sp = _load_proto()
+        while not self._stop.is_set():
+            interval = random.randint(self.ping_min_s, self.ping_max_s)
+            if self._stop.wait(timeout=interval):
+                break
+            try:
+                ram = probe_ram()
+                free_d = probe_disk_free_gb(self.work_dir)
+                armored, _mid = sp.build_signed_ping(
+                    self.lease_id, self.job_id, time.monotonic() - self.t0,
+                    probe_load1(), ram['avail_gb'], free_d, interval, self.key_path,
+                )
+                code, resp = board_post_signed(self.board_url, '/api/v1/ping', armored)
+                if code != 200:
+                    _log('lease ping returned %d: %s' % (code, resp.get('error', '')))
+            except Exception as e:
+                _log('lease ping error: %s' % type(e).__name__)
+
+
+# ---------------------------------------------------------------- Quiet hours & capability matching
+
+def in_quiet_hours(quiet_utc, now=None):
+    if not quiet_utc or quiet_utc == 'none':
+        return False
+    m = re.match(r'^(\d\d):(\d\d)-(\d\d):(\d\d)$', quiet_utc)
+    if not m:
+        return False
+    start_m = int(m.group(1)) * 60 + int(m.group(2))
+    end_m = int(m.group(3)) * 60 + int(m.group(4))
+    gm = time.gmtime(now)
+    cur_m = gm.tm_hour * 60 + gm.tm_min
+    if start_m <= end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
+def worker_satisfies_requires(requires, profile, allow_gpu=False):
+    """Check whether this worker satisfies job's declarative `requires` tags."""
+    os_name = profile['os']
+    isa_set = set(profile.get('isa') or ())
+    has_vk = bool(profile.get('vulkan')) and bool(allow_gpu)
+    for tag in requires:
+        if tag in ('linux', 'freebsd', 'macos') and os_name != tag:
+            return False, 'requires os=%s' % tag
+        if tag == 'avx512' and 'avx512f' not in isa_set:
+            return False, 'requires avx512'
+        if tag == 'no-avx512' and 'avx512f' in isa_set:
+            return False, 'requires no-avx512'
+        if tag == 'avx2' and 'avx2' not in isa_set:
+            return False, 'requires avx2'
+        if tag == 'neon' and 'neon' not in isa_set:
+            return False, 'requires neon'
+        if tag in ('vulkan', 'gpu') and not has_vk:
+            return False, 'requires %s (GPU disabled or absent)' % tag
+        if tag == 'no-vulkan' and has_vk:
+            return False, 'requires no-vulkan'
+    return True, ''
+
+
+# ---------------------------------------------------------------- Job execution (reusing shared-test.py)
+
+def build_gpu_env_vars(allow_gpu):
+    """Build GPU restriction env vars for child processes:
+    - empty allow_gpu -> XSPE_CTIL_GPU_BACKENDS=none
+    - non-empty allow_gpu -> XSPE_CTIL_GPU_DEVICES=<csv> + MESA_VK_DEVICE_SELECT=<first>!"""
+    allowed = parse_allow_gpu_list(allow_gpu)
+    if not allowed:
+        return {'XSPE_CTIL_GPU_BACKENDS': 'none'}
+    return {
+        'XSPE_CTIL_GPU_DEVICES': ','.join(allowed),
+        'MESA_VK_DEVICE_SELECT': allowed[0] + '!',
+    }
+
+
+def build_cmake_configure_args(src_dir, build_dir, caches_dir, machine, mode, lanes, cfg):
+    """Build CMake configure argv identical to other FreeBSD hosts in shared-test.py,
+    forcing -DXSPE_CTIL_GPU_BACKENDS=none whenever allow_gpu is empty (default),
+    or pinning -DXSPE_CTIL_GPU_DEVICES=<csv> when allow_gpu is non-empty."""
+    st = _load_shared_test()
+    cmake_argv = ['cmake', '-S', src_dir, '-B', build_dir]
+    cmake_argv += st.cmake_args_for(machine)
+    cmake_argv += [
+        '-DXSPE_MODE=' + mode,
+        '-DXSPE_SEARCH_CACHE=' + os.path.join(caches_dir, 'xspe-search'),
+        '-DXSPE_CTIL_CACHE=' + os.path.join(caches_dir, 'xspe-ctil'),
+        '-DXSPE_DEPS_CACHE=' + os.path.join(caches_dir, 'xspe-deps'),
+        '-DCPM_SOURCE_CACHE=' + os.path.join(caches_dir, 'cpm'),
+        '-DXSPE_CTIL_WORKERS=' + str(lanes),
+    ]
+    cmake_argv += list(cfg.get('cmake_args') or ())
+    allowed = parse_allow_gpu_list(cfg.get('allow_gpu'))
+    if not allowed:
+        # CRITICAL FreeBSD/GPU safety: ctil defaults to XSPE_CTIL_GPU_BACKENDS=all and will
+        # touch host GPUs during searches unless forced to none!
+        cmake_argv.append('-DXSPE_CTIL_GPU_BACKENDS=none')
+    else:
+        cmake_argv.append('-DXSPE_CTIL_GPU_DEVICES=' + ','.join(allowed))
+    return cmake_argv
+
+
+def map_abort_status(abort_why):
+    """Map internal run_monitored_cmd abort reasons onto swarm_proto ALLOWED_RESULT_STATUSES.
+    Returns None for 'stopped_now' (caller must not post a result or poison seen-msgs.json)."""
+    if abort_why == 'stopped_now':
+        return None
+    if abort_why == 'task_timeout':
+        return 'timeout'
+    if abort_why == 'aborted_low_ram':
+        return 'aborted_low_ram'
+    return 'runner_failed'
+
+
+def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbidden,
+                dry_run=False, stop_event=None):
+    """Execute one locally-verified JOB using shared-test.py helpers.
+    Returns (result_dict, tests_map, fail_lines, refusal_reason_or_empty)."""
+    if stop_event is None:
+        stop_event = [False]
+    sp = _load_proto()
+    st = _load_shared_test()
+    t0 = time.monotonic()
+
+    ram = probe_ram()
+    rss_history = read_json(os.path.join(state_dir, 'rss-history.json'), {})
+    pre_lanes, _pre_b, pre_why = plan_ram_and_lanes(
+        ram['avail_gb'], job['machine'], has_kit=False, rss_history=rss_history, cfg=cfg)
+    if pre_lanes == 0:
+        raise DeferTask(pre_why)
+
+    build_dir = os.path.join(work_dir, 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+    enforce_disk_budget(work_dir, cfg, active_build=build_dir)
+
+    src_dir, branch_ref, git_err = ensure_official_sha_and_checkout(work_dir, cfg['git_url'], job['sha'])
+    if git_err:
+        return None, {}, [], git_err
+
+    valid_machines = discover_machines(src_dir)
+    if job['machine'] not in valid_machines:
+        return None, {}, [], 'unknown_machine_in_commit'
+
+    caches_dir = os.path.join(work_dir, 'caches')
+    for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache'):
+        os.makedirs(os.path.join(caches_dir, sub), mode=0o700, exist_ok=True)
+    os.makedirs(build_dir, mode=0o700, exist_ok=True)
+
+    cmake_argv = build_cmake_configure_args(
+        src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
+    )
+
+    ccache_env = {
+        'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
+        'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
+    }
+    ccache_env.update(build_gpu_env_vars(cfg.get('allow_gpu')))
+
+    deadline = t0 + float(cfg['task_timeout_sec'])
+    logs_dir = os.path.join(work_dir, 'logs')
+    os.makedirs(logs_dir, mode=0o700, exist_ok=True)
+    tag = 'j%d-%s-%d' % (job_id, job['sha'][:10], int(time.time()))
+    cfg_log = os.path.join(logs_dir, '%s-configure.log' % tag)
+    run_log = os.path.join(logs_dir, '%s-run.log' % tag)
+
+    if dry_run:
+        _log('dry-run: verified job #%d %s (branch %s), machine=%s mode=%s lanes<=%d avail_ram=%.2fGB' % (
+            job_id, job['sha'][:12], branch_ref, job['machine'], job['mode'], pre_lanes, ram['avail_gb']))
+        return {
+            'lease_id': lease_id or 'dryrun000', 'job_id': job_id, 'sha': job['sha'],
+            'status': 'pass', 'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
+            'elapsed_s': round(time.monotonic() - t0, 2), 'peak_rss_mb': 0,
+            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
+        }, {}, [], ''
+
+    rc, cfg_rss, abort_why = run_monitored_cmd(
+        cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=ccache_env,
+    )
+    peak_rss_kb = cfg_rss
+    if abort_why:
+        mapped = map_abort_status(abort_why)
+        if mapped is None:
+            return None, {}, [], '__stopped_now__'
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, [], ''
+    if rc != 0:
+        err = _first_error_line(cfg_log)
+        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+                {}, ['configure: ' + (err or 'exit %d' % rc)], '')
+
+    ct = subprocess.run(
+        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
+        capture_output=True, text=True, env=sp.clean_env(), timeout=120,
+    )
+    if ct.returncode != 0:
+        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+                {}, ['ctest: failed to list tests'], '')
+    try:
+        show_only = json.loads(ct.stdout)
+    except ValueError:
+        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+                {}, ['ctest: invalid JSON'], '')
+
+    props = st.props_of(show_only)
+    if job['tests_kind'] == 'regex':
+        rx = re.compile(job['tests'])
+        matched = [n for n in sorted(props) if rx.search(n)]
+    else:
+        matched = [n for n in job['tests'] if n in props]
+    if not matched:
+        return None, {}, [], 'no_matching_tests'
+
+    units = st.group_units(props, matched, gate=('xspe_ctest_scope',))
+
+    kits = set()
+    if os.path.isfile(os.path.join(build_dir, 'build.ninja')):
+        nq = subprocess.run(
+            ['ninja', '-C', build_dir, '-f', os.path.join(build_dir, 'build.ninja'), '-t', 'query', 'kit'],
+            capture_output=True, text=True, env=sp.clean_env(), timeout=60,
+        )
+        if nq.returncode == 0:
+            kits = st.kit_tests(show_only.get('tests', []), nq.stdout)
+
+    kit_mem_cfg = float((cfg.get('kit_mem_gb') or {}).get(job['machine'], cfg['kit_default_gb']))
+    for u in units:
+        if kits.intersection(u.names):
+            u.mem = kit_mem_cfg
+
+    allow_gpu = bool(parse_allow_gpu_list(cfg.get('allow_gpu'))) and bool(profile.get('vulkan'))
+    ram = probe_ram()
+    host_view = {
+        'name': cfg['worker_id'],
+        'gpu': allow_gpu,
+        'speed': 1.0,
+        'registered': set(props),
+        'mem': ram['avail_gb'],
+    }
+    allowed_units = []
+    for u in units:
+        if st.capable(u, host_view, int(cfg['timeout_sec'])):
+            continue
+        if not allow_gpu and any(_is_gpu_or_serial_test(n, props[n]) for n in u.names):
+            continue
+        allowed_units.append(u)
+
+    if not allowed_units:
+        return None, {}, [], 'all_tests_excluded_gpu_or_serial'
+
+    has_kit = any(u.mem > 0.0 for u in allowed_units)
+    ram = probe_ram()
+    lanes, _budget, ram_why = plan_ram_and_lanes(
+        ram['avail_gb'], job['machine'], has_kit=has_kit, rss_history=rss_history, cfg=cfg)
+    if lanes == 0:
+        raise DeferTask(ram_why)
+
+    allowed_names = []
+    seen_names = set()
+    for u in allowed_units:
+        for n in u.names:
+            if n not in seen_names:
+                seen_names.add(n)
+                allowed_names.append(n)
+
+    run_tests_py = os.path.join(src_dir, 'tools', 'ci', 'run-tests.py')
+    if not os.path.isfile(run_tests_py):
+        return None, {}, [], 'missing_run_tests_py'
+
+    junit_dir = os.path.join(build_dir, 'Testing', 'run-tests')
+    shutil.rmtree(junit_dir, ignore_errors=True)
+    rt_argv = [
+        sys.executable, run_tests_py,
+        '--build', build_dir,
+        '--timeout', str(int(cfg['timeout_sec'])),
+        '-j', str(lanes),
+    ] + allowed_names
+
+    rc, run_rss, abort_why = run_monitored_cmd(
+        rt_argv, src_dir, run_log, state_dir, cfg, deadline, stop_event, extra_env=ccache_env,
+    )
+    peak_rss_kb = max(peak_rss_kb, run_rss)
+    record_peak_rss(state_dir, job['machine'], has_kit, peak_rss_kb)
+
+    if abort_why:
+        mapped = map_abort_status(abort_why)
+        if mapped is None:
+            return None, {}, [], '__stopped_now__'
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, [], ''
+
+    got = {}
+    for jf in sorted(glob.glob(os.path.join(junit_dir, '*.xml'))):
+        try:
+            for name, status, secs, out in st.parse_junit(open(jf, 'rb').read()):
+                if name in got:
+                    status = st.worst(status, got[name][0])
+                got[name] = (status, secs, out)
+        except (OSError, ET.ParseError):
+            pass
+
+    if not got:
+        stt = 'pass' if rc == 0 else 'runner_failed'
+        errs = [] if rc == 0 else ['run-tests: ' + (_first_error_line(run_log) or ('exit %d' % rc))]
+        return _mk_result(job, lease_id, job_id, profile, stt, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, errs, ''
+
+    tests_map = {n: (v[0], v[1]) for n, v in got.items()}
+    fail_lines = []
+    for name in sorted(got):
+        stt, _secs, out = got[name]
+        if stt in ('fail', 'timeout', 'notrun'):
+            first = sp.sanitize_line(out, forbidden=forbidden, max_len=120)
+            fail_lines.append('%s (%s): %s' % (name, stt, first or stt))
+
+    any_fail = any(got[n][0] in ('fail', 'timeout', 'notrun') for n in got)
+    overall = 'fail' if (any_fail or rc != 0) else 'pass'
+
+    try:
+        enforce_disk_budget(work_dir, cfg, active_build=build_dir)
+    except DeferTask:
+        pass
+
+    return (_mk_result(job, lease_id, job_id, profile, overall, got, t0, peak_rss_kb, (cfg_log, run_log)),
+            tests_map, fail_lines, '')
+
+
+def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log_paths):
+    passed = sum(1 for v in got.values() if v[0] == 'pass')
+    failed = sum(1 for v in got.values() if v[0] in ('fail', 'timeout'))
+    skipped = sum(1 for v in got.values() if v[0] == 'skipped')
+    notrun = sum(1 for v in got.values() if v[0] == 'notrun')
+    return {
+        'lease_id': lease_id,
+        'job_id': job_id,
+        'sha': job['sha'],
+        'status': status,
+        'total': len(got),
+        'passed': passed,
+        'failed': failed,
+        'skipped': skipped,
+        'notrun': notrun,
+        'elapsed_s': round(time.monotonic() - t0, 2),
+        'peak_rss_mb': int(round(peak_rss_kb / 1024.0)),
+        'log_sha256': _sha256_files(log_paths),
+        'cpu': profile['cpu'],
+        'isa': profile['isa'],
+    }
+
+
+# ---------------------------------------------------------------- Subcommands (--probe, --setup, --stop, --sign-*)
+
+def cmd_probe(args):
+    sp = _load_proto()
+    pubkey = ''
+    key_path = args.key
+    if not key_path and args.state_dir:
+        cand = os.path.join(os.path.abspath(args.state_dir), 'worker_ed25519')
+        if os.path.isfile(cand):
+            key_path = cand
+    if key_path and os.path.isfile(key_path + '.pub'):
+        pubkey = sp.normalize_pubkey(open(key_path + '.pub', 'r', encoding='utf-8').read().strip())
+
+    prof = collect_probe_profile(
+        worker_id=args.worker_id or 'worker',
+        work_dir=args.work_dir,
+        disk_cap_gb=args.disk_cap_gb if args.disk_cap_gb is not None else DEFAULT_DISK_CAP_GB,
+        ram_reserve_gb=args.ram_reserve_gb,
+        disk_floor_gb=args.disk_floor_gb if args.disk_floor_gb is not None else DEFAULT_DISK_FLOOR_GB,
+        allow_gpu=args.allow_gpu or (),
+        quiet_utc=args.quiet_utc or 'none',
+        pubkey=pubkey,
+        src_dir=args.src,
+        build_dir=args.build,
+        no_bench=bool(args.no_bench),
+        force_bench=bool(args.force_bench),
+    )
+
+    if args.sign or args.register:
+        if not key_path:
+            raise Refused('--sign / --register requires --key PRIVKEY')
+        if not pubkey:
+            raise Refused('public key %s.pub not found' % key_path)
+        forbidden = sp.build_forbidden_literals(paths=(args.work_dir, args.src, args.build, HERE))
+        armored, _mid = sp.build_signed_join(prof, key_path, forbidden=forbidden)
+        if args.register:
+            if not args.board:
+                raise Refused('--register requires --board URL')
+            code, resp = board_post_signed(args.board, '/api/v1/join', armored)
+            print(json.dumps({'http': code, 'response': resp}, indent=2, sort_keys=True))
+            return 0 if code in (200, 201) else 1
+        sys.stdout.write(armored)
+        return 0
+
+    if args.json:
+        print(json.dumps(prof, indent=2, sort_keys=True))
+        return 0
+
+    print('Swarm worker probe (%s):' % prof['worker'])
+    print('  OS:          %s %s (%s)' % (prof['os'], prof['os_ver'], prof['arch']))
+    print('  CPU:         %s' % prof['cpu'])
+    print('  ISA:         %s' % (', '.join(prof['isa']) if prof['isa'] else 'none'))
+    print('  Cores:       %d physical / %d logical' % (prof['cores'], prof['threads']))
+    arc_note = ' (incl. %.2f GB ZFS ARC reclaimable)' % prof['arc_reclaim_gb'] if prof['arc_reclaim_gb'] > 0 else ''
+    print('  RAM:         %.2f GB total, %.2f GB available%s, %.2f GB swap' % (
+        prof['ram_gb'], prof['avail_ram_gb'], arc_note, prof['swap_gb']))
+    print('  Disk:        %.2f GB free, %.2f GB offered (cap %.1f GB, floor %.1f GB)' % (
+        prof['disk_free_gb'], prof['disk_gb'], prof['defaults']['disk_cap_gb'], prof['defaults']['disk_floor_gb']))
+    print('  GPUs (PCI):  %s' % (', '.join(prof['gpus']) if prof['gpus'] else 'none'))
+    print('  Vulkan/GPU:  %s (%s)' % ('yes' if prof['vulkan'] else 'no', prof['vulkan_note']))
+    print('  Quiet UTC:   %s' % prof['quiet_utc'])
+    ag = ','.join(prof['defaults']['allow_gpu']) if prof['defaults']['allow_gpu'] else 'none'
+    print('  Defaults:    ram_reserve=%.1f GB, disk_cap=%.1f GB, disk_floor=%.1f GB, allow_gpu=%s' % (
+        prof['defaults']['ram_reserve_gb'], prof['defaults']['disk_cap_gb'],
+        prof['defaults']['disk_floor_gb'], ag))
+    if prof['probe_tests']:
+        print('  Bench tests: %s (%s)' % (
+            ', '.join('%s=%.2fs' % (k, v) for k, v in sorted(prof['probe_tests'].items())),
+            prof['bench_note'] or ('from %d tests' % len(prof['probe_tests'])),
+        ))
+    elif prof.get('bench_note'):
+        print('  Bench tests: %s' % prof['bench_note'])
+    return 0
+
+
+def cmd_setup(args):
+    sp = _load_proto()
+    state_dir = os.path.abspath(args.state_dir)
+    work_dir = os.path.abspath(args.work_dir)
+    key_path = os.path.abspath(args.key or os.path.join(state_dir, 'worker_ed25519'))
+    pub_path = key_path + '.pub'
+
+    if os.path.exists(key_path) or os.path.exists(pub_path):
+        raise Refused('signing key already exists at %s (refusing to overwrite)' % key_path)
+
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.chmod(state_dir, 0o700)
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    os.chmod(work_dir, 0o700)
+    os.makedirs(os.path.dirname(key_path), mode=0o700, exist_ok=True)
+
+    wid = args.worker_id or 'worker'
+    r = subprocess.run(
+        ['ssh-keygen', '-t', 'ed25519', '-N', '', '-C', 'xspe-swarm-%s' % wid, '-f', key_path],
+        capture_output=True, text=True, env=sp.clean_env(), timeout=30,
+    )
+    if r.returncode != 0:
+        raise Refused('ssh-keygen failed: %s' % r.stderr.strip())
+    os.chmod(key_path, 0o600)
+    os.chmod(pub_path, 0o644)
+
+    pub = sp.normalize_pubkey(open(pub_path, 'r', encoding='utf-8').read().strip())
+    fp = sp.pubkey_fingerprint(pub)
+    print('Worker Ed25519 keypair generated:')
+    print('  private key (0600, stays local): %s' % key_path)
+    print('  fingerprint:                     %s' % fp)
+    print('  public key:                      %s' % pub)
+    print('')
+    print('Next steps:')
+    print('  1. Run `lock.py join --probe --register --board <URL> --key %s --worker-id %s` to submit a signed join.' % (key_path, wid))
+    print('  2. Put trusted job signers in read-only <config-dir>/allowed_signers (owned by root, mode 0644).')
+    print('  3. Ensure agent-tools directory and scripts are owned by root and read-only to the worker user.')
+    return 0
+
+
+def cmd_stop(args):
+    state_dir = os.path.abspath(args.state_dir)
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    stop_path = os.path.join(state_dir, 'stop')
+    with open(stop_path, 'w', encoding='utf-8') as f:
+        f.write('%d\n' % int(time.time()))
+    if not args.now:
+        print('lock.py join: graceful stop requested (%s)' % stop_path)
+        return 0
+
+    signalled = []
+    active = read_json(os.path.join(state_dir, 'active.json'), {})
+    active_pgid = active.get('pgid')
+    if isinstance(active_pgid, int) and active_pgid > 1:
+        try:
+            os.killpg(active_pgid, signal.SIGTERM)
+            signalled.append('child pgid %d' % active_pgid)
+        except OSError:
+            pass
+    pid_path = os.path.join(state_dir, 'worker.pid')
+    if os.path.isfile(pid_path):
+        try:
+            wpid = int(open(pid_path, 'r', encoding='utf-8').read().strip())
+            if wpid > 1:
+                try:
+                    wpgid = os.getpgid(wpid)
+                    if wpgid == wpid:
+                        os.killpg(wpgid, signal.SIGTERM)
+                    else:
+                        os.kill(wpid, signal.SIGTERM)
+                    signalled.append('worker pid %d' % wpid)
+                except OSError:
+                    pass
+        except (OSError, ValueError):
+            pass
+    print('lock.py join: immediate stop (%s)' % (', '.join(signalled) if signalled else 'sentinel written'))
+    return 0
+
+
+def cmd_sign_admin(args):
+    sp = _load_proto()
+    if not args.key:
+        raise Refused('--sign-admin requires --key OWNER_PRIVKEY')
+    if not args.action:
+        raise Refused('--sign-admin requires --action approve|revoke|canary')
+    pub = args.target_pubkey or ''
+    if not pub and args.target_pubkey_file:
+        pub = open(args.target_pubkey_file, 'r', encoding='utf-8').read().strip()
+    armored, _mid = sp.build_signed_admin(
+        args.action, args.key,
+        target_fp=args.target_fp or '',
+        target_pubkey=pub,
+        principal=args.principal or '',
+        owner=args.owner or '',
+        roles=args.roles or '',
+        job_id=args.job_id or 0,
+        expected=args.expected or '',
+        reason=args.reason or '',
+    )
+    if args.board:
+        code, resp = board_post_signed(args.board, '/api/v1/admin', armored)
+        print(json.dumps({'http': code, 'response': resp}, indent=2, sort_keys=True))
+        return 0 if code in (200, 201) else 1
+    sys.stdout.write(armored)
+    return 0
+
+
+def cmd_sign_job(args):
+    sp = _load_proto()
+    if not args.key:
+        raise Refused('--sign-job requires --key PRIVKEY')
+    tokens = list(args.job_cmd or ())
+    if tokens and tokens[0] == '--':
+        tokens = tokens[1:]
+    if len(tokens) != 5 or tokens[0] != 'run':
+        raise Refused('--sign-job expects: -- run <40-hex-sha> <machine> <hle|mle|lle> <regex_or_csv>')
+    _, sha, machine, mode, tests = tokens
+    armored, _mid = sp.build_signed_job(
+        sha, machine, mode, args.tests_kind, tests, args.key,
+        requires=args.requires or 'none', worker=args.worker or 'any', ttl_sec=args.ttl_sec,
+    )
+    if args.board:
+        code, resp = board_post_signed(args.board, '/api/v1/jobs', armored)
+        print(json.dumps({'http': code, 'response': resp}, indent=2, sort_keys=True))
+        return 0 if code in (200, 201) else 1
+    sys.stdout.write(armored)
+    return 0
+
+
+# ---------------------------------------------------------------- Config & main worker loop
+
+def load_config(args):
+    sp = _load_proto()
+    default_cfg_dir = '/usr/local/etc/xspe-join' if sys.platform.startswith('freebsd') else os.path.expanduser('~/.config/xspe-join')
+    config_dir = os.path.abspath(args.config_dir or default_cfg_dir)
+    config_path = os.path.abspath(args.config) if args.config else os.path.join(config_dir, 'config.json')
+
+    cfg = {
+        'board_url': '',
+        'repo': 'scarletnx/xspe',
+        'git_url': '',
+        'worker_id': 'worker',
+        'owner': '',
+        'work_dir': os.path.expanduser('~/.cache/xspe-join'),
+        'state_dir': os.path.expanduser('~/.local/state/xspe-join'),
+        'allowed_signers': os.path.join(config_dir, 'allowed_signers'),
+        'key': '',
+        'disk_cap_gb': DEFAULT_DISK_CAP_GB,
+        'disk_floor_gb': DEFAULT_DISK_FLOOR_GB,
+        'ccache_cap_gb': DEFAULT_CCACHE_CAP_GB,
+        'search_cache_cap_gb': DEFAULT_SEARCH_CACHE_CAP_GB,
+        'ctil_cache_cap_gb': DEFAULT_CTIL_CACHE_CAP_GB,
+        'ram_reserve_gb': None,
+        'ram_abort_gb': None,
+        'kit_default_gb': DEFAULT_KIT_GB,
+        'lane_default_gb': DEFAULT_LANE_GB,
+        'kit_mem_gb': {},
+        'max_cpus': 0,
+        'poll_sec': DEFAULT_POLL_SEC,
+        'timeout_sec': DEFAULT_TEST_TIMEOUT_SEC,
+        'task_timeout_sec': DEFAULT_TASK_TIMEOUT_SEC,
+        'allow_gpu': [],
+        'quiet_utc': 'none',
+        'cmake_args': [],
+    }
+
+    has_config = os.path.exists(config_path)
+    if args.config and not has_config:
+        raise Refused('config file not found: %s' % config_path)
+    if has_config:
+        try:
+            user_cfg = json.load(open(config_path, 'r', encoding='utf-8'))
+        except (OSError, ValueError) as e:
+            raise Refused('invalid config.json: %s' % e)
+        if not isinstance(user_cfg, dict):
+            raise Refused('config.json must be a JSON object')
+        unknown = sorted(set(user_cfg) - CONFIG_KEYS)
+        if unknown:
+            raise Refused('unknown config.json key(s): %s' % ', '.join(unknown))
+        cfg.update(user_cfg)
+
+    for k, v in (
+        ('board_url', args.board),
+        ('repo', args.repo),
+        ('git_url', args.git_url),
+        ('worker_id', args.worker_id),
+        ('owner', args.owner),
+        ('work_dir', args.work_dir),
+        ('state_dir', args.state_dir),
+        ('allowed_signers', args.allowed_signers),
+        ('key', args.key),
+        ('disk_cap_gb', args.disk_cap_gb),
+        ('disk_floor_gb', args.disk_floor_gb),
+        ('ram_reserve_gb', args.ram_reserve_gb),
+        ('ram_abort_gb', args.ram_abort_gb),
+        ('max_cpus', args.max_cpus),
+        ('poll_sec', args.poll_sec),
+        ('timeout_sec', args.timeout_sec),
+        ('task_timeout_sec', args.task_timeout_sec),
+        ('quiet_utc', args.quiet_utc),
+    ):
+        if v is not None:
+            cfg[k] = v
+    if args.allow_gpu is not None:
+        cfg['allow_gpu'] = parse_allow_gpu_list(args.allow_gpu)
+    else:
+        cfg['allow_gpu'] = parse_allow_gpu_list(cfg.get('allow_gpu'))
+
+    if not cfg['board_url']:
+        raise Refused('--board URL is required (or set "board_url" in config.json)')
+    if not cfg['git_url']:
+        cfg['git_url'] = 'https://github.com/%s.git' % cfg['repo']
+    if not sp.ID_RE.match(str(cfg['worker_id'])) or cfg['worker_id'] == 'any':
+        raise Refused('invalid worker_id: %s' % cfg['worker_id'])
+    if not sp.QUIET_UTC_RE.match(str(cfg['quiet_utc'])):
+        raise Refused('invalid quiet_utc: %s' % cfg['quiet_utc'])
+    if not isinstance(cfg['cmake_args'], list) or any(
+            not isinstance(x, str) or not x or '\x00' in x for x in cfg['cmake_args']):
+        raise Refused('config.json cmake_args must be a list of non-empty strings')
+
+    if cfg['ram_reserve_gb'] is None or cfg['ram_abort_gb'] is None:
+        ram0 = probe_ram()
+        def_res, def_ab = default_ram_thresholds(ram0['total_gb'], ram0['swap_gb'])
+        if cfg['ram_reserve_gb'] is None:
+            cfg['ram_reserve_gb'] = def_res
+        if cfg['ram_abort_gb'] is None:
+            cfg['ram_abort_gb'] = def_ab
+    cfg['work_dir'] = os.path.abspath(os.path.expanduser(str(cfg['work_dir'])))
+    cfg['state_dir'] = os.path.abspath(os.path.expanduser(str(cfg['state_dir'])))
+    cfg['allowed_signers'] = os.path.abspath(os.path.expanduser(str(cfg['allowed_signers'])))
+    if not cfg['key']:
+        cfg['key'] = os.path.join(cfg['state_dir'], 'worker_ed25519')
+    else:
+        cfg['key'] = os.path.abspath(os.path.expanduser(str(cfg['key'])))
+    return cfg, (config_path if has_config else None)
+
+
+def _prune_seen_msgs(seen_msgs, now):
+    return {k: v for k, v in seen_msgs.items() if int(v.get('exp', 0)) >= now}
+
+
+def run_worker(args):
+    sp = _load_proto()
+    check_not_root()
+    cfg, config_path = load_config(args)
+    check_trust_and_code_readonly(cfg['allowed_signers'], config_path=config_path)
+    if not args.dry_run or os.path.exists(cfg['key']):
+        sp.check_secret_file_0600(cfg['key'], 'signing key')
+
+    state_dir = cfg['state_dir']
+    work_dir = cfg['work_dir']
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+
+    lock_fd = acquire_worker_lock(state_dir)
+    pid_path = os.path.join(state_dir, 'worker.pid')
+    stop_path = os.path.join(state_dir, 'stop')
+    stop_event = [False]
+
+    def _on_sigterm(_signum, _frame):
+        stop_event[0] = True
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+    signal.signal(signal.SIGINT, _on_sigterm)
+    try:
+        os.nice(20)
+    except OSError:
+        pass
+
+    profile = collect_probe_profile(
+        worker_id=cfg['worker_id'], work_dir=work_dir,
+        disk_cap_gb=cfg['disk_cap_gb'], ram_reserve_gb=cfg['ram_reserve_gb'],
+        disk_floor_gb=cfg['disk_floor_gb'], allow_gpu=cfg['allow_gpu'],
+        quiet_utc=cfg['quiet_utc'], no_bench=True,
+    )
+    _log('started worker=%s os=%s/%s isa=%s cores=%d/%d ram=%.1f/%.1fGB gpus=%s allow_gpu=%s reserve=%.1fGB disk_cap=%.1fGB' % (
+        cfg['worker_id'], profile['os'], profile['arch'], ','.join(profile['isa']) or 'none',
+        profile['cores'], profile['threads'], profile['avail_ram_gb'], profile['ram_gb'],
+        ','.join(profile['gpus']) or 'none', ','.join(cfg['allow_gpu']) or 'none',
+        cfg['ram_reserve_gb'], cfg['disk_cap_gb'],
+    ))
+
+    forbidden = sp.build_forbidden_literals(
+        paths=(work_dir, state_dir, os.path.dirname(cfg['allowed_signers']), HERE),
+    )
+
+    try:
+        with open(pid_path, 'w', encoding='utf-8') as f:
+            f.write('%d\n' % os.getpid())
+        seen_path = os.path.join(state_dir, 'seen-msgs.json')
+        seen_msgs = _prune_seen_msgs(read_json(seen_path, {}), int(time.time()))
+        next_idle_ping = 0.0
+
+        while not stop_event[0]:
+            if os.path.exists(stop_path):
+                _log('stop sentinel present; exiting cleanly')
+                try:
+                    os.unlink(stop_path)
+                except OSError:
+                    pass
+                return 0
+
+            if not args.dry_run and time.monotonic() >= next_idle_ping:
+                interval = random.randint(
+                    1 if _is_test_mode() else sp.PING_MIN_SEC,
+                    2 if _is_test_mode() else sp.PING_MAX_SEC,
+                )
+                try:
+                    ram_now = probe_ram()
+                    idle_txt, _imid = sp.build_signed_ping(
+                        'none', 0, 0.0, probe_load1(), ram_now['avail_gb'],
+                        probe_disk_free_gb(work_dir), interval, cfg['key'],
+                    )
+                    board_post_signed(cfg['board_url'], '/api/v1/ping', idle_txt)
+                except Exception:
+                    pass
+                next_idle_ping = time.monotonic() + interval
+
+            if in_quiet_hours(cfg['quiet_utc']):
+                if args.once or args.dry_run:
+                    _log('in quiet hours (%s); skipping' % cfg['quiet_utc'])
+                    return 0
+                time.sleep(min(60, max(1, int(cfg['poll_sec']))))
+                continue
+
+            code, data = board_get_json(cfg['board_url'], '/api/v1/jobs?status=open')
+            did_task = False
+            now = int(time.time())
+            seen_msgs = _prune_seen_msgs(seen_msgs, now)
+
+            if code == 200 and isinstance(data.get('jobs'), list):
+                wcode, weights_data = board_get_json(cfg['board_url'], '/api/v1/weights')
+                my_speed = 1.0
+                if wcode == 200 and isinstance(weights_data, dict):
+                    my_speed = float((weights_data.get('speeds') or {}).get(cfg['worker_id'], 1.0) or 1.0)
+
+                for item in data['jobs']:
+                    if stop_event[0] or os.path.exists(stop_path):
+                        break
+                    job_id = int(item.get('job_id', 0))
+                    raw_signed = item.get('raw_signed') or ''
+
+                    # Re-verify original requester signature locally against RO allowed_signers!
+                    try:
+                        verified = sp.parse_and_verify(
+                            raw_signed, 'JOB',
+                            allowed_signers=cfg['allowed_signers'], job_mode='execute', now=now,
+                        )
+                    except sp.ProtoError as pe:
+                        _log('ignoring job #%d (%s)' % (job_id, pe.detail))
+                        continue
+
+                    msg_id = verified['msg_id']
+                    job = verified['parsed']
+                    if msg_id in seen_msgs:
+                        continue
+                    if job['worker'] != 'any' and job['worker'] != cfg['worker_id']:
+                        continue
+                    ok_req, req_why = worker_satisfies_requires(job['requires'], profile, allow_gpu=cfg['allow_gpu'])
+                    if not ok_req:
+                        continue
+
+                    # Respect 60 s requester-owner priority window client-side too
+                    prio_until = int(item.get('owner_priority_until', 0))
+                    req_owner = item.get('requester_owner') or ''
+                    if prio_until > now and cfg['owner'] and req_owner and cfg['owner'] != req_owner:
+                        continue
+
+                    ram = probe_ram()
+                    rss_hist = read_json(os.path.join(state_dir, 'rss-history.json'), {})
+                    lanes, _b, ram_why = plan_ram_and_lanes(
+                        ram['avail_gb'], job['machine'], has_kit=False, rss_history=rss_hist, cfg=cfg)
+                    if lanes == 0:
+                        _log('deferring job #%d: %s' % (job_id, ram_why))
+                        continue
+
+                    est_weight = float(item.get('est_weight_s', 30.0))
+                    est_s = max(1.0, est_weight / max(0.1, my_speed * max(1, lanes)))
+
+                    if args.dry_run:
+                        res, _tm, _fl, ref = execute_job(
+                            job, 'dryrun000', job_id, cfg, profile, state_dir, work_dir,
+                            forbidden, dry_run=True, stop_event=stop_event,
+                        )
+                        if ref:
+                            _log('dry-run refused job #%d: %s' % (job_id, ref))
+                            continue
+                        print(json.dumps(res, indent=2, sort_keys=True))
+                        return 0
+
+                    # Staggered claim backoff proportional to est_s + small jitter (skip in fast test mode)
+                    if not _is_test_mode():
+                        wait_s = min(15.0, est_s / 60.0) + random.uniform(0.1, 1.5)
+                        if wait_s > 0.05:
+                            time.sleep(wait_s)
+
+                    claim_txt, _cmid = sp.build_signed_claim(
+                        job_id, est_s, ram['avail_gb'], probe_disk_free_gb(work_dir), lanes, cfg['key'],
+                    )
+                    ccode, cresp = board_post_signed(cfg['board_url'], '/api/v1/claim', claim_txt)
+                    if ccode != 200:
+                        _log('claim job #%d declined (%d: %s)' % (job_id, ccode, cresp.get('error', '')))
+                        continue
+
+                    # Guard against board swapping job payload between GET /jobs and POST /claim
+                    if cresp.get('raw_signed') and cresp.get('raw_signed') != raw_signed:
+                        _log('refusing job #%d: board swapped raw_signed payload on claim' % job_id)
+                        continue
+
+                    lease_id = cresp['lease_id']
+                    ping_min_s = int(cresp.get('ping_min_s', sp.PING_MIN_SEC))
+                    ping_max_s = int(cresp.get('ping_max_s', sp.PING_MAX_SEC))
+                    if _is_test_mode():
+                        ping_min_s = min(ping_min_s, 1)
+                        ping_max_s = min(ping_max_s, 2)
+
+                    pinger = LeasePinger(
+                        cfg['board_url'], cfg['key'], work_dir, lease_id, job_id, ping_min_s, ping_max_s,
+                    )
+                    pinger.start()
+                    try:
+                        res_dict, tests_map, fail_lines, refusal = execute_job(
+                            job, lease_id, job_id, cfg, profile, state_dir, work_dir,
+                            forbidden, dry_run=False, stop_event=stop_event,
+                        )
+                    except DeferTask as de:
+                        _log('deferred job #%d after claim: %s' % (job_id, de))
+                        res_dict = {
+                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
+                            'status': 'aborted_low_ram', 'total': 0, 'passed': 0, 'failed': 0,
+                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
+                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
+                        }
+                        tests_map, fail_lines, refusal = {}, [str(de)], ''
+                    finally:
+                        pinger.stop()
+
+                    if refusal == '__stopped_now__':
+                        _log('job #%d interrupted by --stop --now; skipping result post and seen-msgs so it can requeue' % job_id)
+                        return 0
+
+                    if refusal:
+                        _log('refused job #%d: %s' % (job_id, refusal))
+                        res_dict = {
+                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
+                            'status': 'refused', 'total': 0, 'passed': 0, 'failed': 0,
+                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
+                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
+                        }
+                        tests_map, fail_lines = {}, [refusal]
+
+                    seen_msgs[msg_id] = {'exp': job['exp'], 'status': res_dict['status']}
+                    atomic_write_json(seen_path, seen_msgs)
+
+                    try:
+                        res_txt, _rmid = sp.build_signed_result(
+                            res_dict, tests_map, fail_lines, cfg['key'], forbidden=forbidden,
+                        )
+                        rcode, rresp = board_post_signed(cfg['board_url'], '/api/v1/results', res_txt)
+                        if rcode != 200:
+                            _log('result submit for job #%d returned %d: %s' % (job_id, rcode, rresp.get('error', '')))
+                    except sp.LeakDetected as le:
+                        _log('ABORTED result POST (leak guard): %s' % le.detail)
+
+                    did_task = True
+                    break
+
+            if args.once or args.dry_run:
+                return 0
+            if os.path.exists(stop_path):
+                try:
+                    os.unlink(stop_path)
+                except OSError:
+                    pass
+                return 0
+            if not did_task and not stop_event[0]:
+                end_t = time.monotonic() + max(1, int(cfg['poll_sec']))
+                while time.monotonic() < end_t and not stop_event[0]:
+                    if os.path.exists(stop_path):
+                        break
+                    time.sleep(min(0.5, max(0.05, end_t - time.monotonic())))
+    finally:
+        try:
+            os.unlink(pid_path)
+        except OSError:
+            pass
+        try:
+            os.close(lock_fd)
+        except OSError:
+            pass
+    return 0
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        prog='lock.py join',
+        description='Zero-trust pull-only swarm worker & hardware/speed prober.',
+    )
+    ap.add_argument('--probe', action='store_true', help='Auto-probe OS/CPU/ISA/RAM(ZFS ARC)/disk/GPU & optional speed tests')
+    ap.add_argument('--setup', action='store_true', help='Generate local Ed25519 worker keypair')
+    ap.add_argument('--stop', action='store_true', help='Signal running worker to stop gracefully after current task')
+    ap.add_argument('--now', action='store_true', help='With --stop: send SIGTERM immediately to worker and child group')
+    ap.add_argument('--once', action='store_true', help='Process at most one job and exit')
+    ap.add_argument('--dry-run', action='store_true', help='Verify queue & SHA reachability without claiming/executing')
+    ap.add_argument('--sign-job', action='store_true', help='Sign a JOB block (and optionally POST to --board)')
+    ap.add_argument('--sign-admin', action='store_true', help='Sign an ADMIN block (approve/revoke/canary)')
+
+    ap.add_argument('--json', action='store_true', help='With --probe: print JSON profile')
+    ap.add_argument('--sign', action='store_true', help='With --probe: print signed JOIN envelope')
+    ap.add_argument('--register', action='store_true', help='With --probe: POST signed JOIN to --board')
+    ap.add_argument('--no-bench', action='store_true', help='With --probe: skip benchmark tests (hardware probe only)')
+    ap.add_argument('--force-bench', action='store_true', help='With --probe: run speed tests even if load1 > threads/2')
+    ap.add_argument('--src', help='With --probe: xspe source tree for speed benchmark tests')
+    ap.add_argument('--build', help='With --probe: configured xspe build dir for speed benchmark tests')
+
+    ap.add_argument('--board', help='Swarm board base URL (e.g. http://127.0.0.1:8787)')
+    ap.add_argument('--config-dir', help='Read-only directory holding allowed_signers and optional config.json')
+    ap.add_argument('--config', help='Explicit path to read-only config.json')
+    ap.add_argument('--work-dir', help='Worker cache/checkout/build directory')
+    ap.add_argument('--state-dir', help='Worker private state directory')
+    ap.add_argument('--allowed-signers', help='Path to read-only OpenSSH allowed_signers file')
+    ap.add_argument('--key', help='Path to Ed25519 private key (mode 0600)')
+    ap.add_argument('--repo', help='GitHub OWNER/NAME (default: scarletnx/xspe)')
+    ap.add_argument('--git-url', help='Override git fetch URL')
+    ap.add_argument('--worker-id', help='Worker identity string (default: worker)')
+    ap.add_argument('--owner', help='Owner identity string (for 60s priority window awareness)')
+
+    ap.add_argument('--disk-cap-gb', type=float, help='Max disk usage under work-dir (default: 60)')
+    ap.add_argument('--disk-floor-gb', type=float, help='Minimum free disk GB required (default: 5)')
+    ap.add_argument('--ram-reserve-gb', type=float, help='RAM GB that must remain free after budget (default: 8)')
+    ap.add_argument('--ram-abort-gb', type=float, help='Emergency watchdog abort threshold in GB (default: 4)')
+    ap.add_argument('--max-cpus', type=int, help='Max parallel lanes (default: auto)')
+    ap.add_argument('--poll-sec', type=int, help='Poll interval in seconds (default: 15)')
+    ap.add_argument('--timeout-sec', type=int, help='Per-test timeout in seconds (default: 300)')
+    ap.add_argument('--task-timeout-sec', type=int, help='Whole-task wall timeout in seconds (default: 3600)')
+    ap.add_argument('--allow-gpu', help='Comma-separated PCI vendor:device IDs allowed for GPU/Vulkan (default: none)')
+    ap.add_argument('--quiet-utc', help='Quiet hours window in UTC: none or HH:MM-HH:MM')
+
+    # --sign-admin options
+    ap.add_argument('--action', choices=('approve', 'revoke', 'canary'), help='With --sign-admin: action')
+    ap.add_argument('--target-fp', help='With --sign-admin: target key SHA256 fingerprint')
+    ap.add_argument('--target-pubkey', help='With --sign-admin approve: target ssh-ed25519 pubkey string')
+    ap.add_argument('--target-pubkey-file', help='With --sign-admin approve: path to target .pub file')
+    ap.add_argument('--principal', help='With --sign-admin approve: principal/worker name')
+    ap.add_argument('--roles', help='With --sign-admin approve: ask, run, or ask,run')
+    ap.add_argument('--job-id', type=int, help='With --sign-admin canary: job_id')
+    ap.add_argument('--expected', help='With --sign-admin canary: test:pass|fail,...')
+    ap.add_argument('--reason', help='With --sign-admin: optional short reason')
+
+    # --sign-job options
+    ap.add_argument('--tests-kind', choices=('regex', 'names'), default='regex')
+    ap.add_argument('--requires', default='none', help='Comma-separated capability tags or none')
+    ap.add_argument('--worker', default='any', help='Target worker ID or any')
+    ap.add_argument('--ttl-sec', type=int, default=86400, help='Job expiry TTL in seconds (max 259200)')
+    ap.add_argument('job_cmd', nargs=argparse.REMAINDER, help='With --sign-job: -- run SHA MACHINE MODE TESTS')
+    return ap
+
+
+def main(argv=None):
+    if argv is None:
+        argv = sys.argv[1:]
+    sp = _load_proto()
+    try:
+        args = build_parser().parse_args(argv)
+        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin))
+        if modes > 1:
+            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin')
+        if args.probe:
+            return cmd_probe(args)
+        if args.setup:
+            args.state_dir = args.state_dir or os.path.expanduser('~/.local/state/xspe-join')
+            args.work_dir = args.work_dir or os.path.expanduser('~/.cache/xspe-join')
+            return cmd_setup(args)
+        if args.stop:
+            args.state_dir = args.state_dir or os.path.expanduser('~/.local/state/xspe-join')
+            return cmd_stop(args)
+        if args.sign_job:
+            return cmd_sign_job(args)
+        if args.sign_admin:
+            return cmd_sign_admin(args)
+        return run_worker(args)
+    except (Refused, sp.ProtoError) as e:
+        sys.stderr.write('lock.py join: %s\n' % e)
+        return 2
+    except KeyboardInterrupt:
+        return 130
+
+
+if __name__ == '__main__':
+    sys.exit(main())
