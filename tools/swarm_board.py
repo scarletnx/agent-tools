@@ -61,9 +61,10 @@ DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR = 20
 BAD_SIG_WINDOW_SEC = 3600
 
 INCONCLUSIVE_STATUSES = frozenset(('timeout', 'aborted_low_ram', 'refused'))
+TRANSIENT_VERIFY_ERROR_CODES = frozenset(('verify_timeout', 'verify_busy'))
 AUTH_ERROR_CODES = frozenset((
     'untrusted_signer', 'bad_signature_or_namespace', 'allowed_signers_missing',
-    'no_allowed_keys', 'verify_timeout', 'verify_busy',
+    'no_allowed_keys',
 ))
 HEADER_NAME_RE = re.compile(r'^[A-Za-z][A-Za-z0-9-]{0,63}$')
 
@@ -713,6 +714,9 @@ class SwarmBoard:
                 'delta_s': ce.delta_s,
             })
         except self.sp.ProtoError as pe:
+            if pe.code in TRANSIENT_VERIFY_ERROR_CODES:
+                # Transient verifier contention/timeout must NEVER penalize the IP's bad-sig quota
+                raise BoardError(503, pe.code, pe.detail)
             if pe.code in AUTH_ERROR_CODES:
                 self._record_bad_sig(client_ip, ts_now)
                 raise BoardError(403, pe.code, pe.detail)
@@ -2177,6 +2181,8 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
     ):
         self.board = board
         self.trust_proxy_header = trust_proxy_header
+        self._warned_untrusted_proxy = False
+        self._warn_lock = threading.Lock()
         self.max_workers = max(1, int(max_workers))
         self.socket_timeout = max(0.5, float(socket_timeout))
         proto_cap = int(getattr(board.sp, 'MAX_BODY_BYTES', MAX_HTTP_BODY_BYTES))
@@ -2256,6 +2262,19 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _client_ip(self):
         hdr_name = self.server.trust_proxy_header
+        hdr_low = hdr_name.lower() if hdr_name else ''
+        for fwd_hdr in ('X-Forwarded-For', 'Forwarded'):
+            if self.headers.get(fwd_hdr) and fwd_hdr.lower() != hdr_low:
+                if not getattr(self.server, '_warned_untrusted_proxy', True):
+                    lock = getattr(self.server, '_warn_lock', None)
+                    if lock is not None:
+                        with lock:
+                            if not self.server._warned_untrusted_proxy:
+                                self.server._warned_untrusted_proxy = True
+                                _log('WARNING: received %s header while --trust-proxy-header=%s; ignoring forwarding header and using peer IP' % (
+                                    fwd_hdr, hdr_name or 'none',
+                                ))
+                break
         if hdr_name:
             val = self.headers.get(hdr_name, '')
             if val:
@@ -2311,6 +2330,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
             raise BoardError(400, 'invalid_utf8', 'request body must be valid UTF-8')
 
     def do_GET(self):
+        self._client_ip()
         parsed_url = urllib.parse.urlsplit(self.path)
         path = parsed_url.path
         qs = urllib.parse.parse_qs(parsed_url.query, keep_blank_values=False)
@@ -2504,8 +2524,9 @@ def main(argv=None):
     if args.port_file:
         with open(args.port_file, 'w', encoding='utf-8') as pf:
             pf.write('%d\n' % actual_port)
-    _log('listening on http://%s:%d db=%s audit_rate=%.2f' % (
+    _log('listening on http://%s:%d db=%s audit_rate=%.2f trust_proxy_header=%s' % (
         actual_host, actual_port, os.path.basename(board.db_path), board.audit_rate,
+        trust_hdr or 'none (using peer IP)',
     ))
 
     shutting_down = [False]

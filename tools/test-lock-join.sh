@@ -1241,11 +1241,50 @@ try:
        c_cl1 == 200 and c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) >= 2,
        str(jfl_rec))
 
-    # Bad-signature per-IP rate limit -> 3rd bad sig gets 429!
+    # Bad-signature per-IP rate limit -> 3rd bad sig gets 429, while verify_busy / verify_timeout MUST NOT count!
+    sb_busy = sb_mod.SwarmBoard(dbC, owners_ro, max_bad_sigs_per_ip_hour=2)
+    orig_pv = sb_busy.sp.parse_and_verify
+    def _raise_busy(*a, **kw):
+        raise sb_busy.sp.ProtoError('verify_busy', 'busy')
+    sb_busy.sp.parse_and_verify = _raise_busy
+    busy_codes = []
+    for _ in range(4):
+        try:
+            sb_busy._verify_msg('x', 'JOB', pubkeys=[], client_ip='198.51.100.9')
+        except sb_mod.BoardError as be:
+            busy_codes.append((be.status, be.code))
+    sb_busy.sp.parse_and_verify = orig_pv
+    busy_cnt = sb_busy._count_rate('bad_sig_ip:198.51.100.9', 0)
+    sb_busy.close()
+    ok('board: verify_busy returns 503 and does NOT count against bad-sig rate limit',
+       all(s == 503 and c == 'verify_busy' for s, c in busy_codes) and busy_cnt == 0,
+       str((busy_codes, busy_cnt)))
+
+    # Untrusted X-Forwarded-For logs a one-time warning when --trust-proxy-header is unset
+    req_xff = urllib.request.Request(urlC + '/api/v1/health', headers={'X-Forwarded-For': '203.0.113.99'}, method='GET')
+    with urllib.request.urlopen(req_xff, timeout=10) as _:
+        pass
+    with urllib.request.urlopen(req_xff, timeout=10) as _:
+        pass
+    # Terminate board C and check its stderr for startup trust_proxy_header log + exactly 1 untrusted forwarding warning
+    pC.terminate()
+    try:
+        _, errC = pC.communicate(timeout=3)
+    except subprocess.TimeoutExpired:
+        pC.kill()
+        _, errC = pC.communicate()
+    procs.remove(pC)
+    ok('board: logs trust_proxy_header at startup & warns once on untrusted X-Forwarded-For',
+       'trust_proxy_header=none (using peer IP)' in errC
+       and errC.count('ignoring forwarding header') == 1, errC)
+
+    # Bad-signature per-IP rate limit -> 3rd bad sig gets 429! (on a fresh mini-board D)
+    pD, urlD, _dbD = start_board('D', ['--max-bad-sigs-per-ip-hour', '2'])
+    procs.append(pD)
     bad_job_signed, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^x$', k_w3)
-    c_b1, _ = req_json(urlC + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b2, _ = req_json(urlC + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b3, r_b3 = req_json(urlC + '/api/v1/jobs', 'POST', bad_job_signed)
+    c_b1, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
+    c_b2, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
+    c_b3, r_b3 = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
     ok('board: bad-signature per-IP rate limit returns 429 after cap',
        c_b1 in (401, 403) and c_b2 in (401, 403) and c_b3 == 429, str((c_b1, c_b2, c_b3, r_b3)))
 
