@@ -5,12 +5,14 @@ import contextlib
 import errno
 import os
 import re
+import shlex
 import stat
 import time
 from pathlib import Path
 
 WINDOWS = os.name == 'nt'
 BINARY = getattr(os, 'O_BINARY', 0)  # os.open's flag for a file whose newlines stay as they are
+PYTHON = 'python' if WINDOWS else 'python3'  # its name on the PATH
 NO_WINDOW = 0x08000000 if WINDOWS else 0  # CREATE_NO_WINDOW: a console program run from here opens none
 TRIES, WAIT = 50, 0.02  # replace's, and the seconds between them (lock's too)
 # the groups that are more than the user, the system and its administrators, as Windows' SDDL text names them
@@ -32,6 +34,11 @@ if WINDOWS:
     from ctypes import wintypes
 else:
     import fcntl
+
+
+def quoted(text):
+    """a path as a word of a command line that a session gives its shell"""
+    return f'"{text}"' if WINDOWS else shlex.quote(text)
 
 
 def lock(file, wait=True):

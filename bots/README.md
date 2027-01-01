@@ -605,6 +605,8 @@ Setting it up, after its application (below):
        install -m 600 asuto/asutowimsy.env.example ~/.config/asutowimsy/asutowimsy.env   # then fill it in
        python3 asuto/asutowimsy.py </dev/null
 
+   With people in `ASUTOWIMSY_USERS` (deprecated), the first start also sends the owner one DM that says so.
+
 3. Codex: this entry at the end of `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), with the path of your copy:
 
        [mcp_servers.asutowimsy-discord]
@@ -631,10 +633,11 @@ Setting it up, after its application (below):
      `discord_allowed`), and before a post or a reaction it stops at the question until you answer. To allow one tool
      alone, as Codex's "Always allow" does: `[mcp_servers.asutowimsy-discord.tools.discord_react]` with
      `approval_mode = "approve"`.
-4. A new session of Codex, and in it one call of any of the bot's tools ("call discord_allowed"): that tells the server
-   which session to wake. It remembers it: after `codex resume` nothing is needed. Keep the session open; a closed one
-   is not woken. On a system with no `/proc` (macOS), call one after each start, and give a `CODEX_HOME` that is not
-   the default in the entry, `env = { CODEX_HOME = "..." }`.
+4. **The first call, or nothing wakes it.** In a new session of Codex, type "call discord_allowed": any tool of the
+   bot's tells the server which session to wake. Until then a message reaches the bot and waits there, with no sign in
+   the session. Its stderr then says `wake: session ... is woken from now on`. It remembers it: after `codex resume`
+   nothing is needed. Keep the session open; a closed one is not woken. On a system with no `/proc` (macOS), call one
+   after each start, and give a `CODEX_HOME` that is not the default in the entry, `env = { CODEX_HOME = "..." }`.
 
 - **Systems.** Linux: all of the above. macOS: with the two differences of step 4, never run. Windows, natively, is the
   next section.
@@ -647,8 +650,9 @@ Setting it up, after its application (below):
 
 ### AsutoWimsy on Windows
 
-Natively, in PowerShell, with Python 3.12 or later. Written from Codex's source and tested on Linux alone so far: tell
-us what it does. Of these bots only AsutoWimsy and wimsylocal start there. What differs from the steps above:
+Natively, in PowerShell, with Python 3.12 or later. Written from Codex's source; its tests pass with Windows' Python
+under Wine, and nobody ran it on a real Windows yet: tell us what it does. Of these bots only AsutoWimsy and
+wimsylocal start there. What differs from the steps above:
 
 - **The env file** (step 2), in `C:\Users\<you>\.config\asutowimsy`. Windows has no modes: the server asks the file's
   access list instead, and refuses one that lets other users read it, with the `icacls` command that mends it.
@@ -662,8 +666,9 @@ us what it does. Of these bots only AsutoWimsy and wimsylocal start there. What 
   alone: `args = ['C:\path\to\agent-tools\bots\asuto\asutowimsy.py']`.
 - **Not as administrator**: Codex then runs without its background server, and the queue reaches no session.
 - **`codex`** is looked for in the PATH's folders, `codex.exe` or npm's `codex.cmd`, and never in the folder one is in.
-- **`CODEX_HOME`**, when it is not the default, goes in the entry, `env = { CODEX_HOME = 'D:\...' }`, as on macOS. A
-  session met before a restart is found again by Codex's own lock on it, so no call is needed after `codex resume`.
+- **The first call** (step 4) is needed here too: "call discord_allowed", once in a new session. After `codex resume` it
+  is not, as the server finds the session again by Codex's own lock on it.
+- **`CODEX_HOME`**, when it is not the default, goes in the entry, `env = { CODEX_HOME = 'D:\...' }`, as on macOS.
 - The tests: `python asuto\test_asutowimsy.py`.
 
 ## wimsylocal: two sessions on this machine
