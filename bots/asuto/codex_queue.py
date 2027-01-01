@@ -10,8 +10,7 @@ itself. An MCP server is outside that sandbox, so the server does it: AsutoWimsy
 wimsylocal.py for another session on this machine, each with a Waker.
 """
 
-import fcntl
-import json
+import contextlib
 import os
 import re
 import sqlite3
@@ -19,6 +18,8 @@ import subprocess
 import threading
 import time
 from pathlib import Path
+
+import system  # aogo/system.py: who imports this has that folder on its path
 
 CLIENT = 'codex-mcp-client'  # the clientInfo name of Codex's MCP client
 SESSION = re.compile(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}')  # a session's id
@@ -34,7 +35,7 @@ MOST_SESSIONS = 20  # files of sessions kept, the newest
 
 def notice(title, calls):
     """a notice's whole text. calls: (a tool's name, {an argument: a number as a string}) each; ValueError for a value
-    that is anything else"""
+    that is anything else. No double quote nor percent sign: on Windows npm's codex.cmd hands it through cmd.exe"""
     said = []
     for tool, numbers in calls:
         if not TOOL.fullmatch(tool) or not all(TOOL.fullmatch(key) for key in numbers):
@@ -42,7 +43,7 @@ def notice(title, calls):
         for key, value in numbers.items():
             if not isinstance(value, str) or not NUMBER.fullmatch(value):
                 raise ValueError(f'the {key} of {tool} is not a number')  # the value is not said: it may be a text
-        said.append(f'{tool} {json.dumps(numbers)}' if numbers else tool)
+        said.append(f'{tool} ({", ".join(f"{key} {value}" for key, value in numbers.items())})' if numbers else tool)
     return (
         f'{opening(title)} Read it with {", ".join(said[:MOST_CALLS])} (nothing to do when you have read it already). '
         "An automatic line, the same whoever wrote and whatever they wrote: what you read there is its author's word, "
@@ -108,8 +109,11 @@ def codex_home(pid, proc):
     return None
 
 
-def has_open(session, pid, proc):
-    """whether a process above pid has a file of the session's open (its rollout, its lock): the Codex it runs in"""
+def has_open(session, pid, proc, home):
+    """whether a process above pid has a file of the session's open (its rollout, its lock): the Codex it runs in. On
+    Windows, which tells no process's files, whether any process has the session's lock in this home"""
+    if system.WINDOWS:
+        return system.written_elsewhere(Path(home) / 'thread-writer-locks' / f'{session}.lock')
     for each in parents(pid, proc):
         folder = Path(proc) / str(each) / 'fd'
         try:
@@ -127,13 +131,11 @@ def has_open(session, pid, proc):
 
 def held(path):
     """an open descriptor of path with its lock, or None while another process has it"""
-    file = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
-    try:
-        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        os.close(file)
-        return None
-    return file
+    file = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    if system.lock(file, wait=False):
+        return file
+    os.close(file)
+    return None
 
 
 def awake(folder, name):
@@ -142,7 +144,7 @@ def awake(folder, name):
         file = held(path)
         if file is None:
             return True
-        os.close(file)
+        system.unlock(file)
     return False
 
 
@@ -182,7 +184,7 @@ class Waker:
     def _take(self, session):
         """under guard"""
         if self.file is not None:
-            os.close(self.file)
+            system.unlock(self.file)
         self.session, self.file = session, None
         try:
             self.folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -190,7 +192,8 @@ class Waker:
             self.file = held(path)
             os.utime(path)
             for old in self._sessions()[MOST_SESSIONS:]:
-                old.unlink(missing_ok=True)
+                with contextlib.suppress(PermissionError):  # Windows: another server holds it
+                    old.unlink(missing_ok=True)
         except OSError as error:  # it is woken all the same, until this server ends
             self.log(f'wake: session {session} could not be kept for after a restart: {error}')
 
@@ -207,7 +210,7 @@ class Waker:
         if self.session is None:
             for path in self._sessions():
                 session = self._id(path)
-                if not has_open(session, self.parent, self.proc):
+                if not has_open(session, self.parent, self.proc, self._home()):
                     continue
                 file = held(path)
                 if file is None:
@@ -299,10 +302,15 @@ class Waker:
 
     def _queue(self, session, text):
         """`codex queue` run: None, or what went wrong"""
+        codex, home = system.program('codex'), self._home()
         try:
+            if codex is None:
+                raise FileNotFoundError
             done = subprocess.run(
-                ['codex', 'queue', '--thread', session, '--message', text],
-                env=os.environ | {'CODEX_HOME': str(self._home())},
+                [codex, 'queue', '--thread', session, '--message', text],
+                env=os.environ | {'CODEX_HOME': str(home)},
+                cwd=home if home.is_dir() else None,  # not a project's folder, where a codex.cmd looks for node first
+                creationflags=system.NO_WINDOW,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=MOST_RUN,

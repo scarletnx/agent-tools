@@ -172,7 +172,6 @@ import argparse
 import base64
 import contextlib
 import datetime
-import fcntl
 import hashlib
 import hmac
 import json
@@ -199,6 +198,7 @@ import uuid
 from pathlib import Path
 from typing import NamedTuple
 
+import system
 from unicode_emoji import is_one_emoji
 
 VERSION = '1.5.0'
@@ -1038,16 +1038,15 @@ def read_settings(path, identity=AOGO):
     title, keys = identity.title, identity.keys
     token_key, channels_key, roles_key = identity.key('TOKEN'), identity.key('CHANNELS'), identity.key('ROLES')
     try:
-        mode = stat.S_IMODE(os.stat(path).st_mode)
-        text = Path(path).read_text(encoding='utf-8')
+        others = system.open_to(path, 0o7177)
+        text = Path(path).read_text(encoding='utf-8-sig')  # -sig: an editor of Windows may put its mark first
     except OSError as error:
         raise Refused(f'{path} cannot be read ({error.strerror or error}): {title} reads its settings there') from None
     except UnicodeDecodeError as error:
         raise Refused(f'{path} is not UTF-8 text (byte {error.start})') from None
-    if mode & 0o7177:
+    if others:
         raise Refused(
-            f"{path} has mode {mode:03o}: other users could read the bot's token; it must be 600 or stricter "
-            f'(chmod 600 {path})'
+            f"{path} has {others[0]}: other users could read the bot's token; it must be its user's alone ({others[1]})"
         )
     values, lines = {}, {}
     for number, line in enumerate(text.splitlines(), 1):
@@ -1178,16 +1177,16 @@ def read_bridge(path, identity, values):
     if not os.path.isabs(file):
         raise Refused(f'{path}: {secret_key} is {shown(file)}, not the absolute path of a file')
     try:
-        mode = stat.S_IMODE(os.stat(file).st_mode)
+        others = system.open_to(file, 0o077)
         secret = Path(file).read_text(encoding='utf-8').strip()
     except OSError as error:
         raise Refused(f'{path}: {secret_key}, {file}, cannot be read: {error.strerror or error}') from None
     except UnicodeDecodeError as error:
         raise Refused(f'{path}: {secret_key}, {file}, is not UTF-8 text (byte {error.start})') from None
-    if mode & 0o077:
+    if others:
         raise Refused(
-            f'{path}: {secret_key}, {file}, has mode {mode:03o}: other users could read the secret; it must be 600 or '
-            f'stricter (chmod 600 {file})'
+            f"{path}: {secret_key}, {file}, has {others[0]}: other users could read the secret; it must be its user's "
+            f'alone ({others[1]})'
         )
     if len(secret) < 32:
         raise Refused(f'{path}: {secret_key}, {file}, holds {len(secret)} letters: the secret has 32 or more')
@@ -2416,10 +2415,10 @@ class Store:
         private_folder(self.folder)
         lock = os.open(self.folder / STATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+            system.lock(lock)
             yield
         finally:
-            os.close(lock)
+            system.unlock(lock)
 
     def path(self, kind):
         return self.folder / f'{kind}.json'
@@ -2453,7 +2452,7 @@ class Store:
         try:
             with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as out:
                 json.dump({kind: items}, out)
-            os.replace(part, self.path(kind))
+            system.replace(part, self.path(kind))
         except OSError:
             part.unlink(missing_ok=True)
             raise
@@ -3323,7 +3322,7 @@ class Wimsy:
         try:
             with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w', encoding='utf-8') as out:
                 out.write(said)
-            os.replace(part, path)
+            system.replace(part, path)
         except OSError:
             part.unlink(missing_ok=True)
             raise
@@ -5206,7 +5205,7 @@ class Wimsy:
                 try:
                     with open(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'wb') as out:
                         written = self.discord.download_to(item['url'], out, most)
-                    os.replace(part, path)
+                    system.replace(part, path)
                 except DiscordError as error:
                     part.unlink(missing_ok=True)
                     entry['error'] = str(error)
@@ -8852,6 +8851,8 @@ def main(argv=None, identity=AOGO):
     """the server of identity: AogoWimsy run as aogowimsy.py, XujiWimsy as xuji/xujiwimsy.py"""
     global NAME
     NAME = identity.server
+    if system.WINDOWS and not identity.queue:  # a listener's Unix socket, and the client found in /proc
+        sys.exit(f'{identity.server}: {identity.title} does not run on Windows yet, only AsutoWimsy, for Codex, does')
     parser = argparse.ArgumentParser(
         prog=f'{identity.server}.py',
         description=f'{identity.title}: an MCP server (stdio) for Discord, every post approved first',

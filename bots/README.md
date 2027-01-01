@@ -10,6 +10,7 @@
 * [XujiWimsy](#xujiwimsy)
 * [GenaWimsy](#genawimsy)
 * [AsutoWimsy](#asutowimsy)
+  * [AsutoWimsy on Windows](#asutowimsy-on-windows)
 * [wimsylocal: two sessions on this machine](#wimsylocal-two-sessions-on-this-machine)
 * [Tests](#tests)
 * [The Discord applications](#the-discord-applications)
@@ -586,7 +587,7 @@ Codex takes no push from an MCP server, but each of its sessions has a queue. So
   the session reads is one notice.
 - **The notice never holds what was written, nor who wrote it.** Codex reads its queue as its user's own words, so a
   stranger's text there would be an order of yours. It is fixed words, a tool's name and ids of digits:
-  `AsutoWimsy: something new waits for you. Read it with discord_read {"channel": "...", "after": "..."} ...`. The
+  `AsutoWimsy: something new waits for you. Read it with discord_read (channel ..., after ...) ...`. The
   session reads the message with that tool, as data, with its author and how much they are trusted.
 - **What makes a notice**: a message that reaches the session, its owner's answer to a draft, and a person's reaction
   that answers (agreed, done, no, unclear). The other events (another reaction, a mode change) come with the next tool
@@ -635,14 +636,35 @@ Setting it up, after its application (below):
    is not woken. On a system with no `/proc` (macOS), call one after each start, and give a `CODEX_HOME` that is not
    the default in the entry, `env = { CODEX_HOME = "..." }`.
 
-- **Systems.** Linux: all of the above. macOS: with the two differences of step 4, never run. Windows, natively: not yet,
-  the server stops at its start (`fcntl`, file modes); a follow-up brings it.
+- **Systems.** Linux: all of the above. macOS: with the two differences of step 4, never run. Windows, natively, is the
+  next section.
 - **Another bot's env file**: `--env FILE --prefix XUJIWIMSY` reads the keys `XUJIWIMSY_...` and answers `/xuji`, to run
   Codex on a bot that exists. Never while that bot's own program runs: both would answer.
 - **Not the local `asutowimsy`.** A wimsylocal pair may have that name (below, `--server asutowimsy`): it is a channel
   between two sessions on one machine, with no Discord, in `~/.local/state/asutowimsy/`. The Discord one is
   `asutowimsy-discord` in Codex's config and in its state folder, so both run side by side.
 - AogoWimsy refuses Codex, naming AsutoWimsy; AsutoWimsy refuses Claude Code, naming AogoWimsy.
+
+### AsutoWimsy on Windows
+
+Natively, in PowerShell, with Python 3.12 or later. Written from Codex's source and tested on Linux alone so far: tell
+us what it does. Of these bots only AsutoWimsy and wimsylocal start there. What differs from the steps above:
+
+- **The env file** (step 2), in `C:\Users\<you>\.config\asutowimsy`. Windows has no modes: the server asks the file's
+  access list instead, and refuses one that lets other users read it, with the `icacls` command that mends it.
+
+      New-Item -ItemType Directory -Force "$HOME\.config\asutowimsy"
+      Copy-Item asuto\asutowimsy.env.example "$HOME\.config\asutowimsy\asutowimsy.env"   # then fill it in
+      $null | python asuto\asutowimsy.py                                                   # `up`, or what is wrong
+
+- **Codex's entry** (step 3), in `C:\Users\<you>\.codex\config.toml`: the same six lines with
+  `command = "python"`, or the whole path of `python.exe`, and the path in single quotes, where TOML leaves a backslash
+  alone: `args = ['C:\path\to\agent-tools\bots\asuto\asutowimsy.py']`.
+- **Not as administrator**: Codex then runs without its background server, and the queue reaches no session.
+- **`codex`** is looked for in the PATH's folders, `codex.exe` or npm's `codex.cmd`, and never in the folder one is in.
+- **`CODEX_HOME`**, when it is not the default, goes in the entry, `env = { CODEX_HOME = 'D:\...' }`, as on macOS. A
+  session met before a restart is found again by Codex's own lock on it, so no call is needed after `codex resume`.
+- The tests: `python asuto\test_asutowimsy.py`.
 
 ## wimsylocal: two sessions on this machine
 
