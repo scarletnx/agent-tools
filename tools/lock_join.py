@@ -1559,6 +1559,44 @@ def map_abort_status(abort_why):
     return 'runner_failed'
 
 
+def sandbox_home_env(sandbox_home):
+    """Ensure an isolated empty sandbox HOME + XDG_* tree exists and return its env mapping."""
+    xdg_cache = os.path.join(sandbox_home, '.cache')
+    xdg_data = os.path.join(sandbox_home, '.local', 'share')
+    xdg_config = os.path.join(sandbox_home, '.config')
+    xdg_state = os.path.join(sandbox_home, '.local', 'state')
+    for d in (sandbox_home, xdg_cache, xdg_data, xdg_config, xdg_state):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    return {
+        'HOME': sandbox_home,
+        'XDG_CACHE_HOME': xdg_cache,
+        'XDG_DATA_HOME': xdg_data,
+        'XDG_CONFIG_HOME': xdg_config,
+        'XDG_STATE_HOME': xdg_state,
+    }
+
+
+def wrap_with_run_as(cmd, run_as, sandbox_home, job_env, host_env=None):
+    """Wrap cmd with optional run_as prefix while isolating the inner job from caller HOME/XDG.
+    - Without run_as: returns (list(cmd), dict(job_env)) where job_env already points HOME/XDG_* at sandbox_home.
+    - With run_as: the outer wrapper (e.g. lock.sh) receives caller's HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME,
+      while the inner job command is immediately re-sandboxed via `env -u ... HOME=<sandbox_home> XDG_*=...`
+      so cmake/ninja/ctest/ctil NEVER see the owner's real HOME or caches."""
+    if not run_as:
+        return list(cmd), dict(job_env)
+    src_env = os.environ if host_env is None else host_env
+    wrapper_env = dict(job_env)
+    for rk in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER'):
+        if rk in src_env:
+            wrapper_env[rk] = src_env[rk]
+    sb = sandbox_home_env(sandbox_home)
+    env_bin = shutil.which('env') or '/usr/bin/env'
+    inner_reset = [env_bin, '-u', 'CLAUDE_LOCK_DIR', '-u', 'USER']
+    for k in sorted(sb):
+        inner_reset.append('%s=%s' % (k, sb[k]))
+    return list(run_as) + inner_reset + list(cmd), wrapper_env
+
+
 def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbidden,
                 dry_run=False, stop_event=None):
     """Execute one locally-verified JOB using shared-test.py helpers.
@@ -1592,20 +1630,19 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         os.makedirs(os.path.join(caches_dir, sub), mode=0o700, exist_ok=True)
     os.makedirs(build_dir, mode=0o700, exist_ok=True)
 
-    cmake_argv = list(cfg.get('run_as') or ()) + build_cmake_configure_args(
-        src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
-    )
-
-    ccache_env = {
+    sandbox_home = os.path.join(work_dir, 'sandbox-home')
+    shutil.rmtree(sandbox_home, ignore_errors=True)
+    job_env = sandbox_home_env(sandbox_home)
+    job_env.update({
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
-    }
-    if cfg.get('run_as'):
-        # Resource wrappers like lock.sh (set -u) need HOME / CLAUDE_LOCK_DIR / XDG_STATE_HOME
-        for rk in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER'):
-            if rk in os.environ:
-                ccache_env[rk] = os.environ[rk]
-    ccache_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
+    })
+    job_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
+
+    raw_cmake_argv = build_cmake_configure_args(
+        src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
+    )
+    cmake_argv, cmake_env = wrap_with_run_as(raw_cmake_argv, cfg.get('run_as'), sandbox_home, job_env)
 
     deadline = t0 + float(cfg['task_timeout_sec'])
     logs_dir = os.path.join(work_dir, 'logs')
@@ -1625,7 +1662,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         }, {}, {}, [], ''
 
     rc, cfg_rss, abort_why = run_monitored_cmd(
-        cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=ccache_env,
+        cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=cmake_env,
     )
     peak_rss_kb = cfg_rss
     if abort_why:
@@ -1640,7 +1677,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
 
     ct = subprocess.run(
         ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=sp.clean_env(ccache_env), timeout=120,
+        capture_output=True, text=True, env=sp.clean_env(job_env), timeout=120,
     )
     if ct.returncode != 0:
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
@@ -1674,7 +1711,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if units and os.path.isfile(os.path.join(build_dir, 'build.ninja')):
         nq = subprocess.run(
             ['ninja', '-C', build_dir, '-f', os.path.join(build_dir, 'build.ninja'), '-t', 'query', 'kit'],
-            capture_output=True, text=True, env=sp.clean_env(ccache_env), timeout=60,
+            capture_output=True, text=True, env=sp.clean_env(job_env), timeout=60,
         )
         if nq.returncode == 0:
             kits = st.kit_tests(show_only.get('tests', []), nq.stdout)
@@ -1740,15 +1777,16 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
 
     junit_dir = os.path.join(build_dir, 'Testing', 'run-tests')
     shutil.rmtree(junit_dir, ignore_errors=True)
-    rt_argv = list(cfg.get('run_as') or ()) + [
+    raw_rt_argv = [
         sys.executable, run_tests_py,
         '--build', build_dir,
         '--timeout', str(int(cfg['timeout_sec'])),
         '-j', str(lanes),
     ] + allowed_names
+    rt_argv, rt_env = wrap_with_run_as(raw_rt_argv, cfg.get('run_as'), sandbox_home, job_env)
 
     rc, run_rss, abort_why = run_monitored_cmd(
-        rt_argv, src_dir, run_log, state_dir, cfg, deadline, stop_event, extra_env=ccache_env,
+        rt_argv, src_dir, run_log, state_dir, cfg, deadline, stop_event, extra_env=rt_env,
     )
     peak_rss_kb = max(peak_rss_kb, run_rss)
     record_peak_rss(state_dir, job['machine'], has_kit, peak_rss_kb)
