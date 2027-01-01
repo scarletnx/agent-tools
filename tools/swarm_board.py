@@ -157,9 +157,9 @@ def check_owners_signers_readonly(path, allow_writable=False, euid=None, skip_ow
     Test hooks (NEVER enabled by default):
       - `allow_writable=True` (`--allow-writable-for-test`): skips file/ancestor permission & owner checks.
       - `euid=<int>`: injectable effective UID for unit tests.
-      - `skip_owner_check=True` or env `SWARM_BOARD_SKIP_OWNER_CHECK=1`: keeps file-level read-only
+      - `skip_owner_check=True` (`--skip-owner-check-for-test`): keeps file-level read-only
         check on `owners_signers` while skipping the owner/ancestor walk up to `/` (for non-root
-        temp-directory integration tests).
+        temp-directory integration tests; logs a warning).
     """
     sp = _load_proto()
     if not os.path.isfile(path):
@@ -174,8 +174,9 @@ def check_owners_signers_readonly(path, allow_writable=False, euid=None, skip_ow
         live_euid = os.geteuid() if hasattr(os, 'geteuid') else -1
         eff_uid = live_euid if euid is None else int(euid)
         use_os_access = (euid is None)
-        if skip_owner_check is None:
-            skip_owner_check = (os.environ.get('SWARM_BOARD_SKIP_OWNER_CHECK') == '1')
+        skip_owner_check = bool(skip_owner_check)
+        if skip_owner_check:
+            _log('WARNING: --skip-owner-check-for-test active; ancestor-owner walk disabled (tests only)')
 
         st = os.stat(real)
         if (st.st_mode & 0o022) != 0:
@@ -318,26 +319,31 @@ def _compare_results(r1, r2):
         else:
             inconclusive_tests.append(name)
 
+    hard_fail = ('build_failed', 'configure_failed', 'runner_failed')
     if shared_tests:
         agree = (len(mismatched_tests) == 0)
-    elif t1 or t2:
-        # Both sides reported per-test entries, but zero tests overlapped as executed on both sides.
-        # Only disagree if one side hit a hard build/configure/runner failure while the other passed.
-        hard_fail = ('build_failed', 'configure_failed', 'runner_failed')
+        corroborated = agree
+    else:
+        # Zero tests overlapped as executed on both sides.
+        # Only corroborate when both hit the exact same hard build/configure/runner failure;
+        # never mark disjoint or all-notrun runs as `verified`!
         st1, st2 = r1.get('status'), r2.get('status')
         if (st1 in hard_fail) != (st2 in hard_fail):
             agree = False
+            corroborated = False
             mismatched_tests = ['status:%s!=%s' % (st1, st2)]
+        elif st1 in hard_fail and st2 in hard_fail:
+            agree = (st1 == st2)
+            corroborated = agree
+            if not agree:
+                mismatched_tests = ['status:%s!=%s' % (st1, st2)]
         else:
             agree = True
-    else:
-        st1, st2 = r1.get('status'), r2.get('status')
-        agree = (st1 == st2)
-        if not agree:
-            mismatched_tests = ['status:%s!=%s' % (st1, st2)]
+            corroborated = False
 
     return {
         'agree': agree,
+        'corroborated': corroborated,
         'shared_count': len(shared_tests),
         'mismatched_tests': mismatched_tests,
         'only_side_1': only_side_1,
@@ -348,8 +354,9 @@ def _compare_results(r1, r2):
 
 
 def _results_agree(r1, r2):
-    """Return True iff two definitive results agree on all tests actually executed by both."""
-    return bool(_compare_results(r1, r2)['agree'])
+    """Return True iff two definitive results corroborate each other on >=1 shared test (or identical hard failure)."""
+    c = _compare_results(r1, r2)
+    return bool(c['agree'] and c['corroborated'])
 
 
 def _canary_mismatches(expected, parsed_result):
@@ -1100,7 +1107,7 @@ class SwarmBoard:
                         'principal': principal, 'owner': owner, 'roles': sorted(parsed['roles']),
                     }
 
-                elif action in ('revoke', 'revoke_requester'):
+                elif action == 'revoke':
                     fp = parsed['target_fp']
                     existing = self.conn.execute('SELECT fp FROM keys WHERE fp = ?', (fp,)).fetchone()
                     if existing is None:
@@ -1721,10 +1728,14 @@ class SwarmBoard:
                             'inconclusive_tests': cmp12['inconclusive_tests'],
                         }
                         if cmp12['agree']:
-                            trust_state = (
-                                'verified' if r1['worker_owner'] != r2['worker_owner']
-                                else 'verified_same_owner'
-                            )
+                            if cmp12['corroborated']:
+                                trust_state = (
+                                    'verified' if r1['worker_owner'] != r2['worker_owner']
+                                    else 'verified_same_owner'
+                                )
+                            else:
+                                # Zero tests overlapped: no false dispute, but NEVER false verified!
+                                trust_state = 'unverified'
                             job_state = 'done'
                             for dr in (r1, r2):
                                 self.conn.execute(
@@ -2420,7 +2431,7 @@ def build_parser():
     ap.add_argument('--allow-writable-for-test', action='store_true',
                     help='Allow writable/user-owned owners_signers file (for automated tests only)')
     ap.add_argument('--skip-owner-check-for-test', action='store_true',
-                    help='Keep file-level read-only check on owners_signers but skip ancestor-owner walk (tests only; or set SWARM_BOARD_SKIP_OWNER_CHECK=1)')
+                    help='Keep file-level read-only check on owners_signers but skip ancestor-owner walk (tests only; logs warning)')
     ap.add_argument('--allow-non-loopback', action='store_true',
                     help='Allow binding a non-loopback address (explicit override only)')
     return ap
@@ -2453,7 +2464,7 @@ def main(argv=None):
         if trust_hdr and not HEADER_NAME_RE.match(trust_hdr):
             raise StartupError('invalid --trust-proxy-header: %s' % trust_hdr)
 
-        skip_owner = True if args.skip_owner_check_for_test else None
+        skip_owner = bool(args.skip_owner_check_for_test)
         owners_real = check_owners_signers_readonly(
             args.owners_signers,
             allow_writable=args.allow_writable_for_test,
