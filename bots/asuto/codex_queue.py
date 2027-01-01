@@ -409,6 +409,8 @@ class Waker:
                     self.last = session, item, both
                     self.log(f'deliver: {len(texts)} more in the message that waits in the queue of session {session}')
                     return
+            # Accepted but its answer lost (MOST_WAIT, a proxy that ends), it goes again and comes twice. The same id
+            # again would not help: codex 0.179 queues each, and thread/queue/list no longer has what a turn has taken.
             asked = self._input(session, text) | {'clientUserMessageId': str(uuid.uuid4())}
             item = server.call('thread/queue/add', asked)['queuedSubmission']['id']
             self.last = session, item, text

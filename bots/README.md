@@ -607,7 +607,10 @@ Code shows it to its model:
   session's does; a draft it posts is followed with `discord_post_status`.
 - **When it cannot**, it tries again, from half a second up to each minute, and delivers what waited, in order, once.
   Why is in the server's stderr and with every tool result until it is over (`AsutoWimsy news: nothing reaches the
-  session: ...`). Codex's `/mcp` has no room for it.
+  session: ...`). Codex's `/mcp` has no room for it. One thing can come twice: what Codex accepted, when its answer to
+  the server was lost.
+- **Every message costs quota**, if only to say that it was for another: a reply to one of the bot's posts reaches the
+  session also when it mentions another bot, as with AogoWimsy.
 - **After a usage limit** nothing wakes the session at its end, as with AogoWimsy: what came is in the conversation, and
   is read in the next turn.
 
