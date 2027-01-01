@@ -1104,6 +1104,34 @@ try:
     ok('board: 0-overlap disjoint fail vs pass stays unverified (no false verified)',
        r_zo2.get('job_state') == 'done' and r_zo2.get('trust_state') == 'unverified', str(r_zo2))
 
+    # 3d. Tie-breaker submitting partial all-notrun (corroborated=False) on disputed pass vs runner_failed MUST NOT verify or strike!
+    k_w5, pub_w5, _ = gen_key('w5')
+    join_and_approve(k_w5, pub_w5, 'w5', 'owner5', 'run', ['avx2'])
+    jt_tb, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^ztb$', k_req)
+    _, rj_tb = req_json(urlB + '/api/v1/jobs', 'POST', jt_tb)
+    jid_tb = rj_tb['job_id']
+    time.sleep(2.1)
+    _, ltb1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w1)[0])
+    _, ltb2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w5)[0])
+    req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': ltb1['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'pass',
+        'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+    }, {'ztb': ('pass', 0.5)}, [], k_w1)[0])
+    req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': ltb2['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'runner_failed',
+        'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 5', 'isa': ['avx2'],
+    }, {}, ['runner err'], k_w5)[0])
+    _, ltb3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w3)[0])
+    _, r_tb3 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+        'lease_id': ltb3['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'partial',
+        'total': 1, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 1,
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'CPU 3', 'isa': ['avx2'],
+    }, {'ztb': ('notrun', 0.0)}, [], k_w3, notrun_reasons={'ztb': 'needs_gpu'})[0])
+    ok('board: all-notrun tie-breaker (corroborated=False) does not falsely verify or strike peer',
+       r_tb3.get('job_state') == 'disputed' and r_tb3.get('trust_state') == 'disputed', str(r_tb3))
+
     # 4. Same-ISA 2-vs-1 tie-breaker: 1st mismatch WARNS (stays approved, names test), 2nd mismatch SUSPENDS!
     k_w4, pub_w4, _ = gen_key('w4')
     join_and_approve(k_w4, pub_w4, 'w4', 'owner4', 'run', ['avx2'])

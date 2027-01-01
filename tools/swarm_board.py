@@ -1807,7 +1807,9 @@ class SwarmBoard:
                             c13 = _compare_results(r1, r3)
                             c23 = _compare_results(r2, r3)
                             c12 = _compare_results(r1, r2)
-                            a13, a23, a12 = c13['agree'], c23['agree'], c12['agree']
+                            a13 = bool(c13['agree'] and c13['corroborated'])
+                            a23 = bool(c23['agree'] and c23['corroborated'])
+                            a12 = bool(c12['agree'] and c12['corroborated'])
 
                             majority = None
                             minority = None
