@@ -247,8 +247,9 @@ class Clients(WithGena):
         self.assertEqual(
             error['message'],
             'Invalid params: clientInfo.name is "antigravity", not "claude-code": AogoWimsy is Aogo\'s, for Claude '
-            'Code alone; another client runs XujiWimsy (xujiwimsy) or GenaWimsy (genawimsy) and keeps aogowimsy off '
-            '(Grok Build: grok mcp disable aogowimsy; agy: agy mcp remove aogowimsy)',
+            'Code alone; another client runs XujiWimsy (xujiwimsy) or GenaWimsy (genawimsy) or AsutoWimsy '
+            '(asutowimsy-discord) and keeps aogowimsy off (Grok Build: grok mcp disable aogowimsy; agy: agy mcp remove '
+            'aogowimsy; Codex: codex mcp remove aogowimsy)',
         )
 
 

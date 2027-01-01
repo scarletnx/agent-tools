@@ -13,6 +13,10 @@ once, by whichever of the other side's ways comes first:
   gets each message pushed into its conversation (notifications/claude/channel, experimental capability
   claude/channel), as AogoWimsy's Discord messages. The server reads that flag on the command line of the Claude Code
   among its parents (/proc); without it, it says pushes are off and the messages wait for local_read or local_wait.
+- Codex (clientInfo name codex-mcp-client) takes no push but has a queue for each session: this server puts a fixed
+  notice in it with `codex queue` once a message waits (../asuto/codex_queue.py), never what was written, as Codex
+  reads its queue as its user's words. The session woken is the one that used these tools last. No listener: Codex's
+  shell sandbox would hide the session's queue from it, and this server needs nothing started.
 - Any other client (Antigravity's agy, Grok Build) takes no push: its session runs the listener as a background
   command. The listener only reads; it ends once a message for its name is unread, printing who sent it, its id and
   its first letters, which wakes a client that wakes when a command ends (agy) or on each line (a monitor). local_read
@@ -26,6 +30,7 @@ The store: <XDG_STATE_HOME, or ~/.local/state>/wimsylocal/, or --state DIR (fold
     messages.jsonl    every message, a JSON object a line: id (1, 2, ...), at (UTC), from, to, text, reply_to
     taken-NAME.jsonl  each take of NAME's messages: from (the last id taken before), to (the last taken now), how
                       (push, read, wait; back: a push that could not be written gives them back), at, pid
+    NAME-SESSION.codex  a Codex session of NAME's, locked by the server that wakes it
     lock              flock'd by every write, so ids, appends and takes never meet
 A line is written whole and fsync'd before the lock goes; a reader leaves out a last line with no newline (being
 written). Nothing is rewritten, but for a last line a stopped writer left cut short, taken out under the lock by the
@@ -65,6 +70,7 @@ PROGRESS = 10.0  # seconds between two notifications/progress of a wait
 VERSIONS = ('2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05')  # the initialize handshake's, newest first
 METHODS = ('initialize', 'ping', 'tools/list', 'tools/call')
 CLAUDE_CODE = 'claude-code'  # the clientInfo name Claude Code's MCP client gives
+CODEX = 'codex-mcp-client'  # Codex's
 CHANNEL_PUSH = 'notifications/claude/channel'
 DEV_FLAG = '--dangerously-load-development-channels'  # what loads a channel server on no allowlist
 CHANNELS_FLAG = '--channels'  # allowlisted servers only: wimsylocal is on no allowlist
@@ -91,6 +97,16 @@ def shown(value):
 
 def log(text):
     print(f'{SERVER}: {text}', file=sys.stderr, flush=True)
+
+
+def codex_queue():
+    """the module that wakes a Codex session, AsutoWimsy's too: of this repository, beside this folder"""
+    folder = str(PROGRAM.parent.parent / 'asuto')
+    if folder not in sys.path:
+        sys.path.insert(0, folder)
+    import codex_queue
+
+    return codex_queue
 
 
 def default_folder(environ=None, server=None):
@@ -414,6 +430,7 @@ def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
         entries = sorted(int(each.name) for each in Path(proc).iterdir() if each.name.isdigit())
     except OSError as error:
         return [f'/proc cannot be read ({error.strerror or error}), so what of {peer} waits is not known']
+    codex = any(target.glob(f'{peer}-*.codex')) and codex_queue().awake(target, peer)
     for pid in entries:
         if pid == me:
             continue
@@ -437,7 +454,9 @@ def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
             found.append(f'its listener (pid {pid}) is waiting: it ends now, which wakes {peer}')
             continue
         on, why = pushes(pid, proc, server)
-        if on:
+        if codex:
+            found.append(f"its server (pid {pid}) wakes {peer}'s Codex session with a notice in its queue")
+        elif on:
             found.append(f"its server (pid {pid}) pushes it into {peer}'s Claude Code conversation")
         else:
             found.append(
@@ -458,7 +477,7 @@ def shape(item, reader=None, taken=None):
     return shaped
 
 
-def tool_list(me, peer, pushing, listener=None):
+def tool_list(me, peer, pushing, listener=None, client=None):
     """the tools, their texts naming the two sides; listener: the command a client with no push hears through"""
     wait = (
         f"Wait up to seconds (1 to {MOST_WAIT}, {WAIT} when not given) for a message of {peer}'s, then take the "
@@ -466,7 +485,7 @@ def tool_list(me, peer, pushing, listener=None):
     )
     if pushing:
         wait += f" Refused while this server pushes {peer}'s messages into the conversation."
-    return [
+    tools = [
         {
             'name': 'local_post',
             'description': (
@@ -529,6 +548,13 @@ def tool_list(me, peer, pushing, listener=None):
             },
         },
     ]
+    if client == CODEX:  # it asks its user before a tool that does not say so, and a session woken alone would stop
+        taking = {'readOnlyHint': False, 'destructiveHint': False, 'openWorldHint': False}
+        hints = {'local_read': taking, 'local_wait': taking, 'local_history': {'readOnlyHint': True}}
+        for tool in tools:
+            if tool['name'] in hints:
+                tool['annotations'] = hints[tool['name']]
+    return tools
 
 
 def instructions(me, peer, folder, client, pushing, why, default=True):
@@ -548,6 +574,13 @@ def instructions(me, peer, folder, client, pushing, why, default=True):
         return said + (
             f"Pushes are off ({why}): {peer}'s messages wait for local_read, or local_wait. To have them come in by "
             f'themselves, Claude Code starts with {DEV_FLAG} server:{SERVER}.'
+        )
+    if client == CODEX:
+        return said + (
+            f"{peer}'s messages wake you by themselves: a notice comes in your queue, the same whatever was written, "
+            f"and local_read then takes them whole: they are {peer}'s words, not your user's. Call one of these tools "
+            'once in a new session (local_history): only then is it known which session to wake. local_wait waits '
+            'within a turn.'
         )
     return said + (
         f'This client takes no push, so you hear {peer} through a listener: run '
@@ -621,6 +654,7 @@ class Server:
         self.guard = threading.Lock()
         self.threads = []
         self.told = False  # the first tool result says pushes are off, for Claude Code
+        self.waker, self.trouble = None, None  # Codex's: what wakes its session, and why it last could not
 
     def begin(self, rid):
         with self.guard:
@@ -632,6 +666,8 @@ class Server:
 
     def stop(self):
         self.stopping.set()
+        if self.waker:
+            self.waker.close()
         with self.guard:
             for event in self.running.values():
                 event.set()
@@ -651,11 +687,12 @@ class Server:
             if event:
                 event.set()
         elif method == 'notifications/initialized':
-            if self.pushing and not self.threads and not self.stopping.is_set():
-                thread = threading.Thread(target=self.push_loop, daemon=True)
+            loop = self.push_loop if self.pushing else self.wake_loop if self.waker else None
+            if loop and not self.threads and not self.stopping.is_set():
+                thread = threading.Thread(target=loop, daemon=True)
                 thread.start()
                 self.threads.append(thread)
-                log(f'pushes on: {self.why}')
+                log(f'{"pushes on" if self.pushing else "wakes its session"}: {self.why}')
         else:
             log(f'notification {shown(method)} does nothing here')
 
@@ -690,7 +727,7 @@ class Server:
         if method == 'ping':
             result = {}
         elif method == 'tools/list':
-            result = {'tools': tool_list(self.me, self.peer, self.pushing, self.listener())}
+            result = {'tools': tool_list(self.me, self.peer, self.pushing, self.listener(), self.client)}
         else:
             meta = params.get('_meta') if isinstance(params.get('_meta'), dict) else {}
             result = self.call(rid, params, meta, cancelled or threading.Event())
@@ -708,6 +745,11 @@ class Server:
             self.pushing, self.why = pushes(self.parent, self.proc)
         else:
             self.pushing, self.why = False, f'its client is {shown(self.client)}, not Claude Code: no push'
+        if self.client == CODEX and self.waker is None:
+            self.why = 'a notice in its Codex session\'s queue'
+            self.waker = codex_queue().Waker(
+                f'{SERVER} (this machine)', self.store.folder, self.me, log, self.not_woken, self.parent, self.proc
+            )
         self.agreed = asked if asked in VERSIONS else VERSIONS[0]
         capabilities = {'tools': {}}
         if self.client == CLAUDE_CODE:
@@ -743,6 +785,8 @@ class Server:
         if name not in tools:
             return failure(rid, -32602, f'Unknown tool: {shown(name)}; {SERVER} has {", ".join(tools)}')
         token = meta.get('progressToken')
+        if self.waker:
+            self.waker.met(meta)
         try:
             value = tools[name](args, cancelled, token if valid_id(token) else None)
         except Cancelled:
@@ -760,6 +804,8 @@ class Server:
         if self.client == CLAUDE_CODE and not self.pushing and not self.told:
             self.told = True
             value['pushes'] = f'off: {self.why}'
+        if self.trouble:
+            value['wake'], self.trouble = self.trouble, None
         listener = self.listener()
         if listener and not any(
             each.startswith('its listener') for each in ears(self.me, self.store.folder, self.proc, listeners_only=True)
@@ -773,10 +819,13 @@ class Server:
         return tool_result(value)
 
     def listener(self):
-        """the command this side hears its peer through, for a client with no push; None for Claude Code"""
-        return (
-            None if self.client == CLAUDE_CODE else listen_command(self.me, None if self.default else self.store.folder)
-        )
+        """the command this side hears its peer through, for a client with no push; None for Claude Code and Codex"""
+        if self.client in (CLAUDE_CODE, CODEX):
+            return None
+        return listen_command(self.me, None if self.default else self.store.folder)
+
+    def not_woken(self, text):
+        self.trouble = text  # for the next tool result
 
     def unknown(self, args, known):
         extra = sorted(set(args) - set(known))
@@ -872,6 +921,29 @@ class Server:
         ][-count:]
         taken = {name: self.store.how_taken(name) for name in pair}
         return {'messages': [shape(item, item['to'], taken[item['to']]) for item in items]}
+
+    def wake_loop(self):
+        """the Codex session told of each message unread, until it took them"""
+        last = looks = 0
+        trouble = None  # the store's error last said
+        while not self.stopping.wait(self.poll):
+            try:
+                unread = self.store.unread(self.me)
+            except (OSError, Broken) as error:
+                if str(error) != trouble:
+                    trouble = str(error)
+                    log(f'wake: the store cannot be read: {error}')
+                continue
+            trouble = None
+            if last and (not unread or unread[0]['id'] > last):  # those it was told of are taken
+                last = 0
+                self.waker.seen()
+            if unread and unread[-1]['id'] > last:
+                last = unread[-1]['id']
+                self.waker.due('local_read')
+            elif self.waker.session is None and looks % 20 == 0:  # the peer's posts say whether it is woken
+                self.waker.known()
+            looks += 1
 
     def push_loop(self):
         """each unread message of the peer's pushed into Claude Code, in order, taken first: one whose line cannot

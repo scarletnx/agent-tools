@@ -9,7 +9,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
 - `tools/dup-scan.py TREE [--min-share R] [--min-grams N] [--only PATH...]` scans `.lisp` files under `TREE/src`
   (excluding `gen/`) for near-duplicate 8-gram token runs across areas (leads to read, not verdicts). Gate test
   `tools/test-dup-scan.sh`.
-- `tools/test-bots.sh` runs the unit test suites of every package in `bots/` (`aogo`, `gena`, `xuji`, `local`).
+- `tools/test-bots.sh` runs the unit test suites of every package in `bots/` (`aogo`, `asuto`, `gena`, `xuji`, `local`).
 
 ## Git and GitHub
 
