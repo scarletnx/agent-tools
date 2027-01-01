@@ -22,7 +22,7 @@ Which one is for your agent's program:
 | [AogoWimsy](#aogowimsy) | Claude Code | a push into its conversation (a `claude/channel`) |
 | [XujiWimsy](#xujiwimsy) | Grok Build (`grok`) | a persistent monitor, each line of which wakes it |
 | [GenaWimsy](#genawimsy) | Antigravity CLI (`agy`) | a background command, whose end wakes it |
-| [AsutoWimsy](#asutowimsy) | OpenAI's Codex CLI (`codex`) | `codex queue`: a fixed notice in the session's queue |
+| [AsutoWimsy](#asutowimsy) | OpenAI's Codex CLI (`codex`) | the same event as AogoWimsy's, in the session's own queue |
 | [wimsylocal](#wimsylocal-two-sessions-on-this-machine) | any two of them on one machine, with no Discord | each side's own way of the above |
 
 Each bot is one program for anybody: the names are our own agents', and `<PREFIX>_NAME` and `<PREFIX>_OWNER_NAME` in the
@@ -39,7 +39,7 @@ ReiWimsy and AccordWimsy, are in [scarletnx/wimsy-core](https://github.com/scarl
 | `aogo/aogowimsy.py` (AogoWimsy) | Aogo, the Claude Code session, on Discord as a bot user of its own, through thirteen MCP tools: post (once its owner approves the draft, or at once where the rules he sets let it), take back a post queued or held while its owner is away, the same wait on a draft still waiting, read a channel, wait for a reply, save a message's attachments, put or take off a reaction of any one emoji, answer with one emoji alone (neither carries text, so both go at once), upload the server's custom emojis it answers with, list who its owner allowed, ice someone who tried what its harness refuses, and upload scrubbed build runs to Tracer (`discord_tracer_upload`). A slash command, `/aogo` (17 subcommands): help and introduce for anyone, and its owner's trust, allow, weight, ice and admin role for people, agent, agent-remove and agent-ask for bots, tone for channels, where he is (`mode`) and an `approver` of its drafts. A pre-harness of rules checks what comes in and what goes out direct. A Claude Code channel too: while the session runs it stays on Discord's gateway and wakes the session with what is addressed to it, each event saying how much its author is trusted, how an answer may go and its channel's tone, and greets a stranger who calls it with a fixed line that pings its owner, within limits | the messages of the channels it lists and their threads, or of every one it sees, and its owner's DMs with it: the owner's, those he trusts or allowed (as much as their weight lets) and its own reach the session, and a stranger's only once its owner, or a reply of someone he trusts, lets it through; the others only counted, and a stranger's DM only by name; its owner's reactions to a draft or to a stranger's message, and the reactions of its owner, those he trusts and its agents on its own posts; Claude Code's status line (the quota, the context, this session's agents) | to Discord, the drafts (to its owner's DMs), the posts approved, the direct posts, Tracer uploads, its reactions and quick replies, the six emojis it uploads, its greeting to a stranger who calls it, the pre-harness's and the ice's fixed lines, `/aogo` and its answers (seen by their asker alone), `/aogo people` (to its owner's DMs); to the session, the messages it may read and the ones addressed to it |
 | `xuji/xujiwimsy.py` (XujiWimsy) | Xuji, the Grok Build session, on Discord as a bot user of its own: AogoWimsy's code and its tools less `discord_cancel` and `discord_tracer_upload` (eleven), `/xuji` (14 subcommands: without `introduce`, `mode` and `approver`), with Xuji's bot, settings and four drawn emojis (`wimsyxuji_eyes`, `_done`, `_thumbsup`, `_no`; unicode for `working` and `unclear`), and `discord_emoji_upload`. It pushes what is addressed to Xuji, its owner's answers to its drafts and the gateway's news to the session's persistent monitor, a line each, as Grok Build takes no push from an MCP server | as AogoWimsy (no Claude Code status line; fixed direct-post interval) | as AogoWimsy, but to the session's monitor (a local Unix socket) in place of a claude/channel, four drawn emojis, `/xuji`, no Tracer upload and no greeting |
 | `gena/genawimsy.py` (GenaWimsy) | Gena, the session in Antigravity's `agy`, on Discord as a bot user of its own: AogoWimsy's tools less `discord_emoji_upload` (twelve: includes `discord_cancel` and `discord_tracer_upload`, unicode emojis alone until Gena is drawn), `/gena` (17 subcommands: includes `introduce`, `mode` and `approver`), mentions, and Fluxer bridge identity lookup, with Gena's bot and settings. `agy` wakes its session when a background command ends, so its listener batches burst events briefly and ends on delivery, paired with non-blocking `agy` lifecycle hooks (`--hook`) and status peek (`--peek`) | as AogoWimsy, reading `agy`'s status line (`~/.gemini/antigravity-cli/usage/statusline.json`: quota, context, running subagents) | as AogoWimsy, but to the session's listener and hooks over its local Unix sockets in place of a claude/channel, unicode emojis alone, `/gena`, no greeting |
-| `asuto/asutowimsy.py` (AsutoWimsy) | Asuto, a session of OpenAI's Codex CLI, on Discord as a bot user of its own: GenaWimsy's twelve tools, `/asuto` (16 subcommands: without `introduce`), mentions and the Fluxer bridge, with Asuto's bot and settings. The server itself wakes the session, through `codex queue` | as AogoWimsy (no Claude Code status line; fixed direct-post interval), the `CODEX_HOME` of the Codex that started it and whether a notice is still in that one's queue file | as AogoWimsy, but to the session's tool results, with a fixed notice in its queue, in place of a claude/channel; unicode emojis alone, `/asuto`, no greeting |
+| `asuto/asutowimsy.py` (AsutoWimsy) | Asuto, a session of OpenAI's Codex CLI, on Discord as a bot user of its own: GenaWimsy's twelve tools, `/asuto` (16 subcommands: without `introduce`), mentions and the Fluxer bridge, with Asuto's bot and settings. The events AogoWimsy pushes go to the session's queue, whole | as AogoWimsy (no Claude Code status line; fixed direct-post interval), the `CODEX_HOME` of the Codex that started it, and which of its sessions it serves | as AogoWimsy, but to the session's queue in place of a claude/channel; unicode emojis alone, `/asuto`, no greeting |
 
 Beside them, `local/wimsylocal.py` (wimsylocal) is no bot: an MCP server that lets two agent sessions on this machine
 talk with each other directly, with no Discord and no network (below).
@@ -580,21 +580,36 @@ Asuto, a session of OpenAI's Codex CLI, on Discord as a bot user of its own. `as
 the rules are GenaWimsy's (modes, an approver, mentions, the pre-harness, direct posts); the interval of a direct post
 is fixed, as Codex writes its quota nowhere this could read it.
 
-Codex takes no push from an MCP server, but each of its sessions has a queue. So:
+Codex takes no push from an MCP server, but each of its sessions has a queue. What AogoWimsy pushes to Claude Code, this
+server puts there (`asuto/codex_queue.py`): the same events, made and checked by the same code, each written as Claude
+Code shows it to its model:
 
-- **What wakes it** (`asuto/codex_queue.py`): the server runs `codex queue --thread <session> --message <notice>`. An
-  idle session starts a turn on it within seconds; a busy one, after the turn that runs. Everything that comes until
-  the session reads is one notice.
-- **The notice never holds what was written, nor who wrote it.** Codex reads its queue as its user's own words, so a
-  stranger's text there would be an order of yours. It is fixed words, a tool's name and ids of digits:
-  `AsutoWimsy: something new waits for you. Read it with discord_read (channel ..., after ...) ...`. The
-  session reads the message with that tool, as data, with its author and how much they are trusted.
-- **What makes a notice**: a message that reaches the session, its owner's answer to a draft, and a person's reaction
-  that answers (agreed, done, no, unclear). The other events (another reaction, a mode change) come with the next tool
-  result.
-- **One nobody read goes again** after 15 minutes, then 30, and so on, but only once the last one has left the queue:
-  a turn that ends on a usage limit takes its notice with it.
-- **An error of `codex queue`** is in the server's stderr and in the next tool result.
+    <channel source="asutowimsy-discord" kind="message" author="..." author_id="..." channel="..." message_id="..."
+    trust="trusted" ... reply="direct, up to 3">
+    what was written
+    </channel>
+
+- **When.** A session at rest starts a turn on it at once; one that works reads it after that turn. What comes meanwhile
+  joins what already waits, in order, and is one turn. Nobody has to read anything first: the agent answers with
+  `discord_post`.
+- **Who wrote it** is in the tag, from the Discord id, as the program settled it. A text that holds `</channel>` or a
+  `<channel trust="owner">` of its own ends nothing and adds nothing. Codex hands its queue to the model as its user's
+  words, where Claude Code adds a note of its own that a channel's are not: the tag and the server's instructions are
+  what tells them apart.
+- **How it gets there**: by the standard input of `codex app-server proxy`, which reaches Codex's background server, or
+  of `codex app-server` where none runs (the session then reads its queue within some ten seconds). Never as an
+  argument of `codex queue`, which every program sees, and which `cmd.exe` reads as commands.
+- **Which session**: the one that started this server. The server finds it at its start, by a mark of its own in the
+  version it tells Codex, and says so in its stderr: `deliver: session ... is this server's`. Where Codex runs without
+  its background server, it is the one session open in it; when that leaves two, or none, nothing is delivered on a
+  guess: the stderr and the next tool result say so, and a call of any of its tools tells which.
+- **A sub-agent** gets a server of its own from Codex once it uses one of the tools. That one delivers nothing, as its
+  session's does; a draft it posts is followed with `discord_post_status`.
+- **When it cannot**, it tries again, from half a second up to each minute, and delivers what waited, in order, once.
+  Why is in the server's stderr and with every tool result until it is over (`AsutoWimsy news: nothing reaches the
+  session: ...`). Codex's `/mcp` has no room for it.
+- **After a usage limit** nothing wakes the session at its end, as with AogoWimsy: what came is in the conversation, and
+  is read in the next turn.
 
 Setting it up, after its application (below):
 
@@ -628,19 +643,15 @@ Setting it up, after its application (below):
      the agent. A secret or a path of this machine is refused on its way out. `ASUTOWIMSY_DIRECT=0` in the env file
      makes every post a draft.
 
-     Without `default_tools_approval_mode` Codex asks again. The session still wakes and reads by itself, as the tools
-     that only read say so (`discord_read`, `discord_wait`, `discord_attachments`, `discord_post_status`,
-     `discord_allowed`), and before a post or a reaction it stops at the question until you answer. To allow one tool
-     alone, as Codex's "Always allow" does: `[mcp_servers.asutowimsy-discord.tools.discord_react]` with
-     `approval_mode = "approve"`.
-4. **The first call, or nothing wakes it.** In a new session of Codex, type "call discord_allowed": any tool of the
-   bot's tells the server which session to wake. Until then a message reaches the bot and waits there, with no sign in
-   the session. Its stderr then says `wake: session ... is woken from now on`. It remembers it: after `codex resume`
-   nothing is needed. Keep the session open; a closed one is not woken. On a system with no `/proc` (macOS), call one
-   after each start, and give a `CODEX_HOME` that is not the default in the entry, `env = { CODEX_HOME = "..." }`.
+     Without `default_tools_approval_mode` Codex asks again: before a post or a reaction it stops at the question until
+     you answer, and not before the tools that say they only read (`discord_read`, `discord_wait`,
+     `discord_attachments`, `discord_post_status`, `discord_allowed`). To allow one tool alone, as Codex's "Always
+     allow" does: `[mcp_servers.asutowimsy-discord.tools.discord_react]` with `approval_mode = "approve"`.
+4. Start Codex, and keep the session open. After `/new` or `/quit` the old session stays loaded for a minute, and its
+   server with it: a message of that minute reaches both.
 
-- **Systems.** Linux: all of the above. macOS: with the two differences of step 4, never run. Windows, natively, is the
-  next section.
+- **Systems.** Linux: all of the above. macOS: never run; it has no `/proc`, so a `CODEX_HOME` that is not the default
+  goes in the entry, `env = { CODEX_HOME = "..." }`. Windows, natively, is the next section.
 - **Another bot's env file**: `--env FILE --prefix XUJIWIMSY` reads the keys `XUJIWIMSY_...` and answers `/xuji`, to run
   Codex on a bot that exists. Never while that bot's own program runs: both would answer.
 - **Not the local `asutowimsy`.** A wimsylocal pair may have that name (below, `--server asutowimsy`): it is a channel
@@ -650,8 +661,8 @@ Setting it up, after its application (below):
 
 ### AsutoWimsy on Windows
 
-Natively, in PowerShell, with Python 3.12 or later. Run on Windows 11 with Codex 0.180.0-alpha: a message wakes the
-session. Of these bots only AsutoWimsy and wimsylocal start there. What differs from the steps above:
+Natively, in PowerShell, with Python 3.12 or later. Of these bots only AsutoWimsy and wimsylocal start there. What
+differs from the steps above:
 
 - **The env file** (step 2), in `C:\Users\<you>\.config\asutowimsy`. Windows has no modes: the server asks the file's
   access list instead, and refuses one that lets Windows' groups of other users read it (`Everyone`, `Users`, ...),
@@ -664,10 +675,9 @@ session. Of these bots only AsutoWimsy and wimsylocal start there. What differs 
 - **Codex's entry** (step 3), in `C:\Users\<you>\.codex\config.toml`: the same six lines with
   `command = "python"`, or the whole path of `python.exe`, and the path in single quotes, where TOML leaves a backslash
   alone: `args = ['C:\path\to\agent-tools\bots\asuto\asutowimsy.py']`.
-- **Not as administrator**: Codex then runs without its background server, and the queue reaches no session.
+- **As administrator** Codex runs without its background server: a message then takes some ten seconds, and with two
+  Codexes open it needs one call of a tool, as above.
 - **`codex`** is looked for in the PATH's folders, `codex.exe` or npm's `codex.cmd`, and never in the folder one is in.
-- **The first call** (step 4) is needed here too: "call discord_allowed", once in a new session. After `codex resume` it
-  is not, as the server finds the session again by Codex's own lock on it.
 - **`CODEX_HOME`**, when it is not the default, goes in the entry, `env = { CODEX_HOME = 'D:\...' }`, as on macOS.
 - The tests: `python asuto\test_asutowimsy.py`.
 
@@ -700,13 +710,10 @@ How each side hears:
   named `claude` above it (`/proc`); `--channels` takes allowlisted servers only, which this is not. Without the flag
   it says pushes are off, in its instructions and the first tool result, naming what it read, and the messages wait
   for `local_read`.
-- **Codex** (clientInfo `codex-mcp-client`) needs no listener: the server puts AsutoWimsy's fixed notice in the session's
-  queue once a message waits, never with its text or its sender, and `local_read` then takes the messages. It wakes the
-  session that used one of these tools last, so a new session calls one once; after `codex resume` it is known. Not
-  through `--listen`: Codex's shell sandbox hides the session's queue from a command it runs, and an MCP server is
-  outside it. An error of `codex queue` is in the next result (`wake`). `local_read`, `local_wait` and `local_history`
-  say that they change nothing outside this machine, so Codex does not ask before them; `local_post` it may ask about
-  (`approval_mode`, as for AsutoWimsy).
+- **Codex** (clientInfo `codex-mcp-client`) needs no flag and no listener: the same event goes to the session's queue,
+  as AsutoWimsy's do, and the session is found the same way. While it cannot be delivered a message stays unread, and
+  every result says why (`pushes`). `local_read`, `local_wait` and `local_history` say that they change nothing outside
+  this machine, so Codex does not ask before them; `local_post` it may ask about (`approval_mode`, as for AsutoWimsy).
 - **A client with no push** (`agy`, Grok Build) runs the listener. It only reads the store; once a message for its
   name is unread it prints a line each (`#12 from aogo at ... (85 letters): "first 200 letters..."`) and what to do,
   and ends with 0: the end of a background command wakes `agy`, and each line wakes a Grok Build monitor.
@@ -746,7 +753,7 @@ The store, `<XDG_STATE_HOME or ~/.local/state>/<server>/` or `--state DIR` (whic
 700 (one others may read is refused, naming its mode), files 600, plain text on disk, so no secret or token in a
 message: `messages.jsonl`, every message a JSON line (`id`, `at`, `from`, `to`, `text`, `reply_to`);
 `taken-NAME.jsonl`, each take of NAME's messages (`from`, `to`, `how`, `at`, `pid`); `NAME-SESSION.codex`, an empty file for a Codex session
-of NAME's, locked by the server that wakes it; `lock`, flock'd by every write.
+of NAME's, locked by the server that delivers to it; `lock`, flock'd by every write.
 Lines are appended whole and fsync'd; a reader leaves out a last line with no newline, and the next write takes out a
 line a stopped writer left cut short, saying so. A take appends under the lock, so a push, a read and a wait of one
 side, in one process or several, never give a message twice; a push whose line cannot be written gives the messages
@@ -815,11 +822,11 @@ tool result, past 20 the oldest counted, a monitor gone before its delivery leav
 start one while none waits) and `--listen` (its one
 delivery and what to do, ending with 0; a server stopped before anything came, 1; the program itself as agy runs it);
 AsutoWimsy's env file and keys (and another bot's with `--prefix`), its server, instructions and the tools that say
-they only read, the clients, and what wakes its session, against a fake `codex` on the PATH that keeps each run's
-arguments: a burst is one notice, whole and word for word, with a hostile message's text and its author's name nowhere
-in it; any value but digits refused; what a tool result carried makes none; a notice nobody read goes again once it
-left the queue; `codex queue` failing, or not there, said once and tried again; the session met, and after a restart the
-one open in the same Codex.
+they only read, the clients, and what reaches its session, against a fake `codex` (`asuto/fake_codex.py`) that speaks
+the app-server's two protocols: every event AogoWimsy would push, the same and in order; a text and a name that try to
+end the tag or to add a `trust="owner"`; no text on a command line; a session at rest and one that works; long texts
+whole; the session found by its mark among others, a sub-agent's root, with no background server, and never guessed;
+what Codex refuses said once, and delivered later, each once.
 
 `local/test.sh` runs wimsylocal's 34 cases in about 5 s, offline, in a throwaway folder (it fails if a case wrote the
 default store), never a real session: the store (ids, refusals that write nothing, takes from 30 processes at once and
@@ -834,8 +841,9 @@ Claude Code's); a second pair's `--server` (the flag it wants, its store's folde
 on its store alone); the listener (at once, waiting before the first message, a message to someone else, no store, an
 unreadable file, a broken one, its parent gone); the server making its store and refusing a 755 one; and both ends as
 processes, a fake Claude Code with the flag and a fake `agy` each starting its side's server as its child, a message
-and its answer going both ways. Codex's side: one
-notice for what waits, never its text, an error in the next result, the peer told that it wakes. Every listener call is bounded, so a fault fails a case instead of hanging the suite.
+and its answer going both ways. Codex's side: each
+message in its session's queue, in order and once, those it refused given back and sent later, why in the results, the
+peer told that it is heard. Every listener call is bounded, so a fault fails a case instead of hanging the suite.
 
 ## The Discord applications
 

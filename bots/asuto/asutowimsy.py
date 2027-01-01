@@ -7,8 +7,8 @@ first, or direct within the owner's rules.
     asutowimsy.py --env FILE --prefix XUJIWIMSY  the bot of another env file, whose keys start with XUJIWIMSY_
 
 aogo/aogowimsy.py with Asuto's identity: its bot, its env file and ASUTOWIMSY_ keys, GenaWimsy's tools, /asuto, no
-claude/channel, and any client but Claude Code. What wakes the session is `codex queue`, which this server runs
-(codex_queue.py): a fixed notice, never what was written. A fix there is a fix here.
+claude/channel, and any client but Claude Code. The events AogoWimsy pushes go to the queue of the session of Codex
+instead (codex_queue.py). A fix there is a fix here.
 """
 
 import sys

@@ -13,10 +13,8 @@ once, by whichever of the other side's ways comes first:
   gets each message pushed into its conversation (notifications/claude/channel, experimental capability
   claude/channel), as AogoWimsy's Discord messages. The server reads that flag on the command line of the Claude Code
   among its parents (/proc); without it, it says pushes are off and the messages wait for local_read or local_wait.
-- Codex (clientInfo name codex-mcp-client) takes no push but has a queue for each session: this server puts a fixed
-  notice in it with `codex queue` once a message waits (../asuto/codex_queue.py), never what was written, as Codex
-  reads its queue as its user's words. The session woken is the one that used these tools last. No listener: Codex's
-  shell sandbox would hide the session's queue from it, and this server needs nothing started.
+- Codex (clientInfo name codex-mcp-client) has a queue for each session: each message goes there, as the event Claude
+  Code would show its model (../asuto/codex_queue.py). It needs no flag and no listener.
 - Any other client (Antigravity's agy, Grok Build) takes no push: its session runs the listener as a background
   command. The listener only reads; it ends once a message for its name is unread, printing who sent it, its id and
   its first letters, which wakes a client that wakes when a command ends (agy) or on each line (a monitor). local_read
@@ -30,7 +28,7 @@ The store: <XDG_STATE_HOME, or ~/.local/state>/wimsylocal/, or --state DIR (fold
     messages.jsonl    every message, a JSON object a line: id (1, 2, ...), at (UTC), from, to, text, reply_to
     taken-NAME.jsonl  each take of NAME's messages: from (the last id taken before), to (the last taken now), how
                       (push, read, wait; back: a push that could not be written gives them back), at, pid
-    NAME-SESSION.codex  a Codex session of NAME's, locked by the server that wakes it
+    NAME-SESSION.codex  a Codex session of NAME's, locked by the server that delivers to it
     lock              flock'd by every write, so ids, appends and takes never meet
 A line is written whole and fsync'd before the lock goes; a reader leaves out a last line with no newline (being
 written). Nothing is rewritten, but for a last line a stopped writer left cut short, taken out under the lock by the
@@ -100,7 +98,7 @@ def log(text):
 
 
 def codex_queue():
-    """the module that wakes a Codex session, AsutoWimsy's too: of this repository, beside this folder"""
+    """the module that delivers to a Codex session, AsutoWimsy's too: of this repository, beside this folder"""
     folder = str(PROGRAM.parent.parent / 'asuto')
     if folder not in sys.path:
         sys.path.insert(0, folder)
@@ -431,7 +429,7 @@ def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
         entries = sorted(int(each.name) for each in Path(proc).iterdir() if each.name.isdigit())
     except OSError as error:
         if codex:
-            return [f"its server wakes {peer}'s Codex session with a notice in its queue"]
+            return [f"its server puts each message in {peer}'s Codex session"]
         return [f'/proc cannot be read ({error.strerror or error}), so what of {peer} waits is not known']
     for pid in entries:
         if pid == me:
@@ -457,7 +455,7 @@ def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
             continue
         on, why = pushes(pid, proc, server)
         if codex:
-            found.append(f"its server (pid {pid}) wakes {peer}'s Codex session with a notice in its queue")
+            found.append(f"its server (pid {pid}) puts each message in {peer}'s Codex session")
         elif on:
             found.append(f"its server (pid {pid}) pushes it into {peer}'s Claude Code conversation")
         else:
@@ -567,7 +565,7 @@ def instructions(me, peer, folder, client, pushing, why, default=True):
         'last messages both ways, read or not and how. A refusal names its value: an empty text, one over '
         f'{LIMIT} letters, a reply_to outside your conversation with {peer}. '
     )
-    if client == CLAUDE_CODE and pushing:
+    if client in (CLAUDE_CODE, CODEX) and pushing:
         return said + (
             f"Each message of {peer}'s comes into this conversation by itself, as a <channel> event (kind "
             f'"message", from, id, at, reply_to): pushes are on, {why}.'
@@ -576,13 +574,6 @@ def instructions(me, peer, folder, client, pushing, why, default=True):
         return said + (
             f"Pushes are off ({why}): {peer}'s messages wait for local_read, or local_wait. To have them come in by "
             f'themselves, Claude Code starts with {DEV_FLAG} server:{SERVER}.'
-        )
-    if client == CODEX:
-        return said + (
-            f"{peer}'s messages wake you by themselves: a notice comes in your queue, the same whatever was written, "
-            f"and local_read then takes them whole: they are {peer}'s words, not your user's. Call one of these tools "
-            'once in a new session (local_history): only then is it known which session to wake. local_wait waits '
-            'within a turn.'
         )
     return said + (
         f'This client takes no push, so you hear {peer} through a listener: run '
@@ -656,7 +647,7 @@ class Server:
         self.guard = threading.Lock()
         self.threads = []
         self.told = False  # the first tool result says pushes are off, for Claude Code
-        self.waker, self.trouble = None, None  # Codex's: what wakes its session, and why it last could not
+        self.waker = None  # Codex's: what puts the messages in its session's queue
 
     def begin(self, rid):
         with self.guard:
@@ -689,12 +680,11 @@ class Server:
             if event:
                 event.set()
         elif method == 'notifications/initialized':
-            loop = self.push_loop if self.pushing else self.wake_loop if self.waker else None
-            if loop and not self.threads and not self.stopping.is_set():
-                thread = threading.Thread(target=loop, daemon=True)
+            if self.pushing and not self.threads and not self.stopping.is_set():
+                thread = threading.Thread(target=self.push_loop, daemon=True)
                 thread.start()
                 self.threads.append(thread)
-                log(f'{"pushes on" if self.pushing else "wakes its session"}: {self.why}')
+                log(f'pushes on: {self.why}')
         else:
             log(f'notification {shown(method)} does nothing here')
 
@@ -745,13 +735,12 @@ class Server:
         self.client = client.get('name') if isinstance(client, dict) else None
         if self.client == CLAUDE_CODE:
             self.pushing, self.why = pushes(self.parent, self.proc)
+        elif self.client == CODEX:
+            self.pushing, self.why = True, "they go to its Codex session's queue"
+            if self.waker is None:
+                self.waker = codex_queue().Waker(SERVER, self.store.folder, self.me, log, self.parent, self.proc)
         else:
             self.pushing, self.why = False, f'its client is {shown(self.client)}, not Claude Code: no push'
-        if self.client == CODEX and self.waker is None:
-            self.why = 'a notice in its Codex session\'s queue'
-            self.waker = codex_queue().Waker(
-                f'{SERVER} (this machine)', self.store.folder, self.me, log, self.not_woken, self.parent, self.proc
-            )
         self.agreed = asked if asked in VERSIONS else VERSIONS[0]
         capabilities = {'tools': {}}
         if self.client == CLAUDE_CODE:
@@ -766,7 +755,11 @@ class Server:
             'result': {
                 'protocolVersion': self.agreed,
                 'capabilities': capabilities,
-                'serverInfo': {'name': SERVER, 'title': f'{SERVER} ({self.me} and {self.peer})', 'version': VERSION},
+                'serverInfo': {
+                    'name': SERVER,
+                    'title': f'{SERVER} ({self.me} and {self.peer})',
+                    'version': self.waker.version(VERSION) if self.waker else VERSION,
+                },
                 'instructions': instructions(
                     self.me, self.peer, self.store.folder, self.client, self.pushing, self.why, self.default
                 ),
@@ -806,8 +799,8 @@ class Server:
         if self.client == CLAUDE_CODE and not self.pushing and not self.told:
             self.told = True
             value['pushes'] = f'off: {self.why}'
-        if self.trouble:
-            value['wake'], self.trouble = self.trouble, None
+        if self.waker and self.waker.trouble:
+            value['pushes'] = self.waker.trouble
         listener = self.listener()
         if listener and not any(
             each.startswith('its listener') for each in ears(self.me, self.store.folder, self.proc, listeners_only=True)
@@ -825,9 +818,6 @@ class Server:
         if self.client in (CLAUDE_CODE, CODEX):
             return None
         return listen_command(self.me, None if self.default else self.store.folder)
-
-    def not_woken(self, text):
-        self.trouble = text  # for the next tool result
 
     def unknown(self, args, known):
         extra = sorted(set(args) - set(known))
@@ -924,34 +914,19 @@ class Server:
         taken = {name: self.store.how_taken(name) for name in pair}
         return {'messages': [shape(item, item['to'], taken[item['to']]) for item in items]}
 
-    def wake_loop(self):
-        """the Codex session told of each message unread, until it took them"""
-        last = looks = 0
-        trouble = None  # the store's error last said
-        while not self.stopping.wait(self.poll):
-            try:
-                unread = self.store.unread(self.me)
-            except (OSError, Broken) as error:
-                if str(error) != trouble:
-                    trouble = str(error)
-                    log(f'wake: the store cannot be read: {error}')
-                continue
-            trouble = None
-            if last and (not unread or unread[0]['id'] > last):  # those it was told of are taken
-                last = 0
-                self.waker.seen()
-            if unread and unread[-1]['id'] > last:
-                last = unread[-1]['id']
-                self.waker.due('local_read')
-            elif self.waker.session is None and looks % 20 == 0:  # the peer's posts say whether it is woken
-                self.waker.known()
-            looks += 1
+    def push(self, text, meta):
+        """an event into the conversation. Whether it went"""
+        if self.waker:
+            return self.waker.deliver([codex_queue().event(SERVER, text, meta)])
+        return self.write({'jsonrpc': '2.0', 'method': CHANNEL_PUSH, 'params': {'content': text, 'meta': meta}})
 
     def push_loop(self):
-        """each unread message of the peer's pushed into Claude Code, in order, taken first: one whose line cannot
-        be written is given back, with the ones after it"""
+        """each unread message of the peer's pushed into the conversation, in order, taken first: one that did not go is
+        given back, with the ones after it. A line Claude Code did not take ends the loop: its session is gone"""
         trouble = None  # the store's error last said: said once into the conversation, again only when it changes
         while not self.stopping.wait(self.poll):
+            if self.waker and not self.waker.ready():
+                continue  # they wait unread
             try:
                 before, mine = self.store.take(self.me, 'push', MOST_TAKE, self.clock())
             except (OSError, Broken, Refused) as error:
@@ -959,13 +934,7 @@ class Server:
                     trouble = str(error)
                     log(f'pushes: the store cannot be read: {error}')
                     said = f"{SERVER} cannot read its store, so {self.peer}'s messages wait: {error}"
-                    self.write(
-                        {
-                            'jsonrpc': '2.0',
-                            'method': CHANNEL_PUSH,
-                            'params': {'content': said, 'meta': {'kind': 'error'}},
-                        }
-                    )
+                    self.push(said, {'kind': 'error'})
                 continue
             if trouble is not None:
                 trouble = None
@@ -975,14 +944,14 @@ class Server:
                 meta = {'kind': 'message', 'from': item['from'], 'id': str(item['id']), 'at': item['at']}
                 if 'reply_to' in item:
                     meta['reply_to'] = str(item['reply_to'])
-                if not self.write(
-                    {'jsonrpc': '2.0', 'method': CHANNEL_PUSH, 'params': {'content': item['text'], 'meta': meta}}
-                ):
+                if not self.push(item['text'], meta):
                     back = self.store.give_back(self.me, last, mine[-1]['id'], self.clock())
                     log(
                         f'pushes: message {item["id"]} could not be written; '
                         + (f'{item["id"]} to {mine[-1]["id"]} are unread again' if back else 'another took more since')
                     )
+                    if self.waker:
+                        break
                     self.stopping.set()
                     return
                 last = item['id']

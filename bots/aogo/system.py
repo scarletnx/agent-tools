@@ -6,6 +6,7 @@ import errno
 import os
 import re
 import shlex
+import shutil
 import stat
 import time
 from pathlib import Path
@@ -159,7 +160,7 @@ def program(name, environ=None):
     """a program of the PATH as subprocess takes it, or None. Windows: name.exe or npm's name.cmd, looked for in the
     PATH's folders alone: its own search begins in the current one, a project's, where anybody may have put a file"""
     if not WINDOWS:
-        return name
+        return shutil.which(name)
     for folder in (os.environ if environ is None else environ).get('PATH', '').split(os.pathsep):
         for file in (Path(folder) / f'{name}.exe', Path(folder) / f'{name}.cmd'):
             if os.path.isabs(folder) and file.is_file():
