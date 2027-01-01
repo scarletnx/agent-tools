@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""AogoWimsy, XujiWimsy and GenaWimsy: a coding session on Discord as a bot of its own, its posts approved by its owner
-first, or direct within the rules he sets.
+"""AogoWimsy, XujiWimsy, GenaWimsy and AsutoWimsy: a coding session on Discord as a bot of its own, its posts approved
+by its owner first, or direct within the rules he sets.
 
     aogowimsy.py [--env FILE]           AogoWimsy, Aogo (the Claude Code session); FILE:
                                         ~/.config/aogowimsy/aogowimsy.env when not given; mode 600 or stricter
@@ -8,12 +8,14 @@ first, or direct within the rules he sets.
                                         (IDENTITIES), its bot and ~/.config/xujiwimsy/xujiwimsy.env
     ../gena/genawimsy.py [--env FILE]   GenaWimsy, Gena (the session in Antigravity's agy): this code with Gena's
                                         identity, its bot and ~/.config/genawimsy/genawimsy.env
+    ../asuto/asutowimsy.py [--env FILE] AsutoWimsy, Asuto (a session of OpenAI's Codex CLI): this code with Asuto's
+                                        identity, its bot and ~/.config/asutowimsy/asutowimsy.env
 
 A local MCP server that its client starts and talks to on stdin and stdout, a JSON-RPC 2.0 message a line, through
 the initialize handshake (protocol 2025-11-25 back to 2024-11-05): Claude Code registers no channel on revision
 2026-07-28, which cannot carry its messages. AogoWimsy serves Claude Code alone (its clientInfo name, claude-code)
-and XujiWimsy and GenaWimsy any client but Claude Code: each refuses the other's client, naming both, so a session
-never starts the other one's bot. Its tools:
+and XujiWimsy, GenaWimsy and AsutoWimsy any client but Claude Code: each refuses the other's client, naming both, so a
+session never starts the other one's bot. Its tools:
 
     discord_post         a draft in the owner's DMs with the bot, with a check mark and a cross: only the owner's
                          check mark posts it (or the approver's, on their copy), as it is, pinging only the users it names; with
@@ -61,6 +63,9 @@ none listened (Relay's backlog) or the next one, then closes it, and genawimsy.p
 session answers and starts it again. Its instructions ask the session to run it as a background command, but agy
 shows its model no server's instructions (it saves them to ~/.gemini/antigravity-cli/mcp/<server>/instructions.md and
 lists the tools' names), so each tool result says so too while no listener of the session's waits.
+AsutoWimsy's client, Codex, has a queue of its own for each session: the server wakes it with `codex queue` and a fixed
+notice (Identity.queue, asuto/codex_queue.py), never with what was written, as Codex reads its queue as its user's
+words; the events themselves wait for the session's next tool result (Server.push).
 
 A stranger (neither the owner, trusted nor allowed) who calls AogoWimsy in a channel it reads (a mention of it, of its
 role or of one <PREFIX>_ROLES lists, or a reply to one of its messages; a person's, not a bot's nor a webhook's) gets
@@ -220,6 +225,7 @@ class Identity(NamedTuple):
     modes: bool = False  # True: its command sets where the owner is (MODES) and an approver of its drafts
     client: str = 'Claude Code'  # the client its session runs in, as its texts name it
     once: bool = False  # True: its client wakes when a command ends, not on each line: its monitor ends on an event
+    queue: bool = False  # True: its client is Codex: the server wakes its session itself (asuto/codex_queue.py)
     introduce: str | None = None  # what /<command> introduce answers anyone: its agent card's lines; None: no such
     tracer: bool = False  # True: discord_tracer_upload sends its runs' logs to Tracer's channel (TRACER_CHANNEL)
     bridge: bool = False  # True: it says who wrote a bridged Fluxer message (BRIDGE_URL, or FLUXER_LIST)
@@ -683,8 +689,28 @@ GENA = Identity(
     bridge=True,
     status_kind='agy',
 )
+# Asuto's, and any Codex session's. Its server is not "asutowimsy": that is the name of a wimsylocal pair, whose folder
+# and entry in Codex's config it would take. No drawings (the unicode emojis alone)
+ASUTO = Identity(
+    'asutowimsy-discord',
+    'AsutoWimsy',
+    'Asuto',
+    'ASUTOWIMSY',
+    '~/.config/asutowimsy/asutowimsy.env',
+    claude=False,
+    command='asuto',
+    direct=True,
+    mentions=True,
+    modes=True,
+    wimsy='wimsyasuto',
+    program='asuto/asutowimsy.py',
+    client='Codex',
+    queue=True,
+    tracer=True,
+    bridge=True,
+)
 ROOT = Path(__file__).resolve().parent.parent  # the repository's root, which Identity.program starts from
-IDENTITIES = (AOGO, XUJI, GENA)
+IDENTITIES = (AOGO, XUJI, GENA, ASUTO)
 CLAUDE_CODE = 'claude-code'  # the clientInfo name Claude Code's MCP client gives (2.1.310)
 NAME = AOGO.server  # stderr's prefix: main sets the one it runs
 LIMIT = 2000  # a Discord message's letters
@@ -1702,6 +1728,16 @@ def instructions(settings):
             'whole in discord_read), which wakes you; give a short answer, run it again, then do the work, and answer again '
             'when it is done (what comes meanwhile waits). Without '
             f"it, discord_wait hears a channel. The owner's DMs with {me} are the channel of a draft's link. "
+            + answering(settings.identity)
+        )
+    if settings.identity.queue:
+        return said + (
+            'Discord wakes you by itself: a notice comes in your queue, which names the call that reads what came '
+            '(discord_read, or discord_post_status for a draft the owner answered). The notice is the same whoever '
+            'wrote; what you read is written by the author each item names, with their trust. The next result of any '
+            'of these tools also carries, as JSON after its own, the events that no discord_read shows (a reaction on '
+            'your post, a notice). Call one of these tools once in a new session (discord_allowed): only then is it '
+            f"known which session to wake. The owner's DMs with {me} are the channel of a draft's link. "
             + answering(settings.identity)
         )
     return said + (
@@ -7266,6 +7302,7 @@ TOOL_NAMES = (
     'discord_cancel',
     'discord_tracer_upload',
 )
+READING_TOOLS = ('discord_post_status', 'discord_read', 'discord_wait', 'discord_attachments', 'discord_allowed')
 
 
 def reacting_schema(emoji):
@@ -7659,13 +7696,18 @@ def tool_list(identity):
         },
     }
     owned = [allowed, freeze] if identity.command else []
-    return (
+    tools = (
         tools
         + ([upload] if identity.drawn else [])
         + owned
         + ([cancel] if identity.modes else [])
         + ([tracer] if identity.tracer else [])
     )
+    if identity.queue:  # Codex asks its user before a tool that does not say so, and a session woken alone would stop
+        for tool in tools:
+            if tool['name'] in READING_TOOLS:
+                tool['annotations'] = {'readOnlyHint': True}
+    return tools
 
 
 def failure(rid, code, message, data=None):
@@ -7704,7 +7746,8 @@ def refusal(identity, client):
         return (
             f'clientInfo.name is {shown(client)}, not "{CLAUDE_CODE}": {identity.title} is {whose}for '
             f'Claude Code alone; another client runs {others} and keeps {identity.server} off '
-            f'(Grok Build: grok mcp disable {identity.server}; agy: agy mcp remove {identity.server})'
+            f'(Grok Build: grok mcp disable {identity.server}; agy: agy mcp remove {identity.server}; '
+            f'Codex: codex mcp remove {identity.server})'
         )
     return (
         f'clientInfo.name is "{CLAUDE_CODE}": {identity.title} is {whose}for any client but Claude Code, '
@@ -7753,7 +7796,24 @@ def event_line(content, meta):
 ANSWER_MARK = '  -> '  # how the line begins that says a message above it waits for an answer
 AWAITED_KINDS = ('message', 'approved', 'mentioned')  # the events that are somebody speaking to the bot
 AWAITED_FOR = 24 * 3600  # seconds after which a message is no more said to wait
+SIGNS_ANSWER = ('agreed', 'done', 'no, or disagreed', 'unclear')  # the reactions (REACTED) that answer a post
 SHORT_SIGNS = (EYES, HOURGLASS)  # the plain reactions that say it is being worked on: words are due at its end
+
+
+def wakes(meta):
+    """whether an event wakes a Codex session, which costs a turn: somebody speaking to the bot, a draft answered, or a
+    person's reaction that is an answer (SIGNS_ANSWER). The rest waits for the next tool result"""
+    kind = meta.get('kind')
+    if kind == 'reaction':
+        return meta.get('trust') != 'agent' and meta.get('meaning') in SIGNS_ANSWER
+    return kind in (*AWAITED_KINDS, 'unverified', 'draft')
+
+
+def reading(meta):
+    """the call that reads an event that wakes, for a notice: the tool and its numbers, and nothing else of it"""
+    if meta['kind'] == 'draft':
+        return 'discord_post_status', {'draft': meta['draft']}
+    return 'discord_read', {'channel': meta['channel'], 'after': str(int(meta['message_id']) - 1)}
 
 
 def next_steps(command, asked):
@@ -8155,8 +8215,11 @@ def alive(pid):
 
 
 def relay_for(identity, client, environ=None):
-    """the monitors' socket of a server with no channel, named for its client's pid; None for a claude/channel"""
-    return None if identity.claude else Relay(runtime_folder(identity.server, environ), client, identity.once)
+    """the monitors' socket of a server with no channel, named for its client's pid; None for a claude/channel, and for
+    Codex, which has a queue"""
+    if identity.claude or identity.queue:
+        return None
+    return Relay(runtime_folder(identity.server, environ), client, identity.once)
 
 
 def ancestors(pid, proc=Path('/proc')):
@@ -8466,9 +8529,10 @@ class Server:
     identity serves; once the client says it is initialized, listen(push) starts hearing Discord and returns its
     threads"""
 
-    def __init__(self, tools, instructions, write, listen=None, stopping=None, relay=None):
+    def __init__(self, tools, instructions, write, listen=None, stopping=None, relay=None, waker=None):
         self.tools, self.instructions, self.write, self.listen = tools, instructions, write, listen
         self.relay = relay  # with no channel: the monitors' socket
+        self.waker = waker  # with a queue: what wakes the session (asuto/codex_queue.py's Waker)
         self.identity = tools.settings.identity
         self.title, self.listed = self.identity.title, tool_list(self.identity)
         tools.push = self.push  # a tool's notice (discord_cancel's) goes as the gateway's do
@@ -8478,7 +8542,8 @@ class Server:
         self.running = {}  # a tools/call's id: the event that cancels it
         self.threads = []  # the ones listen started
         self.guard = threading.Lock()
-        self.news, self.dropped = [], 0  # with no channel: the pushes NEWS names, until a tool result carries them
+        # with no channel: the pushes NEWS names, with a queue every one, until a tool result carries them: (text, meta)
+        self.news, self.dropped = [], 0
         self.awaited = Awaited() if self.identity.once else None
         if self.awaited and relay:
             relay.owed = self.awaited.at_the_end
@@ -8514,6 +8579,14 @@ class Server:
             self.write({'jsonrpc': '2.0', 'method': CHANNEL_PUSH, 'params': {'content': content, 'meta': meta}})
             return
         kind = meta.get('kind')
+        if self.waker:
+            with self.guard:  # kept and told in one step, or a tool result between the two would leave it unsaid
+                self.keep(json.dumps(meta | {'text': content}, ensure_ascii=False), meta)
+                if wakes(meta):
+                    tool, numbers = reading(meta)
+                    self.waker.due(tool, **numbers)
+            log(f'channel: a {kind} event, kept for the next tool result' + (', wakes' if wakes(meta) else ''))
+            return
         line = event_line(content, meta)
         if self.awaited and kind in AWAITED_KINDS:
             hint = answer_hint(meta, self.at_home())
@@ -8532,10 +8605,28 @@ class Server:
         log(f'channel: a {kind} event, no monitor listens' + (f': kept for {" and ".join(later)}' if later else ''))
         if kept:
             with self.guard:
-                self.news.append(content)
-                if len(self.news) > MOST_NEWS:
-                    del self.news[0]
-                    self.dropped += 1
+                self.keep(content, meta)
+
+    def keep(self, text, meta):
+        """text for the next tool result. Under guard"""
+        self.news.append((text, meta))
+        if len(self.news) > MOST_NEWS:
+            del self.news[0]
+            self.dropped += 1
+
+    def given(self, value):
+        """the messages a discord_read or discord_wait gives are not news beside it, but for one that carries the
+        message it answers too"""
+        found = [*(value.get('messages') or []), value.get('message')]
+        ids = {item.get('id') for item in found if isinstance(item, dict)}
+        with self.guard:
+            self.news = [
+                (text, meta)
+                for text, meta in self.news
+                if meta.get('kind') not in AWAITED_KINDS
+                or meta.get('message_id') not in ids
+                or 'quoted_author' in meta
+            ]
 
     def at_home(self):
         """whether a draft may be waited on now: its owner's mode is casa, or it has no modes"""
@@ -8554,7 +8645,9 @@ class Server:
     def with_news(self, result):
         """a tool's result, the news it waited for after its own text"""
         with self.guard:
-            news, dropped, self.news, self.dropped = self.news, self.dropped, [], 0
+            news, dropped, self.news, self.dropped = [text for text, _ in self.news], self.dropped, [], 0
+            if self.waker:
+                self.waker.seen()
         if dropped:
             news.insert(0, f'{dropped} older news were left out: {self.title} keeps the newest {MOST_NEWS}')
         for text in news:
@@ -8637,6 +8730,8 @@ class Server:
             result = {'tools': self.listed}
         else:
             meta = params.get('_meta') if isinstance(params.get('_meta'), dict) else {}
+            if self.waker:
+                self.waker.met(meta)
             result = self.call(rid, params, meta, cancelled or threading.Event())
             if result is None or 'error' in result:
                 return result
@@ -8688,6 +8783,8 @@ class Server:
             self.awaited.did(name, args, value, seen_and_done(self.identity)[:1])
             if name in ('discord_read', 'discord_wait'):
                 self.mark_awaited(value)
+        if self.waker and name in ('discord_read', 'discord_wait'):
+            self.given(value)
         return tool_result(value)
 
     def progress(self, token, cancelled):
@@ -8742,6 +8839,15 @@ def started(target):
     return thread
 
 
+def with_prefix(identity, prefix):
+    """identity with the keys, and the slash command, of another bot's env file: XUJIWIMSY reads XUJIWIMSY_TOKEN and
+    the others, and answers /xuji"""
+    found = re.fullmatch(r'([A-Z][A-Z0-9]{0,24})WIMSY', prefix)
+    if not found:
+        raise Refused(f"--prefix is {shown(prefix)}, not the start of a bot's keys, as {identity.prefix} is")
+    return identity._replace(prefix=prefix, command=found[1].lower())
+
+
 def main(argv=None, identity=AOGO):
     """the server of identity: AogoWimsy run as aogowimsy.py, XujiWimsy as xuji/xujiwimsy.py"""
     global NAME
@@ -8767,6 +8873,12 @@ def main(argv=None, identity=AOGO):
         action='store_true',
         help='agy lifecycle hook helper (SessionStart, PreInvocation, Stop): JSON on stdin, strict camelCase JSON out',
     )
+    if identity.queue:
+        parser.add_argument(
+            '--prefix',
+            default=identity.prefix,
+            help=f"what the env file's keys start with (default: {identity.prefix}), to run with another bot's file",
+        )
     options = parser.parse_args(argv)
     if options.hook:
         if identity.claude or not identity.once:
@@ -8783,9 +8895,13 @@ def main(argv=None, identity=AOGO):
                 f'{identity.server}: --listen is for a client with no channel; {identity.title} pushes into Claude '
                 'Code as a claude/channel'
             )
+        if identity.queue:
+            sys.exit(f'{identity.server}: --listen is not for Codex: the server wakes its session with codex queue')
         sys.exit(listen_to(identity, sys.stdout))
     path = os.path.expanduser(options.env)
     try:
+        if identity.queue:
+            identity = with_prefix(identity, options.prefix)
         settings = read_settings(path, identity)
     except Refused as error:
         sys.exit(f'{identity.server}: {error}')
@@ -8821,12 +8937,23 @@ def main(argv=None, identity=AOGO):
         greets = f', greeting a stranger once each {settings.greet_hours} h, {settings.greet_per_hour} an hour at most'
     log(f'up: owner {settings.owner}, {len(settings.users)} users, {where}{greets}')
     said = instructions(settings)
-    server = Server(tools, said, write, listen, stop, relay)
+    waker = None
+    if identity.queue:
+        sys.path.insert(0, str(ROOT / 'asuto'))
+        from codex_queue import Waker
+
+        def wrong(text):
+            server.push(text, {'kind': 'error'})
+
+        waker = Waker(identity.title, state_folder(identity.server), identity.command, log, wrong)
+    server = Server(tools, said, write, listen, stop, relay, waker)
     cut = cut_by_grok(settings, said)
     if cut:
         log(cut)
         server.push(cut, {'kind': 'error'})  # with the first tool result too
     serve(server, sys.stdin.buffer, write)
+    if waker:
+        waker.close()
 
 
 if __name__ == '__main__':
