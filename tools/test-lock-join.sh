@@ -243,6 +243,12 @@ ok('gpu safety: supporting commit narrows VK_DRIVER_FILES/VK_ICD_FILENAMES to al
    and env_allow.get('MESA_VK_DEVICE_SELECT') == '8086:9bc8!'
    and 'intel_icd.x86_64.json' in env_allow.get('VK_DRIVER_FILES', '')
    and 'radeon_icd.x86_64.json' not in env_allow.get('VK_DRIVER_FILES', ''), str(env_allow))
+empty_icd_dir = os.path.join(tmp, 'empty-icds')
+os.makedirs(empty_icd_dir, exist_ok=True)
+env_no_icd = lj.build_gpu_env_vars(['8086:9bc8'], src_dir=new_src, work_dir=tmp, icd_dirs=(empty_icd_dir,))
+ok('gpu safety: missing vendor ICD fails closed to nonexistent VK_DRIVER_FILES/VK_ICD_FILENAMES sentinel',
+   '.no-vk-icd-sentinel.json' in env_no_icd.get('VK_DRIVER_FILES', '')
+   and env_no_icd.get('VK_ICD_FILENAMES') == env_no_icd.get('VK_DRIVER_FILES'), str(env_no_icd))
 
 # Owner-walk trust check up to /
 import stat as _stat
@@ -668,16 +674,16 @@ owners_rw = os.path.join(tmp, 'owners_rw')
 open(owners_rw, 'w').write('owner1 ' + pub_own + '\n')
 os.chmod(owners_rw, 0o644)
 
-# Board MUST refuse user-owned 0444 owners_signers WITHOUT --skip-owner-check-for-test
+# Board MUST refuse user-owned 0444 owners_signers WITHOUT --skip-owner-check-for-test (even if ambient env var is set!)
 owners_ro_tmp = os.path.join(tmp, 'owners_ro_owned')
 open(owners_ro_tmp, 'w').write('owner1 ' + pub_own + '\n')
 os.chmod(owners_ro_tmp, 0o444)
 r_own_ref = subprocess.run(
     [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
      '--db', os.path.join(tmp, 'ref_own.db'), '--owners-signers', owners_ro_tmp, '--port', '0'],
-    capture_output=True, text=True, timeout=10,
+    capture_output=True, text=True, env=dict(os.environ, SWARM_BOARD_SKIP_OWNER_CHECK='1'), timeout=10,
 )
-ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for-test', r_own_ref.returncode == 2, r_own_ref.stderr)
+ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for-test (ignores ambient env)', r_own_ref.returncode == 2, r_own_ref.stderr)
 
 # Board MUST still refuse 0644 writable owners_signers even WITH --skip-owner-check-for-test
 r_ref = subprocess.run(
@@ -1058,6 +1064,45 @@ try:
        notrun_reasons={'sub_linux': 'unregistered'})[0])
     ok('board: Linux/FreeBSD differing subsets agree on intersection without false dispute',
        r_sub.get('job_state') == 'done' and r_sub.get('trust_state') == 'verified', str(r_sub))
+
+    # 3c. 0-overlap dual-run: pass vs partial(all notrun) AND disjoint fail vs pass MUST stay unverified (NEVER false verified!)
+    def run_zero_overlap(name, t1_map, st1, t2_map, st2, nr2=None):
+        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^' + name, k_req)
+        _, rj = req_json(urlB + '/api/v1/jobs', 'POST', jt)
+        jid = rj['job_id']
+        time.sleep(2.1)
+        _, l1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w1)[0])
+        _, l2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w3)[0])
+        p1 = sum(1 for v in t1_map.values() if v[0] == 'pass')
+        f1 = sum(1 for v in t1_map.values() if v[0] == 'fail')
+        n1 = sum(1 for v in t1_map.values() if v[0] == 'notrun')
+        req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+            'lease_id': l1['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st1,
+            'total': len(t1_map), 'passed': p1, 'failed': f1, 'skipped': 0, 'notrun': n1,
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+        }, t1_map, [], k_w1)[0])
+        p2 = sum(1 for v in t2_map.values() if v[0] == 'pass')
+        f2 = sum(1 for v in t2_map.values() if v[0] == 'fail')
+        n2 = sum(1 for v in t2_map.values() if v[0] == 'notrun')
+        _, r2 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+            'lease_id': l2['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st2,
+            'total': len(t2_map), 'passed': p2, 'failed': f2, 'skipped': 0, 'notrun': n2,
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 2', 'isa': ['avx2'],
+        }, t2_map, [], k_w3, notrun_reasons=nr2)[0])
+        return r2
+
+    r_zo1 = run_zero_overlap(
+        'zo1', {'zo1_a': ('pass', 0.4)}, 'pass',
+        {'zo1_a': ('notrun', 0.0)}, 'partial', nr2={'zo1_a': 'needs_gpu'},
+    )
+    ok('board: 0-overlap pass vs partial(all notrun) stays unverified (no false verified)',
+       r_zo1.get('job_state') == 'done' and r_zo1.get('trust_state') == 'unverified', str(r_zo1))
+    r_zo2 = run_zero_overlap(
+        'zo2', {'zo2_a': ('fail', 0.4)}, 'fail',
+        {'zo2_b': ('pass', 0.4)}, 'pass',
+    )
+    ok('board: 0-overlap disjoint fail vs pass stays unverified (no false verified)',
+       r_zo2.get('job_state') == 'done' and r_zo2.get('trust_state') == 'unverified', str(r_zo2))
 
     # 4. Same-ISA 2-vs-1 tie-breaker: 1st mismatch WARNS (stays approved, names test), 2nd mismatch SUSPENDS!
     k_w4, pub_w4, _ = gen_key('w4')

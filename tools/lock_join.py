@@ -657,9 +657,10 @@ def probe_pci_gpus():
     return found
 
 
-def probe_vulkan(allow_gpu=()):
+def probe_vulkan(allow_gpu=(), icd_dirs=VULKAN_ICD_DIRS):
     """Check hardware Vulkan availability ONLY when allow_gpu contains at least one PCI vendor:device ID
     matching a local PCI GPU. When allow_gpu is empty (default), NEVER opens DRM/GPU devices or vulkaninfo."""
+    sp = _load_proto()
     allowed = parse_allow_gpu_list(allow_gpu)
     pci_gpus = probe_pci_gpus()
     if not allowed:
@@ -675,9 +676,14 @@ def probe_vulkan(allow_gpu=()):
         return False, pci_gpus, matched, 'vulkaninfo not installed'
     if len(pci_gpus) > 1 and len(matched) != 1:
         return False, pci_gpus, matched, 'multi-GPU host requires pinning a single vendor:device in allow_gpu before Vulkan probe'
+    icds = find_vendor_vulkan_icds(matched, icd_dirs=icd_dirs)
+    icd_val = os.pathsep.join(icds) if icds else _no_vk_sentinel()
     try:
-        probe_env = dict(os.environ)
-        probe_env['MESA_VK_DEVICE_SELECT'] = matched[0] + '!'
+        probe_env = sp.clean_env({
+            'MESA_VK_DEVICE_SELECT': matched[0] + '!',
+            'VK_DRIVER_FILES': icd_val,
+            'VK_ICD_FILENAMES': icd_val,
+        })
         r = subprocess.run([vkinfo, '--summary'], capture_output=True, text=True, env=probe_env, timeout=10)
         if r.returncode != 0:
             return False, pci_gpus, matched, 'vulkaninfo returned rc=%d' % r.returncode
@@ -715,9 +721,10 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     st = _load_shared_test()
     if not build_dir or not os.path.isdir(build_dir):
         return {}
+    bench_env = sp.clean_env(build_gpu_env_vars(allow_gpu, src_dir=src_dir))
     ct = subprocess.run(
         ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=sp.clean_env(), timeout=60,
+        capture_output=True, text=True, env=bench_env, timeout=60,
     )
     if ct.returncode != 0:
         return {}
@@ -736,7 +743,6 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     if not chosen:
         return {}
     rx = '^(%s)$' % '|'.join(re.escape(n) for n in chosen)
-    bench_env = sp.clean_env(build_gpu_env_vars(allow_gpu))
     xml_path = None
     try:
         fd, xml_path = tempfile.mkstemp(prefix='xspe-probe-', suffix='.xml')
@@ -1499,6 +1505,10 @@ def build_gpu_env_vars(allow_gpu, src_dir=None, work_dir=None, icd_dirs=VULKAN_I
         joined = os.pathsep.join(icds)
         env['VK_DRIVER_FILES'] = joined
         env['VK_ICD_FILENAMES'] = joined
+    else:
+        # Fail closed: never leave VK_DRIVER_FILES unset (which would scan all system ICDs!)
+        env['VK_DRIVER_FILES'] = no_vk
+        env['VK_ICD_FILENAMES'] = no_vk
     return env
 
 
