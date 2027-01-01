@@ -3,17 +3,24 @@
 """swarm_board.py: zero-trust stdlib HTTP + SQLite (WAL) task board for xspe swarm.
 
 Binds 127.0.0.1 only by default (opt-in --trust-proxy-header behind a reverse
-proxy), verifies all 6 OpenSSH `ssh-keygen -Y` namespaces via `swarm_proto.py`
-with bounded verification concurrency, deduplicates messages by
-`msg_id = sha256(payload)` until expiry (no monotonic `seq`), enforces read-only
-`owners_signers` for `ADMIN` actions, per-IP/per-key rate limits, 60 s
-requester-owner claim priority, randomized lease pings with stale-lease expiry
-and 2-return flagging, dynamic peer-median machine speeds (zero hardcoded
-weights), blind cross-owner dual-run auditing with 10-min same-owner fallback,
-ISA-aware divergence vs same-ISA 2-vs-1 tie-breaker suspension, and known-answer
-canaries.
+proxy), enforces per-connection socket timeouts, bounded handler concurrency
+(excess connections rejected with HTTP 503), bounded request body size (HTTP
+413), per-IP failed-signature rate limiting (HTTP 429), verifies all 6 OpenSSH
+`ssh-keygen -Y` namespaces via `swarm_proto.py` with bounded verification
+concurrency, deduplicates messages by `msg_id = sha256(payload)` until expiry
+(no monotonic `seq`), enforces owner-based read-only checks up to `/` on
+`owners_signers` for `ADMIN` actions, refuses duplicate approved worker names,
+cancels a revoked requester's open jobs atomically, enforces 60 s requester-
+owner claim priority, randomized lease pings with stale-lease expiry and
+2-return flagging, bounded per-(worker, test) timings (last 20) with cached
+peer-median machine speeds (zero hardcoded weights), blind cross-owner dual-run
+auditing with 10-min same-owner fallback, intersection-only comparison of
+actually-executed tests, ISA-aware divergence vs same-ISA 2-vs-1 warn-first /
+suspend-second tie-breaking naming exact disagreeing tests, known-answer
+canaries, privacy-minimized public `/api/v1/status`, and local `--status` CLI.
 """
 import argparse
+import concurrent.futures
 import hashlib
 import http.server
 import importlib.util
@@ -24,6 +31,7 @@ import random
 import re
 import secrets
 import signal
+import socket
 import sqlite3
 import stat
 import statistics
@@ -41,10 +49,16 @@ DEFAULT_BIND = '127.0.0.1'
 DEFAULT_PORT = 8787
 DEFAULT_AUDIT_RATE = 0.10
 DEFAULT_MAX_VERIFY_CONCURRENCY = 4
+DEFAULT_MAX_WORKERS = 32
+DEFAULT_SOCKET_TIMEOUT_SEC = 15.0
+MAX_HTTP_BODY_BYTES = 256 * 1024
+MAX_TIMINGS_PER_WORKER_TEST = 20
 DEFAULT_MAX_JOINS_PER_IP_DAY = 3
 DEFAULT_MAX_PENDING_JOINS = 50
 DEFAULT_MAX_JOBS_PER_KEY_HOUR = 60
 DEFAULT_MAX_OPEN_JOBS_PER_OWNER = 20
+DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR = 20
+BAD_SIG_WINDOW_SEC = 3600
 
 INCONCLUSIVE_STATUSES = frozenset(('timeout', 'aborted_low_ram', 'refused'))
 AUTH_ERROR_CODES = frozenset((
@@ -99,22 +113,123 @@ def _safe_principal_label(fp):
     return 'k_' + hashlib.sha256(fp.encode('ascii')).hexdigest()[:32]
 
 
-def check_owners_signers_readonly(path, allow_writable=False):
-    """Verify owners_signers exists, parses >=1 signer, and is read-only unless overridden for tests."""
+def _uid_can_write(st_res, eff_uid, use_os_access, path):
+    """Return True if eff_uid can write PATH based on stat bits (and os.access when eff_uid is live)."""
+    if use_os_access and os.access(path, os.W_OK):
+        return True
+    mode = stat.S_IMODE(st_res.st_mode)
+    if eff_uid == 0:
+        return True
+    if st_res.st_uid == eff_uid and (mode & stat.S_IWUSR):
+        return True
+    if mode & stat.S_IWOTH:
+        return True
+    return False
+
+
+def _walk_ancestors_to_root(start_path):
+    """Yield every ancestor directory of START_PATH walking all the way up to `/`."""
+    cur = os.path.dirname(os.path.abspath(start_path))
+    while True:
+        yield cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def _walk_path_components(abs_path):
+    """Yield each path prefix from ABS_PATH up to `/` (without dereferencing symlinks)."""
+    cur = os.path.abspath(abs_path)
+    while True:
+        yield cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+
+def check_owners_signers_readonly(path, allow_writable=False, euid=None, skip_owner_check=None):
+    """Verify owners_signers exists, parses >=1 valid signer, and is read-only and NOT owned by
+    the board's effective user (nor any ancestor directory or symlink component walking all the
+    way up to `/`).
+
+    Test hooks (NEVER enabled by default):
+      - `allow_writable=True` (`--allow-writable-for-test`): skips file/ancestor permission & owner checks.
+      - `euid=<int>`: injectable effective UID for unit tests.
+      - `skip_owner_check=True` or env `SWARM_BOARD_SKIP_OWNER_CHECK=1`: keeps file-level read-only
+        check on `owners_signers` while skipping the owner/ancestor walk up to `/` (for non-root
+        temp-directory integration tests).
+    """
     sp = _load_proto()
     if not os.path.isfile(path):
         raise StartupError('owners_signers does not exist: %s' % path)
-    real = os.path.realpath(path)
+
+    abs_p = os.path.abspath(path)
+    real = os.path.realpath(abs_p)
+    if not os.path.isfile(real):
+        raise StartupError('owners_signers resolved target is not a regular file: %s' % path)
+
     if not allow_writable:
+        live_euid = os.geteuid() if hasattr(os, 'geteuid') else -1
+        eff_uid = live_euid if euid is None else int(euid)
+        use_os_access = (euid is None)
+        if skip_owner_check is None:
+            skip_owner_check = (os.environ.get('SWARM_BOARD_SKIP_OWNER_CHECK') == '1')
+
         st = os.stat(real)
         if (st.st_mode & 0o022) != 0:
             raise StartupError('owners_signers must not be group/world-writable (mode %04o): %s' % (
                 stat.S_IMODE(st.st_mode), path))
-        if os.access(real, os.W_OK):
+        if _uid_can_write(st, eff_uid, use_os_access, real):
             raise StartupError(
                 'owners_signers must be read-only to the board process (pass --allow-writable-for-test in tests): %s'
                 % path
             )
+
+        if not skip_owner_check:
+            if st.st_uid == eff_uid:
+                raise StartupError(
+                    'owners_signers must not be owned by effective uid %d (even if 0444): %s'
+                    % (eff_uid, path)
+                )
+            # Check symlink components along the un-resolved path
+            for comp in _walk_path_components(abs_p):
+                try:
+                    lst = os.lstat(comp)
+                except OSError as exc:
+                    raise StartupError('cannot lstat %s: %s' % (comp, exc))
+                if stat.S_ISLNK(lst.st_mode) and lst.st_uid == eff_uid:
+                    raise StartupError(
+                        'symlink component %s for owners_signers is owned by effective uid %d'
+                        % (comp, eff_uid)
+                    )
+            # Walk EVERY ancestor directory of both abs_p and real up to `/`
+            checked = set()
+            for root_target in (real, abs_p):
+                for anc in _walk_ancestors_to_root(root_target):
+                    if anc in checked:
+                        continue
+                    checked.add(anc)
+                    pst = os.stat(anc)
+                    if pst.st_uid == eff_uid:
+                        raise StartupError(
+                            'ancestor directory %s of owners_signers is owned by effective uid %d'
+                            % (anc, eff_uid)
+                        )
+                    is_sticky = bool(pst.st_mode & stat.S_ISVTX)
+                    if not is_sticky:
+                        if (pst.st_mode & 0o022) != 0:
+                            raise StartupError(
+                                'ancestor directory %s of owners_signers is group/world-writable (mode %04o)'
+                                % (anc, stat.S_IMODE(pst.st_mode))
+                            )
+                        if _uid_can_write(pst, eff_uid, use_os_access, anc):
+                            raise StartupError(
+                                'ancestor directory %s of owners_signers is writable by effective uid %d'
+                                % (anc, eff_uid)
+                            )
+
     by_p, _by_fp = sp.load_allowed_signers_fps(real)
     if not by_p:
         raise StartupError('owners_signers has no valid ssh-ed25519 entries: %s' % path)
@@ -135,43 +250,126 @@ def validate_bind_host(host, allow_non_loopback=False):
     return str(addr)
 
 
-def _results_agree(r1, r2):
-    """Compare two definitive results on {test_name: pass|fail|skipped}, treating timeout as inconclusive."""
+def _unpack_test_entry(entry):
+    """Normalize a per-test entry from swarm_proto / JSON into (status, secs, reason)."""
+    if isinstance(entry, dict):
+        st = entry.get('status')
+        secs = float(entry.get('secs', entry.get('elapsed_s', 0.0)) or 0.0)
+        reason = str(entry.get('reason') or '')
+        return st, secs, reason
+    if isinstance(entry, (list, tuple)):
+        if len(entry) >= 3:
+            return entry[0], float(entry[1]), str(entry[2] or '')
+        if len(entry) == 2:
+            return entry[0], float(entry[1]), ''
+        if len(entry) == 1:
+            return entry[0], 0.0, ''
+    return None, 0.0, ''
+
+
+def _serialize_test_entry(entry):
+    st, secs, reason = _unpack_test_entry(entry)
+    if reason:
+        return [st, float(secs), reason]
+    return [st, float(secs)]
+
+
+def _compare_results(r1, r2):
+    """Compare two definitive results ONLY on the intersection of tests that BOTH machines
+    actually executed (`status != 'notrun'` and `status != 'timeout'`).
+
+    Tests run by only one side or marked `notrun` on either side are reported separately
+    so honest OS/platform differences (e.g. Linux vs FreeBSD test registration) never
+    trigger false disputes or worker penalties.
+    """
     t1 = r1.get('tests') or {}
     t2 = r2.get('tests') or {}
-    if t1 or t2:
-        all_names = set(t1) | set(t2)
-        compared = 0
-        for name in all_names:
-            e1 = t1.get(name)
-            e2 = t2.get(name)
-            s1 = e1[0] if isinstance(e1, (list, tuple)) and e1 else None
-            s2 = e2[0] if isinstance(e2, (list, tuple)) and e2 else None
-            if s1 == 'timeout' or s2 == 'timeout':
-                continue
-            if s1 not in ('pass', 'fail', 'skipped') or s2 not in ('pass', 'fail', 'skipped'):
-                if s1 != s2:
-                    return False
-                continue
-            compared += 1
+    all_names = sorted(set(t1) | set(t2))
+
+    shared_tests = []
+    mismatched_tests = []
+    only_side_1 = []
+    only_side_2 = []
+    notrun_tests = []
+    inconclusive_tests = []
+
+    executed = ('pass', 'fail', 'skipped')
+
+    for name in all_names:
+        s1 = _unpack_test_entry(t1[name])[0] if name in t1 else None
+        s2 = _unpack_test_entry(t2[name])[0] if name in t2 else None
+
+        if s1 == 'notrun' or s2 == 'notrun':
+            notrun_tests.append(name)
+            continue
+        if s1 is None and s2 is not None:
+            only_side_2.append(name)
+            continue
+        if s2 is None and s1 is not None:
+            only_side_1.append(name)
+            continue
+        if s1 == 'timeout' or s2 == 'timeout':
+            inconclusive_tests.append(name)
+            continue
+        if s1 in executed and s2 in executed:
+            shared_tests.append(name)
             if s1 != s2:
-                return False
-        if compared > 0:
-            return True
-    return r1.get('status') == r2.get('status')
+                mismatched_tests.append(name)
+        else:
+            inconclusive_tests.append(name)
+
+    if shared_tests:
+        agree = (len(mismatched_tests) == 0)
+    elif t1 or t2:
+        # Both sides reported per-test entries, but zero tests overlapped as executed on both sides.
+        # Only disagree if one side hit a hard build/configure/runner failure while the other passed.
+        hard_fail = ('build_failed', 'configure_failed', 'runner_failed')
+        st1, st2 = r1.get('status'), r2.get('status')
+        if (st1 in hard_fail) != (st2 in hard_fail):
+            agree = False
+            mismatched_tests = ['status:%s!=%s' % (st1, st2)]
+        else:
+            agree = True
+    else:
+        st1, st2 = r1.get('status'), r2.get('status')
+        agree = (st1 == st2)
+        if not agree:
+            mismatched_tests = ['status:%s!=%s' % (st1, st2)]
+
+    return {
+        'agree': agree,
+        'shared_count': len(shared_tests),
+        'mismatched_tests': mismatched_tests,
+        'only_side_1': only_side_1,
+        'only_side_2': only_side_2,
+        'notrun_tests': notrun_tests,
+        'inconclusive_tests': inconclusive_tests,
+    }
+
+
+def _results_agree(r1, r2):
+    """Return True iff two definitive results agree on all tests actually executed by both."""
+    return bool(_compare_results(r1, r2)['agree'])
+
+
+def _canary_mismatches(expected, parsed_result):
+    """Return sorted list of canary test names that failed to match expected ground truth."""
+    tests = parsed_result.get('tests') or {}
+    bad = []
+    for tname, exp_status in sorted(expected.items()):
+        entry = tests.get(tname)
+        if not entry:
+            bad.append(tname)
+            continue
+        got_status = _unpack_test_entry(entry)[0]
+        if got_status != exp_status:
+            bad.append(tname)
+    return bad
 
 
 def _canary_matches(expected, parsed_result):
     """Check deterministic canary ground truth {test_name: pass|fail} against a definitive RESULT."""
-    tests = parsed_result.get('tests') or {}
-    for tname, exp_status in expected.items():
-        entry = tests.get(tname)
-        if not entry:
-            return False
-        got_status = entry[0]
-        if got_status != exp_status:
-            return False
-    return True
+    return len(_canary_mismatches(expected, parsed_result)) == 0
 
 
 SCHEMA_SQL = """
@@ -188,6 +386,8 @@ CREATE TABLE IF NOT EXISTS keys (
     last_verified_at INTEGER NOT NULL DEFAULT 0,
     last_ping_at INTEGER NOT NULL DEFAULT 0,
     last_ping_json TEXT NOT NULL DEFAULT '{}',
+    warn_count INTEGER NOT NULL DEFAULT 0,
+    warnings_json TEXT NOT NULL DEFAULT '[]',
     suspend_reason TEXT NOT NULL DEFAULT '',
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
@@ -217,6 +417,7 @@ CREATE TABLE IF NOT EXISTS jobs (
     returns INTEGER NOT NULL DEFAULT 0,
     state TEXT NOT NULL DEFAULT 'open',
     trust_state TEXT NOT NULL DEFAULT 'pending',
+    comparison_json TEXT NOT NULL DEFAULT '{}',
     updated_at INTEGER NOT NULL
 );
 
@@ -249,6 +450,7 @@ CREATE TABLE IF NOT EXISTS results (
     failed INTEGER NOT NULL,
     skipped INTEGER NOT NULL,
     notrun INTEGER NOT NULL,
+    truncated_count INTEGER NOT NULL DEFAULT 0,
     elapsed_s REAL NOT NULL,
     peak_rss_mb INTEGER NOT NULL,
     log_sha256 TEXT NOT NULL,
@@ -279,12 +481,15 @@ CREATE TABLE IF NOT EXISTS rate_limits (
     ts INTEGER NOT NULL
 );
 
+CREATE UNIQUE INDEX IF NOT EXISTS idx_keys_approved_principal
+    ON keys(principal) WHERE status = 'approved';
 CREATE INDEX IF NOT EXISTS idx_leases_job_state ON leases(job_id, state);
 CREATE INDEX IF NOT EXISTS idx_leases_active_exp ON leases(state, expires_at);
 CREATE INDEX IF NOT EXISTS idx_results_job ON results(job_id);
 CREATE INDEX IF NOT EXISTS idx_results_worker ON results(worker_fp, received_at);
+CREATE INDEX IF NOT EXISTS idx_timings_worker_test_rec
+    ON test_timings(worker_fp, test_name, recorded_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_timings_test ON test_timings(test_name);
-CREATE INDEX IF NOT EXISTS idx_timings_worker ON test_timings(worker_fp);
 CREATE INDEX IF NOT EXISTS idx_seen_exp ON seen_msgs(expires_at);
 CREATE INDEX IF NOT EXISTS idx_rate_bucket_ts ON rate_limits(bucket, ts);
 """
@@ -296,7 +501,7 @@ class SwarmBoard:
     def __init__(
         self,
         db_path,
-        owners_signers,
+        owners_signers='',
         *,
         audit_rate=DEFAULT_AUDIT_RATE,
         owner_priority_sec=None,
@@ -309,12 +514,13 @@ class SwarmBoard:
         max_pending_joins=DEFAULT_MAX_PENDING_JOINS,
         max_jobs_per_key_hour=DEFAULT_MAX_JOBS_PER_KEY_HOUR,
         max_open_jobs_per_owner=DEFAULT_MAX_OPEN_JOBS_PER_OWNER,
+        max_bad_sigs_per_ip_hour=DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR,
         clock=None,
     ):
         sp = _load_proto()
         self.sp = sp
         self.db_path = os.path.abspath(db_path)
-        self.owners_signers = os.path.realpath(owners_signers)
+        self.owners_signers = os.path.realpath(owners_signers) if owners_signers else ''
         self.audit_rate = max(0.0, min(1.0, float(audit_rate)))
         self.owner_priority_sec = int(sp.OWNER_PRIORITY_SEC if owner_priority_sec is None else owner_priority_sec)
         self.cross_owner_fallback_sec = int(
@@ -327,9 +533,12 @@ class SwarmBoard:
         self.max_pending_joins = max(1, int(max_pending_joins))
         self.max_jobs_per_key_hour = max(1, int(max_jobs_per_key_hour))
         self.max_open_jobs_per_owner = max(1, int(max_open_jobs_per_owner))
+        self.max_bad_sigs_per_ip_hour = max(1, int(max_bad_sigs_per_ip_hour))
         self._clock = clock or (lambda: int(time.time()))
         self.verify_sem = threading.Semaphore(max(1, int(max_verify_concurrency)))
         self._lock = threading.RLock()
+        self._weights_cache = None
+        self._weights_dirty = True
 
         parent = os.path.dirname(self.db_path)
         if parent:
@@ -344,6 +553,20 @@ class SwarmBoard:
             self.conn.execute('PRAGMA foreign_keys=ON')
             self.conn.execute('PRAGMA busy_timeout=5000')
             self.conn.executescript(SCHEMA_SQL)
+            self._ensure_migrations()
+
+    def _ensure_migrations(self):
+        """Ensure newer columns exist when opening an already-initialized SQLite DB."""
+        migrations = (
+            ('keys', 'warn_count', "INTEGER NOT NULL DEFAULT 0"),
+            ('keys', 'warnings_json', "TEXT NOT NULL DEFAULT '[]'"),
+            ('jobs', 'comparison_json', "TEXT NOT NULL DEFAULT '{}'"),
+            ('results', 'truncated_count', "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for tbl, col, ddl in migrations:
+            cols = {r['name'] for r in self.conn.execute('PRAGMA table_info(%s)' % tbl).fetchall()}
+            if col not in cols:
+                self.conn.execute('ALTER TABLE %s ADD COLUMN %s %s' % (tbl, col, ddl))
 
     def now(self):
         return int(self._clock())
@@ -430,21 +653,49 @@ class SwarmBoard:
             'INSERT INTO rate_limits(bucket, ts) VALUES (?, ?)', (bucket, int(ts)),
         )
 
+    def _check_bad_sig_rate_limit(self, client_ip, now):
+        if not client_ip:
+            return
+        bucket = 'bad_sig_ip:' + str(client_ip)
+        with self._lock:
+            cnt = self._count_rate(bucket, now - BAD_SIG_WINDOW_SEC)
+        if cnt >= self.max_bad_sigs_per_ip_hour:
+            raise BoardError(
+                429, 'bad_signature_rate_limited',
+                'too many failed signature verifications from IP',
+            )
+
+    def _record_bad_sig(self, client_ip, now):
+        if not client_ip:
+            return
+        bucket = 'bad_sig_ip:' + str(client_ip)
+        with self._lock:
+            self._begin_immediate()
+            try:
+                self._add_rate(bucket, now)
+                self._commit()
+            except BaseException:
+                self._rollback()
+                raise
+
     def _snapshot_known_pubkeys(self):
         with self._lock:
             rows = self.conn.execute('SELECT fp, pubkey FROM keys').fetchall()
         return [(_safe_principal_label(r['fp']), r['pubkey']) for r in rows]
 
     def _verify_msg(self, raw_text, msg_type, *, allowed_signers=None, pubkeys=None,
-                    self_signed=False, job_mode='submit', now=None):
-        """Run swarm_proto.parse_and_verify outside DB write lock and map errors to BoardError."""
+                    self_signed=False, job_mode='submit', now=None, client_ip=None):
+        """Run swarm_proto.parse_and_verify outside DB write lock, rate-limit repeated bad
+        signatures per IP, and map errors to BoardError."""
+        ts_now = self.now() if now is None else int(now)
+        self._check_bad_sig_rate_limit(client_ip, ts_now)
         try:
             return self.sp.parse_and_verify(
                 raw_text, msg_type,
                 allowed_signers=allowed_signers,
                 pubkeys=pubkeys,
                 self_signed=self_signed,
-                now=now,
+                now=ts_now,
                 job_mode=job_mode,
                 sem=self.verify_sem,
             )
@@ -455,8 +706,10 @@ class SwarmBoard:
                 'delta_s': ce.delta_s,
             })
         except self.sp.ProtoError as pe:
-            status = 403 if pe.code in AUTH_ERROR_CODES else 400
-            raise BoardError(status, pe.code, pe.detail)
+            if pe.code in AUTH_ERROR_CODES:
+                self._record_bad_sig(client_ip, ts_now)
+                raise BoardError(403, pe.code, pe.detail)
+            raise BoardError(400, pe.code, pe.detail)
 
     def _get_job_slot_occupancy(self, job_id):
         """Return (active_by_slot, filled_by_slot, participated_fps, participated_owners).
@@ -489,9 +742,33 @@ class SwarmBoard:
 
         return active_by_slot, filled_by_slot, participated_fps, participated_owners
 
-    def _compute_weights_locked(self):
+    def _record_timing_and_prune(self, test_name, worker_fp, elapsed_s, now):
+        """Insert one timing sample and prune older rows to keep ONLY the last 20 per
+        (worker_fp, test_name). Must be called inside BEGIN IMMEDIATE."""
+        tname = str(test_name)
+        self.conn.execute(
+            'INSERT INTO test_timings(test_name, worker_fp, elapsed_s, recorded_at) VALUES (?, ?, ?, ?)',
+            (tname, worker_fp, float(elapsed_s), int(now)),
+        )
+        self.conn.execute(
+            """DELETE FROM test_timings
+               WHERE worker_fp = ? AND test_name = ?
+                 AND id NOT IN (
+                     SELECT id FROM test_timings
+                     WHERE worker_fp = ? AND test_name = ?
+                     ORDER BY recorded_at DESC, id DESC
+                     LIMIT ?
+                 )""",
+            (worker_fp, tname, worker_fp, tname, MAX_TIMINGS_PER_WORKER_TEST),
+        )
+        self._weights_dirty = True
+
+    def _compute_weights_locked(self, force=False):
         """Compute per-test median durations and per-machine median relative speeds dynamically
-        from observed `test_timings` of approved workers (zero hardcoded weights)."""
+        from bounded `test_timings` of approved workers (cached between mutations)."""
+        if not force and not self._weights_dirty and self._weights_cache is not None:
+            return self._weights_cache
+
         rows = self.conn.execute(
             """SELECT tt.test_name, tt.worker_fp, tt.elapsed_s
                FROM test_timings tt
@@ -540,11 +817,13 @@ class SwarmBoard:
             speeds_by_fp[wfp] = spd
             speeds_by_principal[principal] = spd
 
-        return speeds_by_fp, speeds_by_principal, test_ref
+        self._weights_cache = (speeds_by_fp, speeds_by_principal, test_ref)
+        self._weights_dirty = False
+        return self._weights_cache
 
     def _recompute_and_store_speeds(self):
         """Must be called inside an active BEGIN IMMEDIATE transaction."""
-        speeds_by_fp, _sp, _tr = self._compute_weights_locked()
+        speeds_by_fp, _sp, _tr = self._compute_weights_locked(force=True)
         for wfp, spd in speeds_by_fp.items():
             self.conn.execute('UPDATE keys SET speed = ? WHERE fp = ?', (spd, wfp))
 
@@ -568,6 +847,35 @@ class SwarmBoard:
             return round(max(0.1, sum(matched)), 2)
         return round(global_med, 2)
 
+    def _append_worker_warning(self, worker_fp, job_id, reason, tests, now):
+        """Increment warn_count and record exact disagreeing test name(s) in keys.warnings_json.
+        Must run inside BEGIN IMMEDIATE. Returns new warn_count."""
+        krow = self.conn.execute(
+            'SELECT warn_count, warnings_json FROM keys WHERE fp = ?', (worker_fp,),
+        ).fetchone()
+        cur_cnt = int(krow['warn_count']) if krow else 0
+        try:
+            cur_list = json.loads((krow['warnings_json'] if krow else '[]') or '[]')
+            if not isinstance(cur_list, list):
+                cur_list = []
+        except ValueError:
+            cur_list = []
+        new_cnt = cur_cnt + 1
+        cur_list.append({
+            'ts': int(now),
+            'job_id': int(job_id),
+            'reason': str(reason),
+            'tests': list(tests),
+        })
+        # Bound stored warning history per worker to last 50 entries
+        if len(cur_list) > 50:
+            cur_list = cur_list[-50:]
+        self.conn.execute(
+            'UPDATE keys SET warn_count = ?, warnings_json = ?, updated_at = ? WHERE fp = ?',
+            (new_cnt, json.dumps(cur_list, sort_keys=True), now, worker_fp),
+        )
+        return new_cnt
+
     def _suspend_worker_and_invalidate(self, worker_fp, reason, now, exclude_result_id=None):
         """Suspend worker, cancel its active leases, and mark its results since last_verified_at
         as unconfirmed. Must run inside BEGIN IMMEDIATE."""
@@ -584,6 +892,7 @@ class SwarmBoard:
             "UPDATE leases SET state = 'cancelled' WHERE worker_fp = ? AND state = 'active'",
             (worker_fp,),
         )
+        self._weights_dirty = True
 
         if exclude_result_id is not None:
             affected = self.conn.execute(
@@ -618,7 +927,7 @@ class SwarmBoard:
 
     # ---- Endpoint 2: POST /api/v1/join ----
 
-    def handle_join(self, raw_text, client_ip):
+    def handle_join(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         bucket = 'join_ip:' + str(client_ip)
         # Pre-check IP rate limit & pending cap BEFORE spawning ssh-keygen (anti-DoS)
@@ -629,7 +938,7 @@ class SwarmBoard:
             if pend >= self.max_pending_joins:
                 raise BoardError(429, 'too_many_pending_joins', 'pending join queue is full')
 
-        verified = self._verify_msg(raw_text, 'JOIN', self_signed=True, now=now)
+        verified = self._verify_msg(raw_text, 'JOIN', self_signed=True, now=now, client_ip=client_ip)
         parsed = verified['parsed']
         fp = verified['fp']
         if fp != parsed['fp']:
@@ -648,6 +957,8 @@ class SwarmBoard:
             'vulkan': parsed['vulkan'],
             'quiet_utc': parsed['quiet_utc'],
         }
+        if 'threads' in parsed:
+            caps['threads'] = parsed['threads']
         caps_json = json.dumps(caps, sort_keys=True)
         probe_json = json.dumps(parsed['probe_tests'], sort_keys=True)
 
@@ -671,8 +982,9 @@ class SwarmBoard:
                         """INSERT INTO keys(
                                fp, pubkey, principal, owner, roles_json, status,
                                caps_json, probe_tests_json, speed, last_verified_at,
-                               last_ping_at, last_ping_json, suspend_reason, created_at, updated_at
-                           ) VALUES (?, ?, ?, '', '[]', 'pending', ?, ?, 1.0, 0, 0, '{}', '', ?, ?)""",
+                               last_ping_at, last_ping_json, warn_count, warnings_json,
+                               suspend_reason, created_at, updated_at
+                           ) VALUES (?, ?, ?, '', '[]', 'pending', ?, ?, 1.0, 0, 0, '{}', 0, '[]', '', ?, ?)""",
                         (fp, parsed['pubkey'], parsed['worker'], caps_json, probe_json, now, now),
                     )
                     status_out = 'pending'
@@ -706,9 +1018,11 @@ class SwarmBoard:
 
     # ---- Endpoint 3: POST /api/v1/admin ----
 
-    def handle_admin(self, raw_text):
+    def handle_admin(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        verified = self._verify_msg(raw_text, 'ADMIN', allowed_signers=self.owners_signers, now=now)
+        verified = self._verify_msg(
+            raw_text, 'ADMIN', allowed_signers=self.owners_signers, now=now, client_ip=client_ip,
+        )
         parsed = verified['parsed']
         action = parsed['action']
 
@@ -726,31 +1040,49 @@ class SwarmBoard:
                     owner = parsed['owner']
                     roles_json = json.dumps(sorted(parsed['roles']))
 
+                    # Refuse duplicate approved worker names (enforced here AND by partial unique index)
+                    dup = self.conn.execute(
+                        "SELECT fp FROM keys WHERE principal = ? AND status = 'approved' AND fp != ?",
+                        (principal, fp),
+                    ).fetchone()
+                    if dup is not None:
+                        raise BoardError(
+                            409, 'duplicate_worker_name',
+                            'an approved key already uses worker name %s' % principal,
+                        )
+
                     existing = self.conn.execute(
                         'SELECT probe_tests_json FROM keys WHERE fp = ?', (fp,),
                     ).fetchone()
-                    if existing is None:
-                        self.conn.execute(
-                            """INSERT INTO keys(
-                                   fp, pubkey, principal, owner, roles_json, status,
-                                   caps_json, probe_tests_json, speed, last_verified_at,
-                                   last_ping_at, last_ping_json, suspend_reason, created_at, updated_at
-                               ) VALUES (?, ?, ?, ?, ?, 'approved', '{}', '{}', 1.0, 0, 0, '{}', '', ?, ?)""",
-                            (fp, pub, principal, owner, roles_json, now, now),
-                        )
-                        probe_tests = {}
-                    else:
-                        self.conn.execute(
-                            """UPDATE keys
-                               SET pubkey = ?, principal = ?, owner = ?, roles_json = ?,
-                                   status = 'approved', suspend_reason = '', updated_at = ?
-                               WHERE fp = ?""",
-                            (pub, principal, owner, roles_json, now, fp),
-                        )
-                        try:
-                            probe_tests = json.loads(existing['probe_tests_json'] or '{}')
-                        except ValueError:
+                    try:
+                        if existing is None:
+                            self.conn.execute(
+                                """INSERT INTO keys(
+                                       fp, pubkey, principal, owner, roles_json, status,
+                                       caps_json, probe_tests_json, speed, last_verified_at,
+                                       last_ping_at, last_ping_json, warn_count, warnings_json,
+                                       suspend_reason, created_at, updated_at
+                                   ) VALUES (?, ?, ?, ?, ?, 'approved', '{}', '{}', 1.0, 0, 0, '{}', 0, '[]', '', ?, ?)""",
+                                (fp, pub, principal, owner, roles_json, now, now),
+                            )
                             probe_tests = {}
+                        else:
+                            self.conn.execute(
+                                """UPDATE keys
+                                   SET pubkey = ?, principal = ?, owner = ?, roles_json = ?,
+                                       status = 'approved', warn_count = 0, suspend_reason = '', updated_at = ?
+                                   WHERE fp = ?""",
+                                (pub, principal, owner, roles_json, now, fp),
+                            )
+                            try:
+                                probe_tests = json.loads(existing['probe_tests_json'] or '{}')
+                            except ValueError:
+                                probe_tests = {}
+                    except sqlite3.IntegrityError:
+                        raise BoardError(
+                            409, 'duplicate_worker_name',
+                            'an approved key already uses worker name %s' % principal,
+                        )
 
                     # Seed test_timings from approved worker's probe_tests if not yet recorded
                     if isinstance(probe_tests, dict) and probe_tests:
@@ -760,31 +1092,51 @@ class SwarmBoard:
                         if has_timings == 0:
                             for tname, tsec in probe_tests.items():
                                 if isinstance(tsec, (int, float)) and float(tsec) > 0.0:
-                                    self.conn.execute(
-                                        'INSERT INTO test_timings(test_name, worker_fp, elapsed_s, recorded_at) VALUES (?, ?, ?, ?)',
-                                        (str(tname), fp, float(tsec), now),
-                                    )
+                                    self._record_timing_and_prune(str(tname), fp, float(tsec), now)
+                    self._weights_dirty = True
                     self._recompute_and_store_speeds()
                     resp = {
                         'ok': True, 'action': 'approve', 'fp': fp,
                         'principal': principal, 'owner': owner, 'roles': sorted(parsed['roles']),
                     }
 
-                elif action == 'revoke':
+                elif action in ('revoke', 'revoke_requester'):
                     fp = parsed['target_fp']
                     existing = self.conn.execute('SELECT fp FROM keys WHERE fp = ?', (fp,)).fetchone()
                     if existing is None:
                         raise BoardError(404, 'unknown_key', 'target_fp not found')
                     self.conn.execute(
                         "UPDATE keys SET status = 'revoked', suspend_reason = ?, updated_at = ? WHERE fp = ?",
-                        (parsed.get('reason') or 'revoked', now, fp),
+                        (parsed.get('reason') or action, now, fp),
                     )
+                    # Cancel any active leases held by this key as a worker
                     self.conn.execute(
                         "UPDATE leases SET state = 'cancelled' WHERE worker_fp = ? AND state = 'active'",
                         (fp,),
                     )
+                    # Cancel any active leases on open/disputed jobs submitted by this requester
+                    self.conn.execute(
+                        """UPDATE leases SET state = 'cancelled'
+                           WHERE state = 'active'
+                             AND job_id IN (
+                                 SELECT job_id FROM jobs
+                                 WHERE requester_fp = ? AND state IN ('open', 'disputed')
+                             )""",
+                        (fp,),
+                    )
+                    # Transition all of this requester's open/disputed jobs to 'cancelled'
+                    jcur = self.conn.execute(
+                        """UPDATE jobs SET state = 'cancelled', updated_at = ?
+                           WHERE requester_fp = ? AND state IN ('open', 'disputed')""",
+                        (now, fp),
+                    )
+                    cancelled_jobs = int(jcur.rowcount or 0)
+                    self._weights_dirty = True
                     self._recompute_and_store_speeds()
-                    resp = {'ok': True, 'action': 'revoke', 'fp': fp}
+                    resp = {
+                        'ok': True, 'action': action, 'fp': fp,
+                        'cancelled_jobs': cancelled_jobs,
+                    }
 
                 elif action == 'canary':
                     job_id = int(parsed['job_id'])
@@ -809,13 +1161,17 @@ class SwarmBoard:
 
     # ---- Endpoint 4: POST /api/v1/jobs ----
 
-    def handle_post_job(self, raw_text):
+    def handle_post_job(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         pubkeys = self._snapshot_known_pubkeys()
         if not pubkeys:
+            self._check_bad_sig_rate_limit(client_ip, now)
+            self._record_bad_sig(client_ip, now)
             raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
 
-        verified = self._verify_msg(raw_text, 'JOB', pubkeys=pubkeys, job_mode='submit', now=now)
+        verified = self._verify_msg(
+            raw_text, 'JOB', pubkeys=pubkeys, job_mode='submit', now=now, client_ip=client_ip,
+        )
         parsed = verified['parsed']
         fp = verified['fp']
 
@@ -863,8 +1219,8 @@ class SwarmBoard:
                            msg_id, created_at, exp, requester_fp, requester_principal, requester_owner,
                            owner_priority_until, sha, machine, mode, tests_kind, tests_raw,
                            requires_json, target_worker, raw_signed, slots_needed, is_audit,
-                           is_canary, expected_json, returns, state, trust_state, updated_at
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, 'open', 'pending', ?)""",
+                           is_canary, expected_json, returns, state, trust_state, comparison_json, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, 'open', 'pending', '{}', ?)""",
                     (
                         verified['msg_id'], now, int(parsed['exp']), fp, krow['principal'], krow['owner'],
                         owner_priority_until, parsed['sha'], parsed['machine'], parsed['mode'],
@@ -933,13 +1289,15 @@ class SwarmBoard:
 
     # ---- Endpoint 6: POST /api/v1/claim ----
 
-    def handle_claim(self, raw_text):
+    def handle_claim(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         pubkeys = self._snapshot_known_pubkeys()
         if not pubkeys:
+            self._check_bad_sig_rate_limit(client_ip, now)
+            self._record_bad_sig(client_ip, now)
             raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
 
-        verified = self._verify_msg(raw_text, 'CLAIM', pubkeys=pubkeys, now=now)
+        verified = self._verify_msg(raw_text, 'CLAIM', pubkeys=pubkeys, now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
         job_id = int(parsed['job_id'])
@@ -1073,13 +1431,15 @@ class SwarmBoard:
 
     # ---- Endpoint 7: POST /api/v1/ping ----
 
-    def handle_ping(self, raw_text):
+    def handle_ping(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         pubkeys = self._snapshot_known_pubkeys()
         if not pubkeys:
+            self._check_bad_sig_rate_limit(client_ip, now)
+            self._record_bad_sig(client_ip, now)
             raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
 
-        verified = self._verify_msg(raw_text, 'PING', pubkeys=pubkeys, now=now)
+        verified = self._verify_msg(raw_text, 'PING', pubkeys=pubkeys, now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
 
@@ -1152,17 +1512,20 @@ class SwarmBoard:
 
     # ---- Endpoint 8: POST /api/v1/results ----
 
-    def handle_post_result(self, raw_text):
+    def handle_post_result(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         pubkeys = self._snapshot_known_pubkeys()
         if not pubkeys:
+            self._check_bad_sig_rate_limit(client_ip, now)
+            self._record_bad_sig(client_ip, now)
             raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
 
-        verified = self._verify_msg(raw_text, 'RESULT', pubkeys=pubkeys, now=now)
+        verified = self._verify_msg(raw_text, 'RESULT', pubkeys=pubkeys, now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
         lease_id = parsed['lease_id']
         job_id = int(parsed['job_id'])
+        truncated_count = int(parsed.get('truncated_count', 0) or 0)
 
         with self._lock:
             self._begin_immediate()
@@ -1211,19 +1574,26 @@ class SwarmBoard:
                     (now, lease_id),
                 )
 
-                tests_ser = {k: [v[0], float(v[1])] for k, v in parsed['tests'].items()}
+                notrun_reasons = parsed.get('notrun_reasons') or {}
+                tests_ser = {}
+                for k, v in (parsed.get('tests') or {}).items():
+                    st, secs, reason = _unpack_test_entry(v)
+                    if not reason and k in notrun_reasons:
+                        reason = str(notrun_reasons[k] or '')
+                    tests_ser[k] = [st, float(secs), reason] if reason else [st, float(secs)]
                 init_trust = 'inconclusive' if parsed['status'] in INCONCLUSIVE_STATUSES else 'unverified'
                 cur = self.conn.execute(
                     """INSERT INTO results(
                            job_id, slot, lease_id, worker_fp, worker_principal, worker_owner,
-                           received_at, status, total, passed, failed, skipped, notrun,
+                           received_at, status, total, passed, failed, skipped, notrun, truncated_count,
                            elapsed_s, peak_rss_mb, log_sha256, cpu, isa_json,
                            tests_json, fails_json, trust_state, raw_signed
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         job_id, slot, lease_id, worker_fp, lrow['worker_principal'], lrow['worker_owner'],
                         now, parsed['status'], parsed['total'], parsed['passed'], parsed['failed'],
-                        parsed['skipped'], parsed['notrun'], parsed['elapsed_s'], parsed['peak_rss_mb'],
+                        parsed['skipped'], parsed['notrun'], truncated_count,
+                        parsed['elapsed_s'], parsed['peak_rss_mb'],
                         parsed['log_sha256'], parsed['cpu'], json.dumps(parsed['isa']),
                         json.dumps(tests_ser, sort_keys=True), json.dumps(parsed['fails']),
                         init_trust, verified['raw_signed'],
@@ -1231,15 +1601,14 @@ class SwarmBoard:
                 )
                 result_id = int(cur.lastrowid)
 
-                # Record per-test timings for dynamic peer-median speed calculation
-                for tname, (tst, tsec) in parsed['tests'].items():
+                # Record bounded per-test timings (last 20 per worker+test)
+                for tname, entry in (parsed.get('tests') or {}).items():
+                    tst, tsec, _treason = _unpack_test_entry(entry)
                     if tst in ('pass', 'fail') and float(tsec) > 0.0:
-                        self.conn.execute(
-                            'INSERT INTO test_timings(test_name, worker_fp, elapsed_s, recorded_at) VALUES (?, ?, ?, ?)',
-                            (tname, worker_fp, float(tsec), now),
-                        )
+                        self._record_timing_and_prune(tname, worker_fp, float(tsec), now)
 
                 worker_suspended = False
+                extra_out = {}
                 job_state = jrow['state']
                 trust_state = init_trust
 
@@ -1258,24 +1627,30 @@ class SwarmBoard:
                         'job_state': job_state, 'trust_state': trust_state,
                     }
 
-                # Case B: Canary ground-truth check (deterministic)
+                # Case B: Canary ground-truth check (deterministic -> immediate suspend naming canary tests)
                 canary_passed = False
                 if int(jrow['is_canary']) == 1 and jrow['expected_json']:
                     expected = json.loads(jrow['expected_json'])
-                    if not _canary_matches(expected, parsed):
+                    failed_canaries = _canary_mismatches(expected, parsed)
+                    if failed_canaries:
                         trust_state = 'canary_failed'
                         job_state = 'flagged'
                         worker_suspended = True
+                        reason = 'canary_mismatch:' + ','.join(failed_canaries)
                         self.conn.execute(
                             "UPDATE results SET trust_state = 'canary_failed' WHERE result_id = ?",
                             (result_id,),
                         )
                         self.conn.execute(
-                            "UPDATE jobs SET state = 'flagged', trust_state = 'canary_failed', updated_at = ? WHERE job_id = ?",
-                            (now, job_id),
+                            """UPDATE jobs
+                               SET state = 'flagged', trust_state = 'canary_failed',
+                                   comparison_json = ?, updated_at = ?
+                               WHERE job_id = ?""",
+                            (json.dumps({'canary_mismatches': failed_canaries}, sort_keys=True), now, job_id),
                         )
+                        self._append_worker_warning(worker_fp, job_id, 'canary_mismatch', failed_canaries, now)
                         self._suspend_worker_and_invalidate(
-                            worker_fp, 'canary_mismatch', now, exclude_result_id=result_id,
+                            worker_fp, reason, now, exclude_result_id=result_id,
                         )
                         self._recompute_and_store_speeds()
                         self._commit()
@@ -1283,6 +1658,7 @@ class SwarmBoard:
                             'ok': True, 'result_id': result_id,
                             'job_state': job_state, 'trust_state': trust_state,
                             'worker_suspended': True,
+                            'mismatched_tests': failed_canaries,
                         }
                     else:
                         canary_passed = True
@@ -1308,7 +1684,8 @@ class SwarmBoard:
                 else:
                     # Dual-run / tie-breaker evaluation across definitive results
                     def_rows = self.conn.execute(
-                        """SELECT result_id, slot, worker_fp, worker_owner, status, isa_json, tests_json
+                        """SELECT result_id, slot, worker_fp, worker_principal, worker_owner,
+                                  status, isa_json, tests_json
                            FROM results
                            WHERE job_id = ? AND status NOT IN ('timeout', 'aborted_low_ram', 'refused')
                            ORDER BY slot ASC, result_id ASC""",
@@ -1320,6 +1697,7 @@ class SwarmBoard:
                             'result_id': int(dr['result_id']),
                             'slot': int(dr['slot']),
                             'worker_fp': dr['worker_fp'],
+                            'worker_principal': dr['worker_principal'],
                             'worker_owner': dr['worker_owner'],
                             'status': dr['status'],
                             'isa': sorted(set(json.loads(dr['isa_json'] or '[]'))),
@@ -1331,7 +1709,18 @@ class SwarmBoard:
                         trust_state = 'canary_passed' if canary_passed else 'unverified'
                     elif len(defs) == 2:
                         r1, r2 = defs[0], defs[1]
-                        if _results_agree(r1, r2):
+                        cmp12 = _compare_results(r1, r2)
+                        cmp_meta = {
+                            'shared_count': cmp12['shared_count'],
+                            'mismatched_tests': cmp12['mismatched_tests'],
+                            'only_by_worker': {
+                                r1['worker_principal']: cmp12['only_side_1'],
+                                r2['worker_principal']: cmp12['only_side_2'],
+                            },
+                            'notrun_tests': cmp12['notrun_tests'],
+                            'inconclusive_tests': cmp12['inconclusive_tests'],
+                        }
+                        if cmp12['agree']:
                             trust_state = (
                                 'verified' if r1['worker_owner'] != r2['worker_owner']
                                 else 'verified_same_owner'
@@ -1349,8 +1738,10 @@ class SwarmBoard:
                                         (now, now, dr['worker_fp']),
                                     )
                             self.conn.execute(
-                                'UPDATE jobs SET state = ?, trust_state = ?, updated_at = ? WHERE job_id = ?',
-                                (job_state, trust_state, now, job_id),
+                                """UPDATE jobs
+                                   SET state = ?, trust_state = ?, comparison_json = ?, updated_at = ?
+                                   WHERE job_id = ?""",
+                                (job_state, trust_state, json.dumps(cmp_meta, sort_keys=True), now, job_id),
                             )
                         else:
                             if set(r1['isa']) != set(r2['isa']):
@@ -1363,8 +1754,11 @@ class SwarmBoard:
                                         (dr['result_id'],),
                                     )
                                 self.conn.execute(
-                                    "UPDATE jobs SET state = 'isa_divergence', trust_state = 'isa_divergence', updated_at = ? WHERE job_id = ?",
-                                    (now, job_id),
+                                    """UPDATE jobs
+                                       SET state = 'isa_divergence', trust_state = 'isa_divergence',
+                                           comparison_json = ?, updated_at = ?
+                                       WHERE job_id = ?""",
+                                    (json.dumps(cmp_meta, sort_keys=True), now, job_id),
                                 )
                             else:
                                 # Identical ISA disagreed -> disputed + 3rd tie-breaker slot
@@ -1378,9 +1772,9 @@ class SwarmBoard:
                                 self.conn.execute(
                                     """UPDATE jobs
                                        SET state = 'disputed', trust_state = 'disputed',
-                                           slots_needed = 3, updated_at = ?
+                                           slots_needed = 3, comparison_json = ?, updated_at = ?
                                        WHERE job_id = ?""",
-                                    (now, job_id),
+                                    (json.dumps(cmp_meta, sort_keys=True), now, job_id),
                                 )
                     else:
                         # 3rd tie-breaker arrived
@@ -1399,20 +1793,27 @@ class SwarmBoard:
                                 (now, job_id),
                             )
                         else:
-                            a13 = _results_agree(r1, r3)
-                            a23 = _results_agree(r2, r3)
-                            a12 = _results_agree(r1, r2)
+                            c13 = _compare_results(r1, r3)
+                            c23 = _compare_results(r2, r3)
+                            c12 = _compare_results(r1, r2)
+                            a13, a23, a12 = c13['agree'], c23['agree'], c12['agree']
 
                             majority = None
                             minority = None
+                            mismatched = []
                             if a13 and not a23:
                                 majority, minority = (r1, r3), r2
+                                mismatched = sorted(set(c12['mismatched_tests']) | set(c23['mismatched_tests']))
                             elif a23 and not a13:
                                 majority, minority = (r2, r3), r1
+                                mismatched = sorted(set(c12['mismatched_tests']) | set(c13['mismatched_tests']))
                             elif a12 and not a13:
                                 majority, minority = (r1, r2), r3
+                                mismatched = sorted(set(c13['mismatched_tests']) | set(c23['mismatched_tests']))
 
                             if majority is not None and minority is not None:
+                                if not mismatched:
+                                    mismatched = ['status:%s!=%s' % (minority['status'], majority[0]['status'])]
                                 maj_trust = (
                                     'verified' if majority[0]['worker_owner'] != majority[1]['worker_owner']
                                     else 'verified_same_owner'
@@ -1433,14 +1834,47 @@ class SwarmBoard:
                                     "UPDATE results SET trust_state = 'rejected_minority' WHERE result_id = ?",
                                     (minority['result_id'],),
                                 )
-                                self._suspend_worker_and_invalidate(
-                                    minority['worker_fp'], 'dispute_minority', now,
-                                    exclude_result_id=minority['result_id'],
+                                # Warn first, suspend second (ALWAYS naming exact disagreeing test(s))
+                                warn_cnt = self._append_worker_warning(
+                                    minority['worker_fp'], job_id, 'dispute_minority', mismatched, now,
                                 )
-                                worker_suspended = (minority['worker_fp'] == worker_fp)
+                                extra_out['mismatched_tests'] = mismatched
+                                extra_out['minority_worker'] = minority['worker_principal']
+                                extra_out['minority_warn_count'] = warn_cnt
+                                if warn_cnt >= 2:
+                                    reason = 'dispute_minority:' + ','.join(mismatched)
+                                    self._suspend_worker_and_invalidate(
+                                        minority['worker_fp'], reason, now,
+                                        exclude_result_id=minority['result_id'],
+                                    )
+                                    extra_out['minority_suspended'] = True
+                                    worker_suspended = (minority['worker_fp'] == worker_fp)
+                                else:
+                                    extra_out['minority_warned'] = True
+                                    extra_out['minority_suspended'] = False
+                                    _log(
+                                        'warning #%d for %s on job #%d (disagreeing tests: %s); not suspending yet'
+                                        % (warn_cnt, minority['worker_principal'], job_id, ','.join(mismatched))
+                                    )
+
+                                cmp_meta = {
+                                    'mismatched_tests': mismatched,
+                                    'minority_worker': minority['worker_principal'],
+                                    'minority_warn_count': warn_cnt,
+                                    'minority_suspended': (warn_cnt >= 2),
+                                    'only_by_worker': {
+                                        r1['worker_principal']: c12['only_side_1'],
+                                        r2['worker_principal']: c12['only_side_2'],
+                                    },
+                                    'notrun_tests': sorted(
+                                        set(c12['notrun_tests']) | set(c13['notrun_tests']) | set(c23['notrun_tests'])
+                                    ),
+                                }
                                 self.conn.execute(
-                                    'UPDATE jobs SET state = ?, trust_state = ?, updated_at = ? WHERE job_id = ?',
-                                    (job_state, maj_trust, now, job_id),
+                                    """UPDATE jobs
+                                       SET state = ?, trust_state = ?, comparison_json = ?, updated_at = ?
+                                       WHERE job_id = ?""",
+                                    (job_state, maj_trust, json.dumps(cmp_meta, sort_keys=True), now, job_id),
                                 )
                             else:
                                 # 3-way disagreement -> leave disputed for human review, no auto-suspension
@@ -1468,6 +1902,7 @@ class SwarmBoard:
             'job_state': job_state,
             'trust_state': trust_state,
         }
+        out.update(extra_out)
         if worker_suspended:
             out['worker_suspended'] = True
         return 200, out
@@ -1479,9 +1914,123 @@ class SwarmBoard:
             _sfp, speeds_by_principal, test_ref = self._compute_weights_locked()
         return 200, {'speeds': speeds_by_principal, 'tests': test_ref}
 
-    # ---- Endpoint 10: GET /api/v1/status ----
+    # ---- Endpoint 10: GET /api/v1/status (privacy-minimized public view) ----
+
+    def _query_jobs_and_disputes_locked(self, *, local_operator=False):
+        jrows = self.conn.execute(
+            """SELECT job_id, created_at, exp, requester_principal, requester_owner,
+                      sha, machine, mode, tests_kind, tests_raw, requires_json,
+                      target_worker, slots_needed, is_audit, is_canary, returns,
+                      state, trust_state, comparison_json
+               FROM jobs ORDER BY job_id DESC LIMIT 200""",
+        ).fetchall()
+
+        results_by_job = {}
+        if jrows:
+            rrows = self.conn.execute(
+                """SELECT result_id, job_id, worker_principal, worker_owner, received_at,
+                          status, total, passed, failed, skipped, notrun, truncated_count,
+                          elapsed_s, peak_rss_mb, log_sha256, cpu, isa_json,
+                          tests_json, fails_json, trust_state
+                   FROM results ORDER BY result_id ASC""",
+            ).fetchall()
+            for rr in rrows:
+                res_obj = {
+                    'result_id': int(rr['result_id']),
+                    'worker_principal': rr['worker_principal'],
+                    'worker_owner': rr['worker_owner'],
+                    'received_at': int(rr['received_at']),
+                    'status': rr['status'],
+                    'total': int(rr['total']),
+                    'passed': int(rr['passed']),
+                    'failed': int(rr['failed']),
+                    'skipped': int(rr['skipped']),
+                    'notrun': int(rr['notrun']),
+                    'truncated_count': int(rr['truncated_count']),
+                    'elapsed_s': float(rr['elapsed_s']),
+                    'log_sha256': rr['log_sha256'],
+                    'cpu': rr['cpu'],
+                    'isa': json.loads(rr['isa_json'] or '[]'),
+                    'tests': json.loads(rr['tests_json'] or '{}'),
+                    'fails': json.loads(rr['fails_json'] or '[]'),
+                    'trust_state': rr['trust_state'],
+                }
+                if local_operator:
+                    res_obj['peak_rss_mb'] = int(rr['peak_rss_mb'])
+                results_by_job.setdefault(int(rr['job_id']), []).append(res_obj)
+
+        jobs_out = []
+        disputes_out = []
+        for jr in jrows:
+            jid = int(jr['job_id'])
+            jstate = jr['state']
+            raw_res = results_by_job.get(jid, [])
+            def_count = sum(1 for r in raw_res if r['status'] not in INCONCLUSIVE_STATUSES)
+            # Public view MUST hide peer results while open or while disputed tie-breaker slot is unfilled
+            hide_results = (
+                (not local_operator)
+                and ((jstate == 'open') or (jstate == 'disputed' and def_count < int(jr['slots_needed'])))
+            )
+            jresults = [] if hide_results else raw_res
+            comp = json.loads(jr['comparison_json'] or '{}')
+            jobj = {
+                'job_id': jid,
+                'created_at': int(jr['created_at']),
+                'exp': int(jr['exp']),
+                'requester_principal': jr['requester_principal'],
+                'requester_owner': jr['requester_owner'],
+                'sha': jr['sha'],
+                'machine': jr['machine'],
+                'mode': jr['mode'],
+                'tests_kind': jr['tests_kind'],
+                'tests': jr['tests_raw'],
+                'requires': json.loads(jr['requires_json'] or '[]'),
+                'target_worker': jr['target_worker'],
+                'returns': int(jr['returns']),
+                'state': jstate,
+                'trust_state': jr['trust_state'],
+                'comparison': {} if hide_results else comp,
+                'results': jresults,
+            }
+            if local_operator:
+                jobj['slots_needed'] = int(jr['slots_needed'])
+                jobj['is_audit'] = bool(jr['is_audit'])
+                jobj['is_canary'] = bool(jr['is_canary'])
+            jobs_out.append(jobj)
+
+            has_dispute_res = any(
+                res['trust_state'] in ('disputed', 'isa_divergence', 'rejected_minority')
+                for res in jresults
+            )
+            if jstate in ('disputed', 'isa_divergence') or has_dispute_res:
+                disputes_out.append({
+                    'job_id': jid,
+                    'sha': jr['sha'],
+                    'machine': jr['machine'],
+                    'mode': jr['mode'],
+                    'state': jstate,
+                    'trust_state': jr['trust_state'],
+                    'comparison': {} if hide_results else comp,
+                    'results': [
+                        {
+                            'result_id': res['result_id'],
+                            'worker_principal': res['worker_principal'],
+                            'worker_owner': res['worker_owner'],
+                            'status': res['status'],
+                            'cpu': res['cpu'],
+                            'isa': res['isa'],
+                            'tests': res['tests'],
+                            'fails': res['fails'],
+                            'trust_state': res['trust_state'],
+                        }
+                        for res in jresults
+                    ],
+                })
+        return jobs_out, disputes_out
 
     def handle_get_status(self):
+        """Public status endpoint: per-worker exposes ONLY name, state, speed, and busy.
+        Strips quiet_utc, load, RAM, disk, schedule, and host telemetry."""
         now = self.now()
         with self._lock:
             self._begin_immediate()
@@ -1493,122 +2042,23 @@ class SwarmBoard:
                 self._rollback()
                 raise
 
+            busy_fps = {
+                r['worker_fp']
+                for r in self.conn.execute("SELECT DISTINCT worker_fp FROM leases WHERE state = 'active'").fetchall()
+            }
             krows = self.conn.execute(
-                """SELECT fp, principal, owner, roles_json, status, caps_json, speed,
-                          last_verified_at, last_ping_at, last_ping_json, suspend_reason
-                   FROM keys ORDER BY principal ASC, fp ASC""",
+                'SELECT fp, principal, status, speed FROM keys ORDER BY principal ASC, fp ASC',
             ).fetchall()
-            machines = []
-            for r in krows:
-                machines.append({
-                    'fp': r['fp'],
-                    'principal': r['principal'],
-                    'owner': r['owner'],
-                    'roles': json.loads(r['roles_json'] or '[]'),
-                    'status': r['status'],
+            machines = [
+                {
+                    'name': r['principal'],
+                    'state': r['status'],
                     'speed': float(r['speed']),
-                    'caps': json.loads(r['caps_json'] or '{}'),
-                    'last_verified_at': int(r['last_verified_at']),
-                    'last_ping_at': int(r['last_ping_at']),
-                    'last_ping': json.loads(r['last_ping_json'] or '{}'),
-                    'suspend_reason': r['suspend_reason'],
-                })
-
-            jrows = self.conn.execute(
-                """SELECT job_id, created_at, exp, requester_principal, requester_owner,
-                          sha, machine, mode, tests_kind, tests_raw, requires_json,
-                          target_worker, slots_needed, returns, state, trust_state
-                   FROM jobs ORDER BY job_id DESC LIMIT 200""",
-            ).fetchall()
-
-            results_by_job = {}
-            if jrows:
-                rrows = self.conn.execute(
-                    """SELECT result_id, job_id, worker_principal, worker_owner, received_at,
-                              status, total, passed, failed, skipped, notrun,
-                              elapsed_s, peak_rss_mb, log_sha256, cpu, isa_json,
-                              tests_json, fails_json, trust_state
-                       FROM results ORDER BY result_id ASC""",
-                ).fetchall()
-                for rr in rrows:
-                    results_by_job.setdefault(int(rr['job_id']), []).append({
-                        'result_id': int(rr['result_id']),
-                        'worker_principal': rr['worker_principal'],
-                        'worker_owner': rr['worker_owner'],
-                        'received_at': int(rr['received_at']),
-                        'status': rr['status'],
-                        'total': int(rr['total']),
-                        'passed': int(rr['passed']),
-                        'failed': int(rr['failed']),
-                        'skipped': int(rr['skipped']),
-                        'notrun': int(rr['notrun']),
-                        'elapsed_s': float(rr['elapsed_s']),
-                        'peak_rss_mb': int(rr['peak_rss_mb']),
-                        'log_sha256': rr['log_sha256'],
-                        'cpu': rr['cpu'],
-                        'isa': json.loads(rr['isa_json'] or '[]'),
-                        'tests': json.loads(rr['tests_json'] or '{}'),
-                        'fails': json.loads(rr['fails_json'] or '[]'),
-                        'trust_state': rr['trust_state'],
-                    })
-
-            jobs_out = []
-            disputes_out = []
-            for jr in jrows:
-                jid = int(jr['job_id'])
-                jstate = jr['state']
-                raw_res = results_by_job.get(jid, [])
-                def_count = sum(1 for r in raw_res if r['status'] not in INCONCLUSIVE_STATUSES)
-                # Never leak peer results while a job is open OR while a disputed tie-breaker slot is still unfilled
-                hide_results = (jstate == 'open') or (jstate == 'disputed' and def_count < int(jr['slots_needed']))
-                jresults = [] if hide_results else raw_res
-                jobj = {
-                    'job_id': jid,
-                    'created_at': int(jr['created_at']),
-                    'exp': int(jr['exp']),
-                    'requester_principal': jr['requester_principal'],
-                    'requester_owner': jr['requester_owner'],
-                    'sha': jr['sha'],
-                    'machine': jr['machine'],
-                    'mode': jr['mode'],
-                    'tests_kind': jr['tests_kind'],
-                    'tests': jr['tests_raw'],
-                    'requires': json.loads(jr['requires_json'] or '[]'),
-                    'target_worker': jr['target_worker'],
-                    'returns': int(jr['returns']),
-                    'state': jstate,
-                    'trust_state': jr['trust_state'],
-                    'results': jresults,
+                    'busy': (r['fp'] in busy_fps),
                 }
-                jobs_out.append(jobj)
-
-                has_dispute_res = any(
-                    res['trust_state'] in ('disputed', 'isa_divergence', 'rejected_minority')
-                    for res in jresults
-                )
-                if jstate in ('disputed', 'isa_divergence') or has_dispute_res:
-                    disputes_out.append({
-                        'job_id': jid,
-                        'sha': jr['sha'],
-                        'machine': jr['machine'],
-                        'mode': jr['mode'],
-                        'state': jstate,
-                        'trust_state': jr['trust_state'],
-                        'results': [
-                            {
-                                'result_id': res['result_id'],
-                                'worker_principal': res['worker_principal'],
-                                'worker_owner': res['worker_owner'],
-                                'status': res['status'],
-                                'cpu': res['cpu'],
-                                'isa': res['isa'],
-                                'tests': res['tests'],
-                                'fails': res['fails'],
-                                'trust_state': res['trust_state'],
-                            }
-                            for res in jresults
-                        ],
-                    })
+                for r in krows
+            ]
+            jobs_out, disputes_out = self._query_jobs_and_disputes_locked(local_operator=False)
 
         return 200, {
             'now': now,
@@ -1618,21 +2068,174 @@ class SwarmBoard:
             'disputes': disputes_out,
         }
 
+    # ---- Local operator CLI view (`swarm_board.py --db PATH --status`) ----
 
-# ---------------------------------------------------------------- HTTP Server
+    def get_local_status(self):
+        """Full local-only operator diagnostics directly from SQLite (never exposed over HTTP)."""
+        now = self.now()
+        with self._lock:
+            busy_fps = {
+                r['worker_fp']
+                for r in self.conn.execute(
+                    "SELECT DISTINCT worker_fp FROM leases WHERE state = 'active' AND expires_at >= ?",
+                    (now,),
+                ).fetchall()
+            }
+            krows = self.conn.execute(
+                """SELECT fp, principal, owner, roles_json, status, caps_json, speed,
+                          last_verified_at, last_ping_at, last_ping_json,
+                          warn_count, warnings_json, suspend_reason
+                   FROM keys ORDER BY principal ASC, fp ASC""",
+            ).fetchall()
+            machines = []
+            all_warnings = []
+            for r in krows:
+                warns = json.loads(r['warnings_json'] or '[]')
+                machines.append({
+                    'fp': r['fp'],
+                    'name': r['principal'],
+                    'owner': r['owner'],
+                    'roles': json.loads(r['roles_json'] or '[]'),
+                    'state': r['status'],
+                    'speed': float(r['speed']),
+                    'busy': (r['fp'] in busy_fps),
+                    'caps': json.loads(r['caps_json'] or '{}'),
+                    'last_verified_at': int(r['last_verified_at']),
+                    'last_ping_at': int(r['last_ping_at']),
+                    'last_ping': json.loads(r['last_ping_json'] or '{}'),
+                    'warn_count': int(r['warn_count']),
+                    'warnings': warns,
+                    'suspend_reason': r['suspend_reason'],
+                })
+                for w in warns:
+                    item = dict(w)
+                    item['worker'] = r['principal']
+                    all_warnings.append(item)
+
+            lrows = self.conn.execute(
+                """SELECT lease_id, job_id, slot, attempt, worker_fp, worker_principal,
+                          worker_owner, claimed_at, last_ping_at, expires_at
+                   FROM leases WHERE state = 'active' ORDER BY claimed_at ASC""",
+            ).fetchall()
+            active_leases = [
+                {
+                    'lease_id': lr['lease_id'],
+                    'job_id': int(lr['job_id']),
+                    'slot': int(lr['slot']),
+                    'attempt': int(lr['attempt']),
+                    'worker_principal': lr['worker_principal'],
+                    'worker_owner': lr['worker_owner'],
+                    'claimed_at': int(lr['claimed_at']),
+                    'last_ping_at': int(lr['last_ping_at']),
+                    'expires_at': int(lr['expires_at']),
+                    'expired': (int(lr['expires_at']) < now),
+                }
+                for lr in lrows
+            ]
+
+            jobs_out, disputes_out = self._query_jobs_and_disputes_locked(local_operator=True)
+
+        return {
+            'now': now,
+            'version': int(self.sp.PROTO_VERSION),
+            'machines': machines,
+            'active_leases': active_leases,
+            'warnings': all_warnings,
+            'jobs': jobs_out,
+            'disputes': disputes_out,
+        }
+
+
+# ---------------------------------------------------------------- HTTP Server (hardened)
 
 class SwarmHTTPServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, server_address, board, trust_proxy_header=''):
+    def __init__(
+        self,
+        server_address,
+        board,
+        trust_proxy_header='',
+        *,
+        max_workers=DEFAULT_MAX_WORKERS,
+        socket_timeout=DEFAULT_SOCKET_TIMEOUT_SEC,
+        max_body_bytes=None,
+    ):
         self.board = board
         self.trust_proxy_header = trust_proxy_header
+        self.max_workers = max(1, int(max_workers))
+        self.socket_timeout = max(0.5, float(socket_timeout))
+        proto_cap = int(getattr(board.sp, 'MAX_BODY_BYTES', MAX_HTTP_BODY_BYTES))
+        self.max_body_bytes = int(
+            min(MAX_HTTP_BODY_BYTES, proto_cap) if max_body_bytes is None
+            else min(MAX_HTTP_BODY_BYTES, int(max_body_bytes))
+        )
+        self._conn_sem = threading.BoundedSemaphore(self.max_workers)
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.max_workers, thread_name_prefix='swarm-http',
+        )
         super().__init__(server_address, SwarmRequestHandler)
+
+    def process_request(self, request, client_address):
+        """Bound concurrent handler threads; immediately reject excess connections with HTTP 503."""
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.settimeout(2.0)
+                body = b'{"detail":"too many concurrent requests","error":"server_busy"}\n'
+                hdr = (
+                    b'HTTP/1.1 503 Service Unavailable\r\n'
+                    b'Content-Type: application/json; charset=utf-8\r\n'
+                    b'Content-Length: ' + str(len(body)).encode('ascii') + b'\r\n'
+                    b'Cache-Control: no-store\r\n'
+                    b'Connection: close\r\n\r\n'
+                )
+                request.sendall(hdr + body)
+                try:
+                    request.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(request)
+            return
+
+        def _worker():
+            try:
+                self.process_request_thread(request, client_address)
+            finally:
+                self._conn_sem.release()
+
+        try:
+            self._executor.submit(_worker)
+        except RuntimeError:
+            self._conn_sem.release()
+            self.shutdown_request(request)
+
+    def server_close(self):
+        try:
+            super().server_close()
+        finally:
+            try:
+                self._executor.shutdown(wait=False)
+            except Exception:
+                pass
 
 
 class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
+
+    def setup(self):
+        if self.request is not None:
+            self.request.settimeout(self.server.socket_timeout)
+        super().setup()
+
+    def handle(self):
+        try:
+            super().handle()
+        except (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError):
+            pass
 
     def log_message(self, fmt, *args):
         # Suppress default stderr logging with client IPs
@@ -1663,7 +2266,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_bounded_body(self):
-        sp = self.server.board.sp
+        max_bytes = self.server.max_body_bytes
         if (self.headers.get('Transfer-Encoding') or '').strip():
             raise BoardError(411, 'content_length_required', 'Transfer-Encoding is not supported')
         cl_raw = self.headers.get('Content-Length')
@@ -1675,15 +2278,18 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
             raise BoardError(400, 'invalid_content_length', 'Content-Length must be an integer')
         if cl < 0:
             raise BoardError(400, 'invalid_content_length', 'Content-Length must be non-negative')
-        if cl > sp.MAX_BODY_BYTES:
+        if cl > max_bytes:
             raise BoardError(
                 413, 'body_too_large',
-                'request body exceeds max %d bytes' % sp.MAX_BODY_BYTES,
-                extra={'max_bytes': sp.MAX_BODY_BYTES},
+                'request body exceeds max %d bytes' % max_bytes,
+                extra={'max_bytes': max_bytes},
             )
         if cl == 0:
             raise BoardError(400, 'empty_body', 'request body is empty')
-        data = self.rfile.read(cl)
+        try:
+            data = self.rfile.read(cl)
+        except (socket.timeout, TimeoutError):
+            raise BoardError(408, 'request_timeout', 'timed out reading request body')
         if len(data) != cl:
             raise BoardError(400, 'truncated_body', 'incomplete request body')
         try:
@@ -1719,6 +2325,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
         parsed_url = urllib.parse.urlsplit(self.path)
         path = parsed_url.path
         board = self.server.board
+        client_ip = self._client_ip()
         try:
             if path not in (
                 '/api/v1/join', '/api/v1/admin', '/api/v1/jobs',
@@ -1727,17 +2334,17 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 raise BoardError(404, 'not_found', 'unknown endpoint')
             raw_text = self._read_bounded_body()
             if path == '/api/v1/join':
-                code, resp = board.handle_join(raw_text, self._client_ip())
+                code, resp = board.handle_join(raw_text, client_ip)
             elif path == '/api/v1/admin':
-                code, resp = board.handle_admin(raw_text)
+                code, resp = board.handle_admin(raw_text, client_ip)
             elif path == '/api/v1/jobs':
-                code, resp = board.handle_post_job(raw_text)
+                code, resp = board.handle_post_job(raw_text, client_ip)
             elif path == '/api/v1/claim':
-                code, resp = board.handle_claim(raw_text)
+                code, resp = board.handle_claim(raw_text, client_ip)
             elif path == '/api/v1/ping':
-                code, resp = board.handle_ping(raw_text)
+                code, resp = board.handle_ping(raw_text, client_ip)
             elif path == '/api/v1/results':
-                code, resp = board.handle_post_result(raw_text)
+                code, resp = board.handle_post_result(raw_text, client_ip)
             else:
                 raise BoardError(404, 'not_found', 'unknown endpoint')
             self._send_json(code, resp)
@@ -1766,8 +2373,10 @@ def build_parser():
         description='Zero-trust stdlib HTTP + SQLite (WAL) task board for xspe swarm.',
     )
     ap.add_argument('--db', required=True, help='Path to SQLite database file')
-    ap.add_argument('--owners-signers', required=True,
-                    help='Path to local read-only OpenSSH allowed_signers file for ADMIN actions')
+    ap.add_argument('--status', action='store_true',
+                    help='Print full local-only operator diagnostics from SQLite and exit (no HTTP server)')
+    ap.add_argument('--owners-signers', default='',
+                    help='Path to local read-only OpenSSH allowed_signers file for ADMIN actions (required when serving)')
     ap.add_argument('--bind', '--host', dest='bind', default=DEFAULT_BIND,
                     help='Loopback bind address (default: 127.0.0.1)')
     ap.add_argument('--port', type=int, default=DEFAULT_PORT,
@@ -1792,6 +2401,11 @@ def build_parser():
     ap.add_argument('--max-verify-concurrency', type=int, default=DEFAULT_MAX_VERIFY_CONCURRENCY,
                     help='Max concurrent ssh-keygen -Y verify processes (default: %d)'
                     % DEFAULT_MAX_VERIFY_CONCURRENCY)
+    ap.add_argument('--max-workers', type=int, default=DEFAULT_MAX_WORKERS,
+                    help='Max concurrent HTTP handler threads; excess requests get 503 (default: %d)'
+                    % DEFAULT_MAX_WORKERS)
+    ap.add_argument('--socket-timeout', type=float, default=DEFAULT_SOCKET_TIMEOUT_SEC,
+                    help='Per-connection socket timeout in seconds (default: %.1f)' % DEFAULT_SOCKET_TIMEOUT_SEC)
     ap.add_argument('--max-joins-per-ip-day', type=int, default=DEFAULT_MAX_JOINS_PER_IP_DAY,
                     help='Max JOIN submissions per IP per 24h (default: %d)' % DEFAULT_MAX_JOINS_PER_IP_DAY)
     ap.add_argument('--max-pending-joins', type=int, default=DEFAULT_MAX_PENDING_JOINS,
@@ -1800,8 +2414,13 @@ def build_parser():
                     help='Max JOB submissions per key per hour (default: %d)' % DEFAULT_MAX_JOBS_PER_KEY_HOUR)
     ap.add_argument('--max-open-jobs-per-owner', type=int, default=DEFAULT_MAX_OPEN_JOBS_PER_OWNER,
                     help='Max open jobs per requester owner (default: %d)' % DEFAULT_MAX_OPEN_JOBS_PER_OWNER)
+    ap.add_argument('--max-bad-sigs-per-ip-hour', type=int, default=DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR,
+                    help='Max failed signature verifications per IP per hour before 429 (default: %d)'
+                    % DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR)
     ap.add_argument('--allow-writable-for-test', action='store_true',
-                    help='Allow writable owners_signers file (for automated tests only)')
+                    help='Allow writable/user-owned owners_signers file (for automated tests only)')
+    ap.add_argument('--skip-owner-check-for-test', action='store_true',
+                    help='Keep file-level read-only check on owners_signers but skip ancestor-owner walk (tests only; or set SWARM_BOARD_SKIP_OWNER_CHECK=1)')
     ap.add_argument('--allow-non-loopback', action='store_true',
                     help='Allow binding a non-loopback address (explicit override only)')
     return ap
@@ -1812,6 +2431,19 @@ def main(argv=None):
         argv = sys.argv[1:]
     try:
         args = build_parser().parse_args(argv)
+        if args.status:
+            if not os.path.isfile(args.db):
+                raise StartupError('database does not exist: %s' % args.db)
+            board = SwarmBoard(args.db)
+            try:
+                print(json.dumps(board.get_local_status(), indent=2, sort_keys=True))
+            finally:
+                board.close()
+            return 0
+
+        if not args.owners_signers:
+            raise StartupError('--owners-signers is required when running the HTTP board')
+
         bind_host = validate_bind_host(args.bind, allow_non_loopback=args.allow_non_loopback)
         if not (0 <= args.port <= 65535):
             raise StartupError('port must be in 0..65535')
@@ -1821,8 +2453,11 @@ def main(argv=None):
         if trust_hdr and not HEADER_NAME_RE.match(trust_hdr):
             raise StartupError('invalid --trust-proxy-header: %s' % trust_hdr)
 
+        skip_owner = True if args.skip_owner_check_for_test else None
         owners_real = check_owners_signers_readonly(
-            args.owners_signers, allow_writable=args.allow_writable_for_test,
+            args.owners_signers,
+            allow_writable=args.allow_writable_for_test,
+            skip_owner_check=skip_owner,
         )
 
         board = SwarmBoard(
@@ -1839,8 +2474,15 @@ def main(argv=None):
             max_pending_joins=args.max_pending_joins,
             max_jobs_per_key_hour=args.max_jobs_per_key_hour,
             max_open_jobs_per_owner=args.max_open_jobs_per_owner,
+            max_bad_sigs_per_ip_hour=args.max_bad_sigs_per_ip_hour,
         )
-        server = SwarmHTTPServer((bind_host, args.port), board, trust_proxy_header=trust_hdr)
+        server = SwarmHTTPServer(
+            (bind_host, args.port),
+            board,
+            trust_proxy_header=trust_hdr,
+            max_workers=args.max_workers,
+            socket_timeout=args.socket_timeout,
+        )
     except (StartupError, OSError) as exc:
         sys.stderr.write('swarm_board.py: %s\n' % exc)
         return 2
