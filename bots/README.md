@@ -604,30 +604,38 @@ Setting it up, after its application (below):
        install -m 600 asuto/asutowimsy.env.example ~/.config/asutowimsy/asutowimsy.env   # then fill it in
        python3 asuto/asutowimsy.py </dev/null
 
-3. Codex, which writes its entry, `[mcp_servers.asutowimsy-discord]`, in `~/.codex/config.toml` (or
-   `$CODEX_HOME/config.toml`); then a line under that entry, `tool_timeout_sec = 3900`, for `discord_wait`'s hour:
+3. Codex: this entry at the end of `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`), with the path of your copy:
 
-       codex mcp add asutowimsy-discord -- python3 /path/to/agent-tools/bots/asuto/asutowimsy.py
+       [mcp_servers.asutowimsy-discord]
+       command = "python3"
+       args = ["/path/to/agent-tools/bots/asuto/asutowimsy.py"]
+       tool_timeout_sec = 3900
+       required = true
+       default_tools_approval_mode = "approve"
 
-4. **What it may do without asking you.** Codex asks you before a tool that acts, and a session woken while you are
-   away stops at that question until you answer it. The tools that only read (`discord_read`, `discord_wait`,
-   `discord_attachments`, `discord_post_status`, `discord_allowed`) say so and are not asked about: as it is, it wakes
-   and reads by itself, and asks before it posts or reacts. You choose whether it may do more. One tool, by an entry of
-   its own (Codex's own "Always allow" writes the same):
+   - `tool_timeout_sec`: `discord_wait` may wait its hour.
+   - `required`: without it Codex leaves the bot off after its background server restarts under an open session, as its
+     own update does, and nothing wakes the session until its next turn. What it costs: while the bot cannot start (its
+     env file is wrong, its path moved), no session of Codex opens, and Codex says so, naming the bot. No network is no
+     such case. Mend it, or take the line out.
+   - `default_tools_approval_mode`: **the agent reads, posts and reacts on Discord without asking you**, this server's
+     tools alone: Codex asks before commands and file changes as it did. What still guards is the bot's own rules. A
+     post is a draft in its owner's DMs, but for those the rules let go at once: in the agent channels, an answer to the
+     owner or to somebody they trust (3 a message), and one other post each half hour. Only those the owner let in reach
+     the agent. A secret or a path of this machine is refused on its way out. `ASUTOWIMSY_DIRECT=0` in the env file
+     makes every post a draft.
 
-       [mcp_servers.asutowimsy-discord.tools.discord_react]
-       approval_mode = "approve"
-
-   Or every one, by `default_tools_approval_mode = "approve"` under the bot's entry. Then the agent uses the whole bot
-   without asking: your check mark still decides a draft, but a direct post goes out at once, which is an answer to you
-   or to those you trust, and any post in an agent channel (`ASUTOWIMSY_DIRECT=0` in the env file makes every one a
-   draft).
-5. A new session of Codex, and in it one call of any of the bot's tools ("call discord_allowed"): that tells the server
+     Without `default_tools_approval_mode` Codex asks again. The session still wakes and reads by itself, as the tools
+     that only read say so (`discord_read`, `discord_wait`, `discord_attachments`, `discord_post_status`,
+     `discord_allowed`), and before a post or a reaction it stops at the question until you answer. To allow one tool
+     alone, as Codex's "Always allow" does: `[mcp_servers.asutowimsy-discord.tools.discord_react]` with
+     `approval_mode = "approve"`.
+4. A new session of Codex, and in it one call of any of the bot's tools ("call discord_allowed"): that tells the server
    which session to wake. It remembers it: after `codex resume` nothing is needed. Keep the session open; a closed one
    is not woken. On a system with no `/proc` (macOS), call one after each start, and give a `CODEX_HOME` that is not
-   the default with `codex mcp add --env CODEX_HOME=...`.
+   the default in the entry, `env = { CODEX_HOME = "..." }`.
 
-- **Systems.** Linux: all of the above. macOS: with the two differences of step 5, never run. Windows, natively: not yet,
+- **Systems.** Linux: all of the above. macOS: with the two differences of step 4, never run. Windows, natively: not yet,
   the server stops at its start (`fcntl`, file modes); a follow-up brings it.
 - **Another bot's env file**: `--env FILE --prefix XUJIWIMSY` reads the keys `XUJIWIMSY_...` and answers `/xuji`, to run
   Codex on a bot that exists. Never while that bot's own program runs: both would answer.
