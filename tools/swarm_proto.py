@@ -28,6 +28,7 @@ import socket
 import stat
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -143,7 +144,13 @@ def clean_env(extra=None):
         if k in os.environ:
             env[k] = os.environ[k]
     if 'PATH' not in env:
-        env['PATH'] = '/usr/local/bin:/usr/bin:/bin'
+        env['PATH'] = '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    elif sys.platform.startswith('freebsd'):
+        parts = env['PATH'].split(os.pathsep)
+        for sdir in ('/usr/sbin', '/sbin'):
+            if sdir not in parts:
+                parts.append(sdir)
+        env['PATH'] = os.pathsep.join(parts)
     env['GIT_TERMINAL_PROMPT'] = '0'
     env['GIT_ASKPASS'] = '/usr/bin/false'
     env['GIT_CONFIG_NOSYSTEM'] = '1'
@@ -1075,11 +1082,11 @@ def assert_no_leaks(signed_message, forbidden=()):
         raise LeakDetected('local path survived in outbound payload')
     if re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', payload_part):
         raise LeakDetected('IPv4 address survived in outbound payload')
-    # Skip opaque cryptographic/hex fields AND repository test names (t_<N>=<name> ...) so a
-    # username/hostname like 'rec' or 'xspe' never blocks valid repo test names.
+    # Skip opaque cryptographic/hex fields, explicit worker= id (owner may name worker after host),
+    # AND repository test names (t_<N>=<name> ...) so they never trigger false-positive leak aborts.
     text_lines = []
     for ln in payload_part.splitlines():
-        if ln.startswith(('pubkey=', 'target_pubkey=', 'target_fp=', 'nonce=', 'sha=', 'log_sha256=')):
+        if ln.startswith(('worker=', 'pubkey=', 'target_pubkey=', 'target_fp=', 'nonce=', 'sha=', 'log_sha256=')):
             continue
         if re.match(r'^t_[1-9][0-9]*=', ln):
             parts = ln.split('=', 1)[1].split(' ')

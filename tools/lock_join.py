@@ -272,6 +272,10 @@ def parse_linux_zfs_arcstats(text):
     return 0
 
 
+def _fbsd_bin(name, fallback):
+    return shutil.which(name) or (fallback if os.path.exists(fallback) else name)
+
+
 def probe_cores_and_threads():
     """Return (physical_cores, logical_threads) across Linux, FreeBSD, and macOS."""
     sp = _load_proto()
@@ -285,7 +289,7 @@ def probe_cores_and_threads():
 
     if sys.platform.startswith('freebsd'):
         try:
-            r = subprocess.run(['sysctl', '-n', 'kern.smp.cores', 'hw.ncpu'],
+            r = subprocess.run([_fbsd_bin('sysctl', '/sbin/sysctl'), '-n', 'kern.smp.cores', 'hw.ncpu'],
                                capture_output=True, text=True, env=sp.clean_env(), timeout=5)
             if r.returncode == 0:
                 vals = [int(x) for x in r.stdout.split() if x.isdigit()]
@@ -377,7 +381,8 @@ def probe_ram():
             'hw.physmem',
             'vm.swap_total',
         )
-        r = subprocess.run(['sysctl', '-n'] + list(base_keys), capture_output=True, text=True,
+        sysctl_bin = _fbsd_bin('sysctl', '/sbin/sysctl')
+        r = subprocess.run([sysctl_bin, '-n'] + list(base_keys), capture_output=True, text=True,
                            env=sp.clean_env(), timeout=10)
         if r.returncode != 0:
             raise Refused('FreeBSD sysctl memory probe failed')
@@ -386,7 +391,7 @@ def probe_ram():
             raise Refused('FreeBSD sysctl memory probe returned incomplete output')
         kv = dict(zip(base_keys, vals))
         arc_keys = ('kstat.zfs.misc.arcstats.size', 'kstat.zfs.misc.arcstats.c_min')
-        ra = subprocess.run(['sysctl', '-n'] + list(arc_keys), capture_output=True, text=True,
+        ra = subprocess.run([sysctl_bin, '-n'] + list(arc_keys), capture_output=True, text=True,
                             env=sp.clean_env(), timeout=10)
         if ra.returncode == 0:
             avals = [l.strip() for l in ra.stdout.splitlines() if l.strip()]
@@ -482,7 +487,7 @@ def probe_cpu_model():
         return os.environ['LOCK_JOIN_FAKE_CPU']
     if sys.platform.startswith('freebsd'):
         try:
-            r = subprocess.run(['sysctl', '-n', 'hw.model'], capture_output=True, text=True,
+            r = subprocess.run([_fbsd_bin('sysctl', '/sbin/sysctl'), '-n', 'hw.model'], capture_output=True, text=True,
                                env=sp.clean_env(), timeout=5)
             if r.returncode == 0 and r.stdout.strip():
                 return r.stdout.strip()
@@ -547,7 +552,7 @@ def probe_isa_extensions():
                     pass
         if not raw_text:
             try:
-                r = subprocess.run(['dmesg'], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+                r = subprocess.run([_fbsd_bin('dmesg', '/sbin/dmesg')], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
                 if r.returncode == 0:
                     raw_text = r.stdout
             except (OSError, subprocess.SubprocessError):
@@ -633,7 +638,7 @@ def probe_pci_gpus():
     found = []
     if sys.platform.startswith('freebsd'):
         try:
-            r = subprocess.run(['pciconf', '-l'], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+            r = subprocess.run([_fbsd_bin('pciconf', '/usr/sbin/pciconf'), '-l'], capture_output=True, text=True, env=sp.clean_env(), timeout=5)
             if r.returncode == 0:
                 return parse_freebsd_pciconf_gpus(r.stdout)
         except (OSError, subprocess.SubprocessError):
@@ -1076,8 +1081,9 @@ def _git(args, cwd=None, timeout=300, work_dir=None):
         empty_home = os.path.join(work_dir, 'empty-home')
         os.makedirs(empty_home, mode=0o700, exist_ok=True)
         extra['HOME'] = empty_home
+    eff_cwd = cwd or work_dir
     cmd = ['git'] + list(GIT_SAFE_CONFIG) + list(args)
-    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True,
+    return subprocess.run(cmd, cwd=eff_cwd, capture_output=True, text=True,
                           env=sp.clean_env(extra), timeout=timeout)
 
 
@@ -1099,6 +1105,8 @@ def ensure_official_sha_and_checkout(work_dir, git_url, sha):
         timeout=600, work_dir=work_dir,
     )
     if rf.returncode != 0:
+        err_tail = (rf.stderr or '').strip().splitlines()
+        _log('git fetch failed (rc=%d): %s' % (rf.returncode, err_tail[-1][:200] if err_tail else ''))
         return None, None, 'git_fetch_failed'
 
     rt = _git(['--git-dir', repo_git, 'cat-file', '-t', sha], work_dir=work_dir)
@@ -1592,6 +1600,11 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
     }
+    if cfg.get('run_as'):
+        # Resource wrappers like lock.sh (set -u) need HOME / CLAUDE_LOCK_DIR / XDG_STATE_HOME
+        for rk in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER'):
+            if rk in os.environ:
+                ccache_env[rk] = os.environ[rk]
     ccache_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
 
     deadline = t0 + float(cfg['task_timeout_sec'])
