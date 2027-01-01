@@ -1069,6 +1069,20 @@ def sanitize_cpu_model(cpu_model, forbidden=()):
     return sanitize_line(cpu_model, forbidden=forbidden, max_len=96) or 'unknown'
 
 
+_CLOSED_PROTOCOL_KEYS = frozenset((
+    'v', 'type', 'version', 'ts', 'exp', 'nonce',
+    'worker', 'pubkey', 'target_pubkey', 'target_fp', 'principal', 'owner',
+    'sha', 'log_sha256', 'lease_id', 'job_id',
+    'status', 'os', 'arch', 'isa', 'gpus', 'cores', 'threads',
+    'ram_gb', 'swap_gb', 'disk_gb', 'vulkan', 'quiet_utc', 'probe_tests',
+    'total', 'passed', 'failed', 'skipped', 'notrun', 'truncated',
+    'elapsed_s', 'peak_rss_mb', 'action', 'roles', 'expected',
+    'machine', 'mode', 'tests_kind', 'tests', 'requires',
+    'est_s', 'avail_ram_gb', 'free_disk_gb', 'lanes',
+    'running_s', 'load1', 'interval_s',
+))
+
+
 def assert_no_leaks(signed_message, forbidden=()):
     """Fail-closed check on payload part (before SSH signature armor)."""
     payload_part = signed_message.split(SIG_BEGIN, 1)[0]
@@ -1082,18 +1096,26 @@ def assert_no_leaks(signed_message, forbidden=()):
         raise LeakDetected('local path survived in outbound payload')
     if re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', payload_part):
         raise LeakDetected('IPv4 address survived in outbound payload')
-    # Skip opaque cryptographic/hex fields, explicit worker= id (owner may name worker after host),
-    # AND repository test names (t_<N>=<name> ...) so they never trigger false-positive leak aborts.
+    # Check forbidden host/user/path literals against values of free-form fields (cpu, os_ver,
+    # fail_*, reason, t_* notrun reasons, and any unknown key), skipping protocol-fixed keys,
+    # closed enum/numeric/hash fields (e.g. status=runner_failed when OS user is "runner"),
+    # explicit worker/owner IDs, and repository test names.
     text_lines = []
     for ln in payload_part.splitlines():
-        if ln.startswith(('worker=', 'pubkey=', 'target_pubkey=', 'target_fp=', 'nonce=', 'sha=', 'log_sha256=')):
+        if '=' not in ln:
+            if ln.startswith('XSPE-SWARM-'):
+                continue
+            text_lines.append(ln)
             continue
-        if re.match(r'^t_[1-9][0-9]*=', ln):
-            parts = ln.split('=', 1)[1].split(' ')
+        key, val = ln.split('=', 1)
+        if key in _CLOSED_PROTOCOL_KEYS:
+            continue
+        if re.match(r'^t_[1-9][0-9]*$', key):
+            parts = val.split(' ')
             if len(parts) == 4:
                 text_lines.append(parts[3])
             continue
-        text_lines.append(ln)
+        text_lines.append(val)
     text_part = '\n'.join(text_lines)
     for lit in forbidden:
         if lit in text_part:

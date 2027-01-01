@@ -917,7 +917,8 @@ try:
     _, stA_go = req_json(urlA + '/api/v1/status')
     j_go_rec = next(j for j in stA_go['jobs'] if j['job_id'] == rj_go['job_id'])
     ok('e2e no false greens: GPU-only job with 0 runnable tests reports runner_failed (not pass)',
-       r_run_go.returncode == 0 and j_go_rec['results'] and j_go_rec['results'][0]['status'] == 'runner_failed', str(j_go_rec))
+       r_run_go.returncode == 0 and j_go_rec['results'] and j_go_rec['results'][0]['status'] == 'runner_failed',
+       f'{j_go_rec} rc={r_run_go.returncode} stderr={r_run_go.stderr}')
 
     # Submit failing job to test end-to-end sanitization (@everyone, backticks, local path, IP)
     job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_fail$', k_req)
@@ -1309,6 +1310,21 @@ try:
         forbidden=('devola',),
     )
     ok('proto: assert_no_leaks allows worker=<hostname> in explicit worker= field', True)
+    # OS user named "runner" (e.g. GitHub Actions runner) or "linux"/"build" must NOT abort status=runner_failed / os=linux
+    sp.assert_no_leaks(
+        'XSPE-SWARM-RESULT-V1\nv=1\nstatus=runner_failed\nos=linux\ncpu=AMD EPYC\nfail_1=all_excluded\n-----BEGIN SSH SIGNATURE-----\n',
+        forbidden=('runner', 'linux', 'build', 'status'),
+    )
+    ok('proto: assert_no_leaks allows closed protocol enum/key words (e.g. USER=runner with status=runner_failed)', True)
+    caught_fail_leak = False
+    try:
+        sp.assert_no_leaks(
+            'XSPE-SWARM-RESULT-V1\nv=1\nstatus=runner_failed\ncpu=AMD EPYC\nfail_1=runner leaked here\n-----BEGIN SSH SIGNATURE-----\n',
+            forbidden=('runner',),
+        )
+    except sp.LeakDetected:
+        caught_fail_leak = True
+    ok('proto: assert_no_leaks still blocks forbidden user "runner" in free-form fail_1 value', caught_fail_leak)
     caught_cpu_leak = False
     try:
         sp.assert_no_leaks(
