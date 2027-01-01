@@ -1329,6 +1329,67 @@ try:
            '/usr/sbin' in ce_parts and '/sbin' in ce_parts, ce['PATH'])
     finally:
         sp.sys.platform = orig_plat
+
+    # (c) run_as double-isolation: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR,
+    #     while inner job command sees empty sandbox HOME/XDG_* and NEVER caller's HOME!
+    import lock_join as lj_mod
+    sbox_dir = os.path.join(tmp, 'run-as-sandbox')
+    wrap_py = os.path.join(tmp, 'fake_run_as.py')
+    child_py = os.path.join(tmp, 'fake_child.py')
+    wrap_out = os.path.join(tmp, 'wrap_env.json')
+    child_out = os.path.join(tmp, 'child_env.json')
+    with open(wrap_py, 'w', encoding='utf-8') as f:
+        f.write(
+            'import json, os, sys\n'
+            'with open(sys.argv[1], "w") as fp:\n'
+            '    json.dump({k: os.environ.get(k) for k in ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_STATE_HOME")}, fp)\n'
+            'os.execvp(sys.argv[2], sys.argv[2:])\n'
+        )
+    with open(child_py, 'w', encoding='utf-8') as f:
+        f.write(
+            'import json, os, sys\n'
+            'keys = ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")\n'
+            'with open(sys.argv[1], "w") as fp:\n'
+            '    json.dump({k: os.environ.get(k) for k in keys}, fp)\n'
+        )
+    fake_caller = {
+        'HOME': '/fake/owner-home',
+        'USER': 'owneruser',
+        'CLAUDE_LOCK_DIR': '/fake/locks',
+        'XDG_STATE_HOME': '/fake/owner-state',
+    }
+    base_job_env = lj_mod.sandbox_home_env(sbox_dir)
+    wrapped_cmd, wrapped_env = lj_mod.wrap_with_run_as(
+        [sys.executable, child_py, child_out],
+        [sys.executable, wrap_py, wrap_out],
+        sbox_dir,
+        base_job_env,
+        host_env=fake_caller,
+    )
+    rr = subprocess.run(wrapped_cmd, env=sp.clean_env(wrapped_env), capture_output=True, text=True, timeout=15)
+    w_seen = json.loads(open(wrap_out, encoding='utf-8').read()) if os.path.exists(wrap_out) else {}
+    c_seen = json.loads(open(child_out, encoding='utf-8').read()) if os.path.exists(child_out) else {}
+    ok('run_as: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME',
+       rr.returncode == 0
+       and w_seen.get('HOME') == '/fake/owner-home'
+       and w_seen.get('USER') == 'owneruser'
+       and w_seen.get('CLAUDE_LOCK_DIR') == '/fake/locks'
+       and w_seen.get('XDG_STATE_HOME') == '/fake/owner-state',
+       str((rr.returncode, rr.stderr, w_seen)))
+    ok('run_as: inner job command re-sandboxed to empty sandbox HOME/XDG_* (owner HOME never leaks)',
+       rr.returncode == 0
+       and c_seen.get('HOME') == sbox_dir
+       and c_seen.get('XDG_CACHE_HOME') == os.path.join(sbox_dir, '.cache')
+       and c_seen.get('XDG_DATA_HOME') == os.path.join(sbox_dir, '.local', 'share')
+       and c_seen.get('XDG_CONFIG_HOME') == os.path.join(sbox_dir, '.config')
+       and c_seen.get('XDG_STATE_HOME') == os.path.join(sbox_dir, '.local', 'state')
+       and c_seen.get('USER') is None
+       and c_seen.get('CLAUDE_LOCK_DIR') is None,
+       str(c_seen))
+    plain_cmd, plain_env = lj_mod.wrap_with_run_as([sys.executable, child_py, child_out], [], sbox_dir, base_job_env, host_env=fake_caller)
+    ok('run_as: without run_as, job env directly uses sandbox HOME and never caller HOME',
+       plain_cmd == [sys.executable, child_py, child_out] and plain_env.get('HOME') == sbox_dir,
+       str((plain_cmd, plain_env)))
 finally:
     for p in procs:
         p.terminate()
