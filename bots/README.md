@@ -650,12 +650,12 @@ Setting it up, after its application (below):
 
 ### AsutoWimsy on Windows
 
-Natively, in PowerShell, with Python 3.12 or later. Written from Codex's source; its tests pass with Windows' Python
-under Wine, and nobody ran it on a real Windows yet: tell us what it does. Of these bots only AsutoWimsy and
-wimsylocal start there. What differs from the steps above:
+Natively, in PowerShell, with Python 3.12 or later. Run on Windows 11 with Codex 0.180.0-alpha: a message wakes the
+session. Of these bots only AsutoWimsy and wimsylocal start there. What differs from the steps above:
 
 - **The env file** (step 2), in `C:\Users\<you>\.config\asutowimsy`. Windows has no modes: the server asks the file's
-  access list instead, and refuses one that lets other users read it, with the `icacls` command that mends it.
+  access list instead, and refuses one that lets Windows' groups of other users read it (`Everyone`, `Users`, ...),
+  with the `icacls` command that mends it. It does not see another account let in by its own name.
 
       New-Item -ItemType Directory -Force "$HOME\.config\asutowimsy"
       Copy-Item asuto\asutowimsy.env.example "$HOME\.config\asutowimsy\asutowimsy.env"   # then fill it in
