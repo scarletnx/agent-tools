@@ -8,7 +8,6 @@ import base64
 import contextlib
 import email.parser
 import email.policy
-import fcntl
 import hashlib
 import hmac
 import http.server
@@ -31,6 +30,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import aogowimsy as aw
+import system
 
 os.environ['no_proxy'] = os.environ['NO_PROXY'] = '127.0.0.1'  # the fakes, never through a proxy
 # the greetings' state folder of every Wimsy made here, the programs started too: never the user's ~/.local/state
@@ -2989,14 +2989,13 @@ class Greet(Hearing):
         held = os.open(self.state / aw.STATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         got = []
         try:
-            fcntl.flock(held, fcntl.LOCK_EX)
+            system.lock(held)
             looking = aw.started(lambda: got.append(self.bot.limit('greetings', STRANGER)))
             looking.join(0.3)
             self.assertTrue(looking.is_alive())  # waiting for the other server's look to end
             self.assertEqual(got, [])
         finally:
-            fcntl.flock(held, fcntl.LOCK_UN)
-            os.close(held)
+            system.unlock(held)
         looking.join(5)
         self.assertEqual(got, [(None, 1)])
 
@@ -3641,15 +3640,14 @@ class Commands(Owned):
         held = os.open(self.state / aw.STATE_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
         event = self.used(OWNER, 'allow', user=STRANGER)
         try:
-            fcntl.flock(held, fcntl.LOCK_EX)
+            system.lock(held)
             looking = aw.started(lambda: self.ear.hear('INTERACTION_CREATE', event))
             looking.join(0.3)
             self.assertTrue(looking.is_alive())  # waiting for the other server's look and change to end
             self.assertNotIn(event['id'], self.fake.answers)
             self.assertFalse((self.state / 'interactions.json').exists())
         finally:
-            fcntl.flock(held, fcntl.LOCK_UN)
-            os.close(held)
+            system.unlock(held)
         looking.join(5)
         self.assertIn(event['id'], self.fake.answers)
         self.assertIn(STRANGER, self.bot.allowed())
@@ -8083,7 +8081,7 @@ class Stdio(unittest.TestCase):
     def finish(self, proc):
         proc.stdin.close()
         self.assertEqual(proc.wait(), 0)
-        rest, errors = proc.stdout.read(), proc.stderr.read().decode()
+        rest, errors = proc.stdout.read(), proc.stderr.read().decode().replace('\r\n', '\n')
         proc.stdout.close()
         proc.stderr.close()
         self.assertEqual(rest, b'')

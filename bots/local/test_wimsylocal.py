@@ -73,7 +73,7 @@ class StoreTests(Folder):
         with self.assertRaises(wl.Refused) as caught:
             self.store.post('aogo', 'gena', 'x', None, NOW)
         self.assertIn(
-            f'{self.folder} is mode 755, which lets others read it: chmod 700 it first', str(caught.exception)
+            f'{self.folder} has mode 755, which lets others read it: chmod 700 {self.folder} first', str(caught.exception)
         )
 
     def test_a_reply_to_no_message_or_outside_the_pair_is_refused_naming_it(self):
@@ -436,7 +436,9 @@ class ServerTests(Folder):
         keep = f"import json, sys; open({str(asked)!r}, 'a').write(json.dumps(sys.argv[1:]) + chr(10))"
         program.write_text(f'#!{sys.executable}\n{keep}\n')
         program.chmod(0o755)
-        for key, value in {'PATH': f'{self.root}:{os.environ["PATH"]}', 'CODEX_HOME': str(self.root)}.items():
+        if wl.system.WINDOWS:  # npm's way there
+            program.with_suffix('.cmd').write_text(f'@"{sys.executable}" "{program}" %*\n')
+        for key, value in {'PATH': os.pathsep.join((str(self.root), os.environ['PATH'])), 'CODEX_HOME': str(self.root)}.items():
             if key in os.environ:
                 self.addCleanup(os.environ.__setitem__, key, os.environ[key])
             else:
@@ -812,8 +814,8 @@ class Ends(Folder):
         self.assertEqual(done.returncode, 1)
         self.assertEqual(
             done.stderr,
-            f'wimsylocal: the store cannot be used: {self.folder} is mode 755, which lets others read it: chmod 700 '
-            'it first\n',
+            f'wimsylocal: the store cannot be used: {self.folder} has mode 755, which lets others read it: chmod 700 '
+            f'{self.folder} first\n',
         )
         # --server names the store's folder when no --state is given, and its messages
         state = self.root / 'xdg-server'

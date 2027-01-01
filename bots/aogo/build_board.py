@@ -1,11 +1,12 @@
 """A single, opt-in build message. No free-form status text goes to Discord."""
 
-import fcntl
 import json
 import re
 from pathlib import Path
 import subprocess
 import time
+
+import system
 
 
 NAMES = {'as56': 'Asugo', 'aogo': 'Aogo', 'asuto': 'Asuto', 'geina': 'Geina', 'gena': 'Gena'}
@@ -137,11 +138,9 @@ class Board:
         # Several sessions may listen on this machine. Only one owns the message.
         with self.file.with_suffix('.lock').open('a') as guard:
             while not stop.is_set():
-                try:
-                    fcntl.flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                if system.lock(guard.fileno(), wait=False):
                     break
-                except BlockingIOError:
-                    stop.wait(15)
+                stop.wait(15)
             while not stop.is_set():
                 delay = 15
                 try:

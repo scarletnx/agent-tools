@@ -41,17 +41,18 @@ import argparse
 import bisect
 import contextlib
 import datetime
-import fcntl
 import json
 import os
 import re
 import shlex
-import stat
 import sys
 import threading
 import time
 import traceback
 from pathlib import Path
+
+sys.path.insert(1, str(Path(__file__).resolve().parent.parent / 'aogo'))
+import system
 
 VERSION = '1.1.0'
 DEFAULT_SERVER = 'wimsylocal'
@@ -147,19 +148,19 @@ class Store:
         """the folder, 700; one others may read is refused, naming its mode"""
         self.folder.parent.mkdir(parents=True, exist_ok=True)
         self.folder.mkdir(mode=0o700, exist_ok=True)
-        mode = stat.S_IMODE(self.folder.stat().st_mode)
-        if mode & 0o077:
-            raise Refused(f'{self.folder} is mode {mode:o}, which lets others read it: chmod 700 it first')
+        others = system.open_to(self.folder, 0o077)
+        if others:
+            raise Refused(f'{self.folder} has {others[0]}, which lets others read it: {others[1]} first')
 
     @contextlib.contextmanager
     def locked(self):
         self.make()
         fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            system.lock(fd)
             yield
         finally:
-            os.close(fd)  # which lets the lock go
+            system.unlock(fd)
 
     def lines(self, path, check):
         """a JSONL file's whole lines as objects, each line parsed once: a look reads only what grew since the last;
@@ -213,7 +214,7 @@ class Store:
     def append(self, path, item):
         """one line, whole, fsync'd: a last line a stopped writer left cut short is taken out first, and said"""
         data = (json.dumps(item, ensure_ascii=False) + '\n').encode()
-        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | system.BINARY, 0o600)
         cut = 0
         try:
             size = os.fstat(fd).st_size
@@ -426,11 +427,13 @@ def ears(peer, folder, proc=Path('/proc'), me=None, *, listeners_only=False):
     me = os.getpid() if me is None else me
     target = Path(folder).resolve()
     found = []
+    codex = any(target.glob(f'{peer}-*.codex')) and codex_queue().awake(target, peer)
     try:
         entries = sorted(int(each.name) for each in Path(proc).iterdir() if each.name.isdigit())
     except OSError as error:
+        if codex:
+            return [f"its server wakes {peer}'s Codex session with a notice in its queue"]
         return [f'/proc cannot be read ({error.strerror or error}), so what of {peer} waits is not known']
-    codex = any(target.glob(f'{peer}-*.codex')) and codex_queue().awake(target, peer)
     for pid in entries:
         if pid == me:
             continue
