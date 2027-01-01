@@ -90,10 +90,12 @@ ALLOWED_REQUIRES = frozenset((
     'linux', 'freebsd', 'macos',
 ))
 ALLOWED_RESULT_STATUSES = frozenset((
-    'pass', 'fail', 'timeout', 'aborted_low_ram',
-    'configure_failed', 'runner_failed', 'refused',
+    'pass', 'partial', 'fail', 'timeout', 'aborted_low_ram',
+    'configure_failed', 'build_failed', 'runner_failed', 'refused',
 ))
 ALLOWED_TEST_STATUSES = frozenset(('pass', 'fail', 'timeout', 'skipped', 'notrun'))
+WORKER_STATUSES = frozenset(('pending', 'approved', 'warned', 'suspended', 'revoked'))
+REASON_TOKEN_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,64}$')
 
 STRIPPED_GPU_ENV_PREFIXES = (
     'VK_', 'CUDA_', 'HIP_', 'ROCR_', 'MESA_', 'LIBGL_', 'SDL_', 'EGL_', 'XDG_SEAT',
@@ -199,6 +201,88 @@ def pubkey_fingerprint(pubkey_str):
     blob = base64.b64decode(norm.split()[1].encode('ascii'))
     digest = hashlib.sha256(blob).digest()
     return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
+
+
+def check_readonly_path(path, label, check_parent=False, *, allow_owner_for_test=False,
+                        euid=None, stat_fn=None, lstat_fn=None, access_fn=None):
+    """Refuse if PATH or ANY ancestor directory up to / is writable by or owned by the current user
+    (a file owner can chmod 0444 back to 0644 or rename inside an owned ancestor directory).
+    Rejects symlinks when check_parent=True to block symlink-in-writable-dir bypass."""
+    if stat_fn is None:
+        stat_fn = os.stat
+    if lstat_fn is None:
+        lstat_fn = os.lstat
+    if access_fn is None:
+        access_fn = os.access
+    if euid is None:
+        euid = os.geteuid() if hasattr(os, 'geteuid') else -1
+
+    try:
+        lst = lstat_fn(path)
+    except OSError:
+        raise ProtoError('missing_trust_path', '%s does not exist: %s' % (label, path))
+
+    if check_parent and stat.S_ISLNK(lst.st_mode):
+        raise ProtoError('insecure_trust_path', '%s must not be a symlink: %s' % (label, path))
+
+    real = os.path.realpath(path) if stat_fn is os.stat else path
+    try:
+        st = stat_fn(real)
+    except OSError:
+        raise ProtoError('missing_trust_path', '%s does not exist: %s' % (label, path))
+
+    if (st.st_mode & 0o022) != 0:
+        raise ProtoError('insecure_trust_path', '%s must not be group/world-writable (mode %04o): %s' % (
+            label, stat.S_IMODE(st.st_mode), path))
+    if not allow_owner_for_test and euid >= 0 and st.st_uid == euid:
+        raise ProtoError('insecure_trust_path', '%s must not be owned by the worker user (uid %d): %s' % (
+            label, euid, path))
+    if stat_fn is os.stat and access_fn(real, os.W_OK):
+        raise ProtoError('insecure_trust_path', '%s must be read-only to the worker user (current process can write): %s' % (
+            label, path))
+
+    # Walk EVERY ancestor directory up to / for both abspath and realpath
+    roots_to_walk = [os.path.dirname(os.path.abspath(path))]
+    real_parent = os.path.dirname(real)
+    if real_parent not in roots_to_walk:
+        roots_to_walk.append(real_parent)
+
+    visited = set()
+    for start_dir in roots_to_walk:
+        cur = start_dir
+        while cur and cur not in visited:
+            visited.add(cur)
+            try:
+                pst = stat_fn(cur)
+            except OSError:
+                raise ProtoError('missing_trust_path', 'ancestor directory missing for %s: %s' % (label, cur))
+            sticky = bool(pst.st_mode & stat.S_ISVTX)
+            if not allow_owner_for_test and euid >= 0 and pst.st_uid == euid:
+                raise ProtoError(
+                    'insecure_trust_path',
+                    'ancestor directory of %s must not be owned by the worker user (uid %d): %s'
+                    % (label, euid, cur),
+                )
+            if (pst.st_mode & 0o022) != 0 and not sticky:
+                raise ProtoError(
+                    'insecure_trust_path',
+                    'ancestor directory of %s must not be group/world-writable (mode %04o): %s'
+                    % (label, stat.S_IMODE(pst.st_mode), cur),
+                )
+            if stat_fn is os.stat and cur == start_dir and check_parent and access_fn(cur, os.W_OK):
+                raise ProtoError(
+                    'insecure_trust_path',
+                    'directory containing %s must be read-only to the worker user: %s' % (label, cur),
+                )
+            if stat_fn is os.stat and not sticky and not allow_owner_for_test and access_fn(cur, os.W_OK):
+                raise ProtoError(
+                    'insecure_trust_path',
+                    'ancestor directory of %s must not be writable by the worker user: %s' % (label, cur),
+                )
+            nxt = os.path.dirname(cur)
+            if nxt == cur:
+                break
+            cur = nxt
 
 
 def check_secret_file_0600(path, label='secret file'):
@@ -758,22 +842,31 @@ def validate_result_fields(fields, now=None, check_ts=True):
         'total', 'passed', 'failed', 'skipped', 'notrun',
         'elapsed_s', 'peak_rss_mb', 'log_sha256', 'cpu', 'isa',
     )
+    optional_fixed = ('truncated_count',)
     missing = [k for k in fixed if k not in fields]
     if missing:
         raise ProtoError('missing_fields', 'missing result field(s): %s' % ','.join(missing))
 
     tests = {}
+    notrun_reasons = {}
     fails = []
     for k, v in fields.items():
-        if k in fixed:
+        if k in fixed or k in optional_fixed:
             continue
         if re.match(r'^t_[1-9][0-9]*$', k):
             idx = int(k[2:])
             if idx > MAX_RESULT_TESTS:
                 raise ProtoError('too_many_tests', 'exceeded max per-test entries')
             parts = v.split(' ')
-            if len(parts) != 3 or not TEST_NAME_RE.match(parts[0]) or parts[1] not in ALLOWED_TEST_STATUSES or not FLOAT_RE.match(parts[2]):
+            if len(parts) not in (3, 4):
                 raise ProtoError('invalid_test_entry', 'malformed %s' % k)
+            if not TEST_NAME_RE.match(parts[0]) or parts[1] not in ALLOWED_TEST_STATUSES or not FLOAT_RE.match(parts[2]):
+                raise ProtoError('invalid_test_entry', 'malformed %s' % k)
+            if len(parts) == 4:
+                if parts[1] != 'notrun' or not REASON_TOKEN_RE.match(parts[3]):
+                    raise ProtoError('invalid_test_entry', 'invalid reason in %s' % k)
+                check_clean_text(parts[3], k)
+                notrun_reasons[parts[0]] = parts[3]
             tests[parts[0]] = (parts[1], float(parts[2]))
         elif re.match(r'^fail_[1-9][0-9]*$', k):
             idx = int(k[5:])
@@ -795,6 +888,10 @@ def validate_result_fields(fields, now=None, check_ts=True):
     for k in ('total', 'passed', 'failed', 'skipped', 'notrun', 'peak_rss_mb'):
         if not UINT_RE.match(fields[k]):
             raise ProtoError('invalid_number', '%s must be an integer >= 0' % k)
+    trunc_raw = fields.get('truncated_count', '0')
+    if not UINT_RE.match(trunc_raw):
+        raise ProtoError('invalid_number', 'truncated_count must be an integer >= 0')
+    truncated_count = int(trunc_raw)
     if not FLOAT_RE.match(fields['elapsed_s']):
         raise ProtoError('invalid_number', 'elapsed_s must be a non-negative number')
     if not SHA256_RE.match(fields['log_sha256']):
@@ -803,15 +900,27 @@ def validate_result_fields(fields, now=None, check_ts=True):
         raise ProtoError('invalid_cpu', 'invalid cpu')
     check_clean_text(fields['cpu'], 'cpu')
     isa = parse_isa_csv(fields['isa'])
+
+    total = int(fields['total'])
+    passed = int(fields['passed'])
+    failed = int(fields['failed'])
+    skipped = int(fields['skipped'])
+    notrun = int(fields['notrun'])
+    if fields['status'] == 'pass':
+        if total == 0 or failed > 0 or notrun > 0 or truncated_count > 0:
+            raise ProtoError('false_green', 'status=pass forbidden when total=0, failed>0, notrun>0, or truncated_count>0')
+        if any(st in ('fail', 'timeout', 'notrun') for st, _s in tests.values()):
+            raise ProtoError('false_green', 'status=pass forbidden when per-test entries contain fail/timeout/notrun')
+
     fails.sort(key=lambda x: x[0])
     return {
         'ts': msg_ts, 'nonce': nonce, 'lease_id': fields['lease_id'],
         'job_id': int(fields['job_id']), 'sha': fields['sha'], 'status': fields['status'],
-        'total': int(fields['total']), 'passed': int(fields['passed']),
-        'failed': int(fields['failed']), 'skipped': int(fields['skipped']),
-        'notrun': int(fields['notrun']), 'elapsed_s': float(fields['elapsed_s']),
-        'peak_rss_mb': int(fields['peak_rss_mb']), 'log_sha256': fields['log_sha256'],
-        'cpu': fields['cpu'], 'isa': isa, 'tests': tests,
+        'total': total, 'passed': passed, 'failed': failed, 'skipped': skipped, 'notrun': notrun,
+        'truncated_count': truncated_count,
+        'elapsed_s': float(fields['elapsed_s']), 'peak_rss_mb': int(fields['peak_rss_mb']),
+        'log_sha256': fields['log_sha256'], 'cpu': fields['cpu'], 'isa': isa,
+        'tests': tests, 'notrun_reasons': notrun_reasons,
         'fails': [txt for _, txt in fails],
     }
 
@@ -966,12 +1075,18 @@ def assert_no_leaks(signed_message, forbidden=()):
         raise LeakDetected('local path survived in outbound payload')
     if re.search(r'\b(?:\d{1,3}\.){3}\d{1,3}\b', payload_part):
         raise LeakDetected('IPv4 address survived in outbound payload')
-    # Skip opaque cryptographic/hex fields (pubkey, nonce, sha, log_sha256) so short usernames
-    # never collide randomly with base64/hex bytes.
-    text_lines = [
-        ln for ln in payload_part.splitlines()
-        if not ln.startswith(('pubkey=', 'target_pubkey=', 'target_fp=', 'nonce=', 'sha=', 'log_sha256='))
-    ]
+    # Skip opaque cryptographic/hex fields AND repository test names (t_<N>=<name> ...) so a
+    # username/hostname like 'rec' or 'xspe' never blocks valid repo test names.
+    text_lines = []
+    for ln in payload_part.splitlines():
+        if ln.startswith(('pubkey=', 'target_pubkey=', 'target_fp=', 'nonce=', 'sha=', 'log_sha256=')):
+            continue
+        if re.match(r'^t_[1-9][0-9]*=', ln):
+            parts = ln.split('=', 1)[1].split(' ')
+            if len(parts) == 4:
+                text_lines.append(parts[3])
+            continue
+        text_lines.append(ln)
     text_part = '\n'.join(text_lines)
     for lit in forbidden:
         if lit in text_part:
@@ -1085,9 +1200,14 @@ def build_signed_ping(lease_id, job_id, running_s, load1, avail_ram_gb, free_dis
     return format_envelope('PING', pairs, key_path)
 
 
-def build_signed_result(result_fields, tests_map, fail_lines, key_path, *, forbidden=(), now=None):
+def build_signed_result(result_fields, tests_map, fail_lines, key_path, *,
+                        notrun_reasons=None, forbidden=(), now=None):
     ts = int(time.time()) if now is None else int(now)
+    notrun_reasons = notrun_reasons or {}
     isa_s = ','.join(sorted(set(result_fields.get('isa') or ()))) or 'none'
+    trunc_count = int(result_fields.get('truncated_count', 0))
+    if len(tests_map) > MAX_RESULT_TESTS and trunc_count == 0:
+        trunc_count = len(tests_map) - MAX_RESULT_TESTS
     pairs = [
         ('v', PROTO_VERSION), ('ts', ts), ('nonce', new_nonce()),
         ('lease_id', result_fields['lease_id']),
@@ -1099,15 +1219,23 @@ def build_signed_result(result_fields, tests_map, fail_lines, key_path, *, forbi
         ('failed', int(result_fields['failed'])),
         ('skipped', int(result_fields['skipped'])),
         ('notrun', int(result_fields['notrun'])),
+        ('truncated_count', trunc_count),
         ('elapsed_s', '%.2f' % float(result_fields['elapsed_s'])),
         ('peak_rss_mb', int(result_fields['peak_rss_mb'])),
         ('log_sha256', result_fields['log_sha256']),
         ('cpu', sanitize_cpu_model(result_fields['cpu'], forbidden=forbidden)),
         ('isa', isa_s),
     ]
-    for i, name in enumerate(sorted(tests_map)[:MAX_RESULT_TESTS], 1):
+    # Prioritize fail/timeout/notrun entries first before clipping at MAX_RESULT_TESTS
+    prio = {'fail': 0, 'timeout': 1, 'notrun': 2, 'skipped': 3, 'pass': 4}
+    ordered_names = sorted(tests_map, key=lambda n: (prio.get(tests_map[n][0], 5), n))[:MAX_RESULT_TESTS]
+    for i, name in enumerate(ordered_names, 1):
         stt, secs = tests_map[name]
-        pairs.append(('t_%d' % i, '%s %s %.3f' % (name, stt, float(secs))))
+        if stt == 'notrun' and name in notrun_reasons:
+            reason = re.sub(r'[^A-Za-z0-9_.:-]+', '_', str(notrun_reasons[name]))[:64] or 'excluded'
+            pairs.append(('t_%d' % i, '%s %s %.3f %s' % (name, stt, float(secs), reason)))
+        else:
+            pairs.append(('t_%d' % i, '%s %s %.3f' % (name, stt, float(secs))))
     for i, fl in enumerate(fail_lines[:MAX_FAIL_LINES], 1):
         clean_fl = sanitize_line(fl, forbidden=forbidden, max_len=150)
         if clean_fl:

@@ -49,8 +49,17 @@ DEFAULT_RAM_ABORT_GB = 4.0
 DEFAULT_KIT_GB = 4.5
 DEFAULT_LANE_GB = 1.5
 DEFAULT_POLL_SEC = 15
-DEFAULT_TEST_TIMEOUT_SEC = 300
-DEFAULT_TASK_TIMEOUT_SEC = 3600
+DEFAULT_TEST_TIMEOUT_SEC = 1800
+DEFAULT_TASK_TIMEOUT_SEC = 7200
+MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+LOOPBACK_HOSTS = frozenset(('127.0.0.1', 'localhost', '::1'))
+
+VENDOR_ICD_PATTERNS = {
+    '8086': ('*intel*', '*anv*'),
+    '1002': ('*radeon*', '*amd*'),
+    '10de': ('*nvidia*', '*nvk*'),
+}
+VULKAN_ICD_DIRS = ('/usr/share/vulkan/icd.d', '/usr/local/share/vulkan/icd.d', '/etc/vulkan/icd.d')
 
 GPU_LABEL_WORDS = frozenset((
     'gpu', 'vulkan', 'vk', 'display', 'window', 'sdl', 'audio', 'hw', 'device', 'render',
@@ -63,6 +72,7 @@ CONFIG_KEYS = frozenset((
     'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
     'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
     'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
+    'run_as',
 ))
 
 INTERESTING_X86_ISA = (
@@ -180,39 +190,38 @@ def check_not_root():
         raise Refused('refusing to run worker as root (uid 0); use a dedicated unprivileged user or jail')
 
 
-def check_readonly_path(path, label, check_parent=False):
-    """Refuse if PATH (or its parent directory when check_parent=True) is writable by the current
-    process or group/world-writable. Rejects symlinks for trust/config paths to prevent
-    symlink-in-writable-dir bypass."""
-    if not os.path.exists(path):
-        raise Refused('%s does not exist: %s' % (label, path))
-    if check_parent and os.path.islink(path):
-        raise Refused('%s must not be a symlink: %s' % (label, path))
-    real = os.path.realpath(path)
-    st = os.stat(real)
-    if (st.st_mode & 0o022) != 0:
-        raise Refused('%s must not be group/world-writable (mode %04o): %s' % (
-            label, stat.S_IMODE(st.st_mode), path))
-    if os.access(real, os.W_OK):
-        raise Refused('%s must be read-only to the worker user (current process can write): %s' % (
-            label, path))
-    if check_parent:
-        parents = []
-        for p in (os.path.dirname(os.path.abspath(path)), os.path.dirname(real)):
-            if p not in parents:
-                parents.append(p)
-        for parent in parents:
-            pst = os.stat(parent)
-            if (pst.st_mode & 0o022) != 0:
-                raise Refused('directory containing %s must not be group/world-writable (mode %04o): %s' % (
-                    label, stat.S_IMODE(pst.st_mode), parent))
-            if os.access(parent, os.W_OK):
-                raise Refused('directory containing %s must be read-only to the worker user: %s' % (
-                    label, parent))
+def _allow_owner_paths_for_test():
+    return _is_test_mode() and os.environ.get('SWARM_TEST_ALLOW_OWNER_PATHS') == '1'
+
+
+def validate_board_url(url):
+    """Refuse plain http:// unless host is loopback (127.0.0.1, localhost, ::1)."""
+    if not isinstance(url, str) or not url.strip():
+        raise Refused('board URL is required')
+    parsed = urllib.parse.urlparse(url.strip())
+    if parsed.scheme not in ('https', 'http') or not parsed.hostname:
+        raise Refused('board URL must use https:// (or http:// on loopback only): %s' % url)
+    if parsed.scheme == 'http' and parsed.hostname.lower() not in LOOPBACK_HOSTS:
+        raise Refused('refusing plain http:// for non-loopback board host %r (use https://)' % parsed.hostname)
+    return url.strip()
+
+
+def check_readonly_path(path, label, check_parent=False, *, allow_owner_for_test=None,
+                        euid=None, stat_fn=None, lstat_fn=None, access_fn=None):
+    sp = _load_proto()
+    allow_own = _allow_owner_paths_for_test() if allow_owner_for_test is None else bool(allow_owner_for_test)
+    try:
+        sp.check_readonly_path(
+            path, label, check_parent=check_parent,
+            allow_owner_for_test=allow_own, euid=euid,
+            stat_fn=stat_fn, lstat_fn=lstat_fn, access_fn=access_fn,
+        )
+    except sp.ProtoError as pe:
+        raise Refused(pe.detail)
 
 
 def check_trust_and_code_readonly(allowed_signers, config_path=None):
-    """Enforce read-only agent-tools directory/scripts, allowed_signers, and config.json."""
+    """Enforce read-only & non-worker-owned agent-tools, allowed_signers, config.json, and all ancestors to /."""
     check_readonly_path(HERE, 'agent-tools directory', check_parent=False)
     for fname in ('lock.py', 'lock_join.py', 'swarm_proto.py', 'shared-test.py'):
         fpath = os.path.join(HERE, fname)
@@ -1230,6 +1239,11 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
                     break
                 time.sleep(tick_sec)
         finally:
+            # Always SIGKILL the entire child session so no orphan descendants survive
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except OSError:
+                pass
             try:
                 os.unlink(active_file)
             except OSError:
@@ -1289,23 +1303,33 @@ def _first_error_line(log_path):
 
 # ---------------------------------------------------------------- Board HTTP client & randomized lease pinger
 
+def _read_bounded_response(resp):
+    raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
+    if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+        raise ValueError('response_too_large')
+    return json.loads(raw.decode('utf-8'))
+
+
 def board_get_json(board_url, path):
+    validate_board_url(board_url)
     url = board_url.rstrip('/') + path
     req = urllib.request.Request(url, headers={'User-Agent': 'xspe-lock-join/1'}, method='GET')
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read().decode('utf-8'))
+            return resp.status, _read_bounded_response(resp)
     except urllib.error.HTTPError as e:
         try:
-            body = json.loads(e.read().decode('utf-8', errors='replace'))
+            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
+            body = json.loads(raw.decode('utf-8', errors='replace'))
         except ValueError:
             body = {'error': 'http_%d' % e.code}
         return e.code, body
     except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {'error': type(e).__name__}
+        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
 
 
 def board_post_signed(board_url, path, signed_text):
+    validate_board_url(board_url)
     url = board_url.rstrip('/') + path
     req = urllib.request.Request(
         url,
@@ -1315,15 +1339,16 @@ def board_post_signed(board_url, path, signed_text):
     )
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, json.loads(resp.read().decode('utf-8'))
+            return resp.status, _read_bounded_response(resp)
     except urllib.error.HTTPError as e:
         try:
-            body = json.loads(e.read().decode('utf-8', errors='replace'))
+            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
+            body = json.loads(raw.decode('utf-8', errors='replace'))
         except ValueError:
             body = {'error': 'http_%d' % e.code}
         return e.code, body
     except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {'error': type(e).__name__}
+        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
 
 
 class LeasePinger:
@@ -1412,23 +1437,75 @@ def worker_satisfies_requires(requires, profile, allow_gpu=False):
 
 # ---------------------------------------------------------------- Job execution (reusing shared-test.py)
 
-def build_gpu_env_vars(allow_gpu):
-    """Build GPU restriction env vars for child processes:
-    - empty allow_gpu -> XSPE_CTIL_GPU_BACKENDS=none
-    - non-empty allow_gpu -> XSPE_CTIL_GPU_DEVICES=<csv> + MESA_VK_DEVICE_SELECT=<first>!"""
+def tree_supports_gpu_devices(src_dir):
+    """Return True if checked-out xspe tree knows XSPE_CTIL_GPU_DEVICES / CTIL_GPU_DEVICES."""
+    if not src_dir or not os.path.isdir(src_dir):
+        return False
+    for rel in (os.path.join('tools', 'ctil', 'CMakeLists.txt'), os.path.join('tools', 'ctil', 'c', 'gpudisp.c')):
+        p = os.path.join(src_dir, rel)
+        if os.path.isfile(p):
+            try:
+                txt = open(p, 'r', encoding='utf-8', errors='replace').read()
+                if 'XSPE_CTIL_GPU_DEVICES' in txt or 'CTIL_GPU_DEVICES' in txt:
+                    return True
+            except OSError:
+                pass
+    return False
+
+
+def find_vendor_vulkan_icds(allow_gpu, icd_dirs=VULKAN_ICD_DIRS):
+    """Find Vulkan ICD JSON files matching ONLY the allowed PCI vendor(s)."""
     allowed = parse_allow_gpu_list(allow_gpu)
-    if not allowed:
-        return {'XSPE_CTIL_GPU_BACKENDS': 'none'}
-    return {
+    vendors = {g.split(':', 1)[0] for g in allowed}
+    found = []
+    for d in icd_dirs:
+        if not os.path.isdir(d):
+            continue
+        for ven in sorted(vendors):
+            for pat in VENDOR_ICD_PATTERNS.get(ven, ()):
+                for p in sorted(glob.glob(os.path.join(d, pat + '.json'))):
+                    if p not in found:
+                        found.append(p)
+    return found
+
+
+def _no_vk_sentinel(work_dir=None):
+    if work_dir:
+        return os.path.join(os.path.abspath(work_dir), '.no-vk-icd-sentinel.json')
+    return '/var/empty/xspe-no-vk-icd.json'
+
+
+def build_gpu_env_vars(allow_gpu, src_dir=None, work_dir=None, icd_dirs=VULKAN_ICD_DIRS):
+    """Build hard GPU isolation env vars for EVERY child process (including CMake configure!).
+    - empty allow_gpu (or commit without XSPE_CTIL_GPU_DEVICES support):
+        XSPE_CTIL_GPU_BACKENDS=none + VK_DRIVER_FILES/VK_ICD_FILENAMES=<nonexistent sentinel>
+        so the Vulkan loader never scans system ICDs or opens /dev/dri!
+    - non-empty allow_gpu on a supporting commit:
+        XSPE_CTIL_GPU_DEVICES=<csv> + MESA_VK_DEVICE_SELECT=<first>! + vendor-narrowed VK_DRIVER_FILES/VK_ICD_FILENAMES."""
+    allowed = parse_allow_gpu_list(allow_gpu)
+    no_vk = _no_vk_sentinel(work_dir)
+    if not allowed or (src_dir is not None and not tree_supports_gpu_devices(src_dir)):
+        return {
+            'XSPE_CTIL_GPU_BACKENDS': 'none',
+            'VK_DRIVER_FILES': no_vk,
+            'VK_ICD_FILENAMES': no_vk,
+        }
+    env = {
         'XSPE_CTIL_GPU_DEVICES': ','.join(allowed),
         'MESA_VK_DEVICE_SELECT': allowed[0] + '!',
     }
+    icds = find_vendor_vulkan_icds(allowed, icd_dirs=icd_dirs)
+    if icds:
+        joined = os.pathsep.join(icds)
+        env['VK_DRIVER_FILES'] = joined
+        env['VK_ICD_FILENAMES'] = joined
+    return env
 
 
 def build_cmake_configure_args(src_dir, build_dir, caches_dir, machine, mode, lanes, cfg):
     """Build CMake configure argv identical to other FreeBSD hosts in shared-test.py,
-    forcing -DXSPE_CTIL_GPU_BACKENDS=none whenever allow_gpu is empty (default),
-    or pinning -DXSPE_CTIL_GPU_DEVICES=<csv> when allow_gpu is non-empty."""
+    forcing -DXSPE_CTIL_GPU_BACKENDS=none whenever allow_gpu is empty OR the checked-out commit
+    does not yet support XSPE_CTIL_GPU_DEVICES."""
     st = _load_shared_test()
     cmake_argv = ['cmake', '-S', src_dir, '-B', build_dir]
     cmake_argv += st.cmake_args_for(machine)
@@ -1443,8 +1520,9 @@ def build_cmake_configure_args(src_dir, build_dir, caches_dir, machine, mode, la
     cmake_argv += list(cfg.get('cmake_args') or ())
     allowed = parse_allow_gpu_list(cfg.get('allow_gpu'))
     if not allowed:
-        # CRITICAL FreeBSD/GPU safety: ctil defaults to XSPE_CTIL_GPU_BACKENDS=all and will
-        # touch host GPUs during searches unless forced to none!
+        cmake_argv.append('-DXSPE_CTIL_GPU_BACKENDS=none')
+    elif os.path.isdir(src_dir) and not tree_supports_gpu_devices(src_dir):
+        _log('commit does not support XSPE_CTIL_GPU_DEVICES; falling back to -DXSPE_CTIL_GPU_BACKENDS=none')
         cmake_argv.append('-DXSPE_CTIL_GPU_BACKENDS=none')
     else:
         cmake_argv.append('-DXSPE_CTIL_GPU_DEVICES=' + ','.join(allowed))
@@ -1485,18 +1563,18 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
 
     src_dir, branch_ref, git_err = ensure_official_sha_and_checkout(work_dir, cfg['git_url'], job['sha'])
     if git_err:
-        return None, {}, [], git_err
+        return None, {}, {}, [], git_err
 
     valid_machines = discover_machines(src_dir)
     if job['machine'] not in valid_machines:
-        return None, {}, [], 'unknown_machine_in_commit'
+        return None, {}, {}, [], 'unknown_machine_in_commit'
 
     caches_dir = os.path.join(work_dir, 'caches')
     for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache'):
         os.makedirs(os.path.join(caches_dir, sub), mode=0o700, exist_ok=True)
     os.makedirs(build_dir, mode=0o700, exist_ok=True)
 
-    cmake_argv = build_cmake_configure_args(
+    cmake_argv = list(cfg.get('run_as') or ()) + build_cmake_configure_args(
         src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
     )
 
@@ -1504,7 +1582,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
     }
-    ccache_env.update(build_gpu_env_vars(cfg.get('allow_gpu')))
+    ccache_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
 
     deadline = t0 + float(cfg['task_timeout_sec'])
     logs_dir = os.path.join(work_dir, 'logs')
@@ -1521,7 +1599,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             'status': 'pass', 'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
             'elapsed_s': round(time.monotonic() - t0, 2), 'peak_rss_mb': 0,
             'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-        }, {}, [], ''
+        }, {}, {}, [], ''
 
     rc, cfg_rss, abort_why = run_monitored_cmd(
         cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=ccache_env,
@@ -1530,42 +1608,50 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if abort_why:
         mapped = map_abort_status(abort_why)
         if mapped is None:
-            return None, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, [], ''
+            return None, {}, {}, [], '__stopped_now__'
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [], ''
     if rc != 0:
         err = _first_error_line(cfg_log)
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
-                {}, ['configure: ' + (err or 'exit %d' % rc)], '')
+                {}, {}, ['configure: ' + (err or 'exit %d' % rc)], '')
 
     ct = subprocess.run(
         ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=sp.clean_env(), timeout=120,
+        capture_output=True, text=True, env=sp.clean_env(ccache_env), timeout=120,
     )
     if ct.returncode != 0:
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
-                {}, ['ctest: failed to list tests'], '')
+                {}, {}, ['ctest: failed to list tests'], '')
     try:
         show_only = json.loads(ct.stdout)
     except ValueError:
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
-                {}, ['ctest: invalid JSON'], '')
+                {}, {}, ['ctest: invalid JSON'], '')
 
     props = st.props_of(show_only)
+    notrun_reasons = {}
     if job['tests_kind'] == 'regex':
         rx = re.compile(job['tests'])
         matched = [n for n in sorted(props) if rx.search(n)]
     else:
-        matched = [n for n in job['tests'] if n in props]
-    if not matched:
-        return None, {}, [], 'no_matching_tests'
+        matched = []
+        for n in job['tests']:
+            if n in props:
+                matched.append(n)
+            else:
+                notrun_reasons[n] = 'unregistered'
 
-    units = st.group_units(props, matched, gate=('xspe_ctest_scope',))
+    if not matched and not notrun_reasons:
+        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+                {}, {}, ['no_matching_tests'], '')
+
+    units = st.group_units(props, matched, gate=('xspe_ctest_scope',)) if matched else []
 
     kits = set()
-    if os.path.isfile(os.path.join(build_dir, 'build.ninja')):
+    if units and os.path.isfile(os.path.join(build_dir, 'build.ninja')):
         nq = subprocess.run(
             ['ninja', '-C', build_dir, '-f', os.path.join(build_dir, 'build.ninja'), '-t', 'query', 'kit'],
-            capture_output=True, text=True, env=sp.clean_env(), timeout=60,
+            capture_output=True, text=True, env=sp.clean_env(ccache_env), timeout=60,
         )
         if nq.returncode == 0:
             kits = st.kit_tests(show_only.get('tests', []), nq.stdout)
@@ -1575,7 +1661,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         if kits.intersection(u.names):
             u.mem = kit_mem_cfg
 
-    allow_gpu = bool(parse_allow_gpu_list(cfg.get('allow_gpu'))) and bool(profile.get('vulkan'))
+    allow_gpu = bool(parse_allow_gpu_list(cfg.get('allow_gpu'))) and bool(profile.get('vulkan')) and tree_supports_gpu_devices(src_dir)
     ram = probe_ram()
     host_view = {
         'name': cfg['worker_id'],
@@ -1586,14 +1672,29 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     }
     allowed_units = []
     for u in units:
-        if st.capable(u, host_view, int(cfg['timeout_sec'])):
+        why = st.capable(u, host_view, int(cfg['timeout_sec']))
+        if why:
+            low = why.lower()
+            reason = 'needs_gpu' if ('gpu' in low or 'run_serial' in low) else (
+                'too_big' if 'kit' in low else ('too_long' if ('timeout' in low or 'longest' in low) else 'excluded')
+            )
+            for n in u.selected:
+                notrun_reasons[n] = reason
             continue
         if not allow_gpu and any(_is_gpu_or_serial_test(n, props[n]) for n in u.names):
+            for n in u.selected:
+                notrun_reasons[n] = 'needs_gpu'
             continue
         allowed_units.append(u)
 
     if not allowed_units:
-        return None, {}, [], 'all_tests_excluded_gpu_or_serial'
+        # No runnable tests -> NEVER false-green; report every excluded test with its reason and runner_failed
+        nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
+        trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
+        res = _mk_result(job, lease_id, job_id, profile, 'runner_failed',
+                         {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log,),
+                         truncated_count=trunc)
+        return res, nr_map, notrun_reasons, ['all_requested_tests_excluded'], ''
 
     has_kit = any(u.mem > 0.0 for u in allowed_units)
     ram = probe_ram()
@@ -1612,11 +1713,11 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
 
     run_tests_py = os.path.join(src_dir, 'tools', 'ci', 'run-tests.py')
     if not os.path.isfile(run_tests_py):
-        return None, {}, [], 'missing_run_tests_py'
+        return None, {}, {}, [], 'missing_run_tests_py'
 
     junit_dir = os.path.join(build_dir, 'Testing', 'run-tests')
     shutil.rmtree(junit_dir, ignore_errors=True)
-    rt_argv = [
+    rt_argv = list(cfg.get('run_as') or ()) + [
         sys.executable, run_tests_py,
         '--build', build_dir,
         '--timeout', str(int(cfg['timeout_sec'])),
@@ -1632,8 +1733,8 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if abort_why:
         mapped = map_abort_status(abort_why)
         if mapped is None:
-            return None, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, [], ''
+            return None, {}, {}, [], '__stopped_now__'
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [], ''
 
     got = {}
     for jf in sorted(glob.glob(os.path.join(junit_dir, '*.xml'))):
@@ -1646,31 +1747,56 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             pass
 
     if not got:
-        stt = 'pass' if rc == 0 else 'runner_failed'
-        errs = [] if rc == 0 else ['run-tests: ' + (_first_error_line(run_log) or ('exit %d' % rc))]
-        return _mk_result(job, lease_id, job_id, profile, stt, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, errs, ''
+        # 0 tests actually ran -> NEVER report pass even if rc == 0!
+        nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
+        trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
+        errs = ['run-tests: ' + (_first_error_line(run_log) or ('no junit results (exit %d)' % rc))]
+        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed',
+                           {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log, run_log),
+                           truncated_count=trunc),
+                nr_map, notrun_reasons, errs, '')
 
-    tests_map = {n: (v[0], v[1]) for n, v in got.items()}
+    # Any scheduled selected test missing from JUnit is reported as notrun
+    for u in allowed_units:
+        for n in u.selected:
+            if n not in got and n not in notrun_reasons:
+                notrun_reasons[n] = 'missing_junit'
+
+    merged_got = dict(got)
+    for n, rsn in notrun_reasons.items():
+        if n not in merged_got:
+            merged_got[n] = ('notrun', 0.0, rsn)
+
+    tests_map = {n: (v[0], v[1]) for n, v in merged_got.items()}
+    trunc_count = max(0, len(tests_map) - sp.MAX_RESULT_TESTS)
+
     fail_lines = []
-    for name in sorted(got):
-        stt, _secs, out = got[name]
-        if stt in ('fail', 'timeout', 'notrun'):
+    for name in sorted(merged_got):
+        stt, _secs, out = merged_got[name]
+        if stt in ('fail', 'timeout'):
             first = sp.sanitize_line(out, forbidden=forbidden, max_len=120)
             fail_lines.append('%s (%s): %s' % (name, stt, first or stt))
 
-    any_fail = any(got[n][0] in ('fail', 'timeout', 'notrun') for n in got)
-    overall = 'fail' if (any_fail or rc != 0) else 'pass'
+    any_fail = any(merged_got[n][0] in ('fail', 'timeout') for n in merged_got)
+    any_notrun = any(merged_got[n][0] == 'notrun' for n in merged_got)
+    if any_fail or rc != 0:
+        overall = 'fail'
+    elif any_notrun or trunc_count > 0:
+        overall = 'partial'
+    else:
+        overall = 'pass'
 
     try:
         enforce_disk_budget(work_dir, cfg, active_build=build_dir)
     except DeferTask:
         pass
 
-    return (_mk_result(job, lease_id, job_id, profile, overall, got, t0, peak_rss_kb, (cfg_log, run_log)),
-            tests_map, fail_lines, '')
+    return (_mk_result(job, lease_id, job_id, profile, overall, merged_got, t0, peak_rss_kb, (cfg_log, run_log),
+                       truncated_count=trunc_count),
+            tests_map, notrun_reasons, fail_lines, '')
 
 
-def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log_paths):
+def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log_paths, truncated_count=0):
     passed = sum(1 for v in got.values() if v[0] == 'pass')
     failed = sum(1 for v in got.values() if v[0] in ('fail', 'timeout'))
     skipped = sum(1 for v in got.values() if v[0] == 'skipped')
@@ -1685,6 +1811,7 @@ def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log
         'failed': failed,
         'skipped': skipped,
         'notrun': notrun,
+        'truncated_count': int(truncated_count),
         'elapsed_s': round(time.monotonic() - t0, 2),
         'peak_rss_mb': int(round(peak_rss_kb / 1024.0)),
         'log_sha256': _sha256_files(log_paths),
@@ -1897,6 +2024,42 @@ def cmd_sign_job(args):
     return 0
 
 
+def cmd_status(args):
+    if not args.board:
+        raise Refused('--status requires --board URL')
+    validate_board_url(args.board)
+    code, data = board_get_json(args.board, '/api/v1/status')
+    if code != 200:
+        sys.stderr.write('lock.py join: status failed (%d: %s)\n' % (code, data.get('error', '')))
+        return 1
+    if args.json:
+        print(json.dumps(data, indent=2, sort_keys=True))
+        return 0
+    machines = data.get('machines') or []
+    jobs = data.get('jobs') or []
+    disputes = data.get('disputes') or []
+    print('Swarm board status (%d machine(s), %d job(s), %d dispute(s)):' % (
+        len(machines), len(jobs), len(disputes),
+    ))
+    for m in machines:
+        name = m.get('name') or m.get('principal') or '?'
+        state = m.get('state') or m.get('status') or '?'
+        busy = 'yes' if m.get('busy') else 'no'
+        print('  machine %-16s state=%-10s busy=%-3s speed=%.2f' % (
+            name, state, busy, float(m.get('speed', 1.0)),
+        ))
+    for j in jobs[:20]:
+        print('  job #%-5s %-12s %s/%s state=%-14s trust=%s' % (
+            j.get('job_id', '?'), str(j.get('sha', ''))[:10],
+            j.get('machine', '?'), j.get('mode', '?'), j.get('state', '?'), j.get('trust_state', '?'),
+        ))
+    for d in disputes[:10]:
+        print('  DISPUTE job #%s (%s) results=%d' % (
+            d.get('job_id', '?'), d.get('state', '?'), len(d.get('results') or ()),
+        ))
+    return 0
+
+
 # ---------------------------------------------------------------- Config & main worker loop
 
 def load_config(args):
@@ -1932,6 +2095,7 @@ def load_config(args):
         'allow_gpu': [],
         'quiet_utc': 'none',
         'cmake_args': [],
+        'run_as': [],
     }
 
     has_config = os.path.exists(config_path)
@@ -1978,6 +2142,7 @@ def load_config(args):
 
     if not cfg['board_url']:
         raise Refused('--board URL is required (or set "board_url" in config.json)')
+    cfg['board_url'] = validate_board_url(cfg['board_url'])
     if not cfg['git_url']:
         cfg['git_url'] = 'https://github.com/%s.git' % cfg['repo']
     if not sp.ID_RE.match(str(cfg['worker_id'])) or cfg['worker_id'] == 'any':
@@ -1987,6 +2152,9 @@ def load_config(args):
     if not isinstance(cfg['cmake_args'], list) or any(
             not isinstance(x, str) or not x or '\x00' in x for x in cfg['cmake_args']):
         raise Refused('config.json cmake_args must be a list of non-empty strings')
+    if not isinstance(cfg['run_as'], list) or any(
+            not isinstance(x, str) or not x or '\x00' in x for x in cfg['run_as']):
+        raise Refused('config.json run_as must be a list of non-empty strings')
 
     if cfg['ram_reserve_gb'] is None or cfg['ram_abort_gb'] is None:
         ram0 = probe_ram()
@@ -2007,6 +2175,44 @@ def load_config(args):
 
 def _prune_seen_msgs(seen_msgs, now):
     return {k: v for k, v in seen_msgs.items() if int(v.get('exp', 0)) >= now}
+
+
+def _pending_results_dir(state_dir):
+    d = os.path.join(state_dir, 'pending-results')
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    return d
+
+
+def flush_pending_results(state_dir, board_url, seen_msgs, seen_path):
+    """Retry any signed results persisted before an earlier network/5xx POST failure."""
+    pdir = _pending_results_dir(state_dir)
+    for p in sorted(glob.glob(os.path.join(pdir, '*.json'))):
+        rec = read_json(p, None)
+        if not isinstance(rec, dict) or not rec.get('signed'):
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+            continue
+        rcode, rresp = board_post_signed(board_url, '/api/v1/results', rec['signed'])
+        if rcode in (200, 201):
+            if rec.get('msg_id') and rec.get('mark_seen', True):
+                seen_msgs[rec['msg_id']] = {'exp': int(rec.get('exp', 0)), 'status': rec.get('status', 'done')}
+                atomic_write_json(seen_path, seen_msgs)
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        elif rcode in (400, 403, 404, 409):
+            # Terminal board refusal (e.g. lease already expired/closed); drop retry file
+            _log('dropping pending result %s after terminal HTTP %d (%s)' % (
+                os.path.basename(p), rcode, rresp.get('error', '')))
+            try:
+                os.unlink(p)
+            except OSError:
+                pass
+        else:
+            _log('retrying pending result %s later (HTTP %d)' % (os.path.basename(p), rcode))
 
 
 def run_worker(args):
@@ -2086,6 +2292,9 @@ def run_worker(args):
                     pass
                 next_idle_ping = time.monotonic() + interval
 
+            if not args.dry_run:
+                flush_pending_results(state_dir, cfg['board_url'], seen_msgs, seen_path)
+
             if in_quiet_hours(cfg['quiet_utc']):
                 if args.once or args.dry_run:
                     _log('in quiet hours (%s); skipping' % cfg['quiet_utc'])
@@ -2102,13 +2311,29 @@ def run_worker(args):
                 wcode, weights_data = board_get_json(cfg['board_url'], '/api/v1/weights')
                 my_speed = 1.0
                 if wcode == 200 and isinstance(weights_data, dict):
-                    my_speed = float((weights_data.get('speeds') or {}).get(cfg['worker_id'], 1.0) or 1.0)
+                    try:
+                        my_speed = float((weights_data.get('speeds') or {}).get(cfg['worker_id'], 1.0) or 1.0)
+                    except (ValueError, TypeError):
+                        my_speed = 1.0
 
                 for item in data['jobs']:
                     if stop_event[0] or os.path.exists(stop_path):
                         break
-                    job_id = int(item.get('job_id', 0))
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        job_id = int(item.get('job_id', 0))
+                        prio_until = int(item.get('owner_priority_until', 0))
+                        est_weight = float(item.get('est_weight_s', 30.0))
+                    except (ValueError, TypeError):
+                        _log('skipping job with malformed numeric field from board: %r' % (item.get('job_id'),))
+                        continue
+                    if job_id <= 0 or est_weight < 0:
+                        _log('skipping job with out-of-range job_id/est_weight_s: %r' % (job_id,))
+                        continue
                     raw_signed = item.get('raw_signed') or ''
+                    if not isinstance(raw_signed, str):
+                        continue
 
                     # Re-verify original requester signature locally against RO allowed_signers!
                     try:
@@ -2131,8 +2356,7 @@ def run_worker(args):
                         continue
 
                     # Respect 60 s requester-owner priority window client-side too
-                    prio_until = int(item.get('owner_priority_until', 0))
-                    req_owner = item.get('requester_owner') or ''
+                    req_owner = str(item.get('requester_owner') or '')
                     if prio_until > now and cfg['owner'] and req_owner and cfg['owner'] != req_owner:
                         continue
 
@@ -2144,11 +2368,10 @@ def run_worker(args):
                         _log('deferring job #%d: %s' % (job_id, ram_why))
                         continue
 
-                    est_weight = float(item.get('est_weight_s', 30.0))
                     est_s = max(1.0, est_weight / max(0.1, my_speed * max(1, lanes)))
 
                     if args.dry_run:
-                        res, _tm, _fl, ref = execute_job(
+                        res, _tm, _nrr, _fl, ref = execute_job(
                             job, 'dryrun000', job_id, cfg, profile, state_dir, work_dir,
                             forbidden, dry_run=True, stop_event=stop_event,
                         )
@@ -2178,8 +2401,11 @@ def run_worker(args):
                         continue
 
                     lease_id = cresp['lease_id']
-                    ping_min_s = int(cresp.get('ping_min_s', sp.PING_MIN_SEC))
-                    ping_max_s = int(cresp.get('ping_max_s', sp.PING_MAX_SEC))
+                    try:
+                        ping_min_s = int(cresp.get('ping_min_s', sp.PING_MIN_SEC))
+                        ping_max_s = int(cresp.get('ping_max_s', sp.PING_MAX_SEC))
+                    except (ValueError, TypeError):
+                        ping_min_s, ping_max_s = sp.PING_MIN_SEC, sp.PING_MAX_SEC
                     if _is_test_mode():
                         ping_min_s = min(ping_min_s, 1)
                         ping_max_s = min(ping_max_s, 2)
@@ -2188,20 +2414,23 @@ def run_worker(args):
                         cfg['board_url'], cfg['key'], work_dir, lease_id, job_id, ping_min_s, ping_max_s,
                     )
                     pinger.start()
+                    deferred_after_claim = False
+                    notrun_reasons = {}
                     try:
-                        res_dict, tests_map, fail_lines, refusal = execute_job(
+                        res_dict, tests_map, notrun_reasons, fail_lines, refusal = execute_job(
                             job, lease_id, job_id, cfg, profile, state_dir, work_dir,
                             forbidden, dry_run=False, stop_event=stop_event,
                         )
                     except DeferTask as de:
-                        _log('deferred job #%d after claim: %s' % (job_id, de))
+                        _log('deferred job #%d after claim (not marking seen so it can retry): %s' % (job_id, de))
+                        deferred_after_claim = True
                         res_dict = {
                             'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
                             'status': 'aborted_low_ram', 'total': 0, 'passed': 0, 'failed': 0,
                             'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
                             'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
                         }
-                        tests_map, fail_lines, refusal = {}, [str(de)], ''
+                        tests_map, notrun_reasons, fail_lines, refusal = {}, {}, [str(de)], ''
                     finally:
                         pinger.stop()
 
@@ -2217,18 +2446,22 @@ def run_worker(args):
                             'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
                             'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
                         }
-                        tests_map, fail_lines = {}, [refusal]
+                        tests_map, notrun_reasons, fail_lines = {}, {}, [refusal]
 
-                    seen_msgs[msg_id] = {'exp': job['exp'], 'status': res_dict['status']}
-                    atomic_write_json(seen_path, seen_msgs)
-
+                    # Persist signed result BEFORE POSTing so network/5xx failures retry cleanly!
+                    mark_seen = not deferred_after_claim
                     try:
                         res_txt, _rmid = sp.build_signed_result(
-                            res_dict, tests_map, fail_lines, cfg['key'], forbidden=forbidden,
+                            res_dict, tests_map, fail_lines, cfg['key'],
+                            notrun_reasons=notrun_reasons, forbidden=forbidden,
                         )
-                        rcode, rresp = board_post_signed(cfg['board_url'], '/api/v1/results', res_txt)
-                        if rcode != 200:
-                            _log('result submit for job #%d returned %d: %s' % (job_id, rcode, rresp.get('error', '')))
+                        pend_path = os.path.join(_pending_results_dir(state_dir), '%d-%s.json' % (job_id, msg_id[:12]))
+                        atomic_write_json(pend_path, {
+                            'job_id': job_id, 'msg_id': msg_id, 'exp': job['exp'],
+                            'status': res_dict['status'], 'mark_seen': mark_seen,
+                            'signed': res_txt,
+                        })
+                        flush_pending_results(state_dir, cfg['board_url'], seen_msgs, seen_path)
                     except sp.LeakDetected as le:
                         _log('ABORTED result POST (leak guard): %s' % le.detail)
 
@@ -2276,6 +2509,7 @@ def build_parser():
     ap.add_argument('--dry-run', action='store_true', help='Verify queue & SHA reachability without claiming/executing')
     ap.add_argument('--sign-job', action='store_true', help='Sign a JOB block (and optionally POST to --board)')
     ap.add_argument('--sign-admin', action='store_true', help='Sign an ADMIN block (approve/revoke/canary)')
+    ap.add_argument('--status', action='store_true', help='Fetch and print board status from --board')
 
     ap.add_argument('--json', action='store_true', help='With --probe: print JSON profile')
     ap.add_argument('--sign', action='store_true', help='With --probe: print signed JOIN envelope')
@@ -2303,8 +2537,8 @@ def build_parser():
     ap.add_argument('--ram-abort-gb', type=float, help='Emergency watchdog abort threshold in GB (default: 4)')
     ap.add_argument('--max-cpus', type=int, help='Max parallel lanes (default: auto)')
     ap.add_argument('--poll-sec', type=int, help='Poll interval in seconds (default: 15)')
-    ap.add_argument('--timeout-sec', type=int, help='Per-test timeout in seconds (default: 300)')
-    ap.add_argument('--task-timeout-sec', type=int, help='Whole-task wall timeout in seconds (default: 3600)')
+    ap.add_argument('--timeout-sec', type=int, help='Per-test timeout in seconds (default: 1800)')
+    ap.add_argument('--task-timeout-sec', type=int, help='Whole-task wall timeout in seconds (default: 7200)')
     ap.add_argument('--allow-gpu', help='Comma-separated PCI vendor:device IDs allowed for GPU/Vulkan (default: none)')
     ap.add_argument('--quiet-utc', help='Quiet hours window in UTC: none or HH:MM-HH:MM')
 
@@ -2334,9 +2568,9 @@ def main(argv=None):
     sp = _load_proto()
     try:
         args = build_parser().parse_args(argv)
-        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin))
+        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin, args.status))
         if modes > 1:
-            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin')
+            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin, --status')
         if args.probe:
             return cmd_probe(args)
         if args.setup:
@@ -2350,6 +2584,8 @@ def main(argv=None):
             return cmd_sign_job(args)
         if args.sign_admin:
             return cmd_sign_admin(args)
+        if args.status:
+            return cmd_status(args)
         return run_worker(args)
     except (Refused, sp.ProtoError) as e:
         sys.stderr.write('lock.py join: %s\n' % e)
