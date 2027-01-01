@@ -86,7 +86,8 @@ def replace(part, path):
 
 def open_to(path, mask):
     """who else can read path and the command that ends it, (words, command), or None. mask: the bits its mode may not
-    have; Windows has no modes, and its access list is asked instead. OSError when that cannot be told"""
+    have; Windows has no modes, and its access list is asked instead, for the GROUPS alone: another account let in by
+    its own name is not told. OSError when that cannot be told"""
     folder = os.path.isdir(path)
     if not WINDOWS:
         mode = stat.S_IMODE(os.stat(path).st_mode)

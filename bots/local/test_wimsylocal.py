@@ -704,16 +704,14 @@ class Ends(Folder):
 
     def setUp(self):
         super().setUp()
-        bin_ = self.root / 'bin'
-        bin_.mkdir()
-        python = os.path.realpath(sys.executable)
-        for name in ('claude', 'agy'):  # the kernel names a process after the file it runs: the link's name
-            (bin_ / name).symlink_to(python)
         (self.root / 'proxy.py').write_text(PROXY)
-        self.bin = bin_
+        self.bin = self.root / 'bin'
+        self.bin.mkdir()
         self.started = []
 
     def client(self, name, flags, me, peer):
+        # the kernel names a process after the file it runs: the link's name
+        (self.bin / name).symlink_to(os.path.realpath(sys.executable))
         argv = [str(self.bin / name), '-I', str(self.root / 'proxy.py'), *flags, '--']
         argv += [sys.executable, '-I', str(PROGRAM), '--as', me, '--to', peer, '--state', str(self.folder)]
         process = subprocess.Popen(
