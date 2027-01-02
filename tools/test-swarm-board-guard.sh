@@ -1,6 +1,7 @@
 #!/bin/bash
 # Gate test of what tools/swarm_board.py refuses and hides: no ssh-keygen for a key that is not approved, a message seen
-# before or a bad join beyond the address's share; an IPv6 /64 counts as one address; a join nobody approved goes after
+# before or a bad join beyond the address's share; what comes from an address, or in the name of a key, never keeps an
+# approved key or the owner out, and a board that does not know of its proxy does not start; an IPv6 /64 counts as one address; a join nobody approved goes after
 # 72 hours and is in no public answer; whether another machine checks a task, no answer tells who is at work on it, and no
 # machine alone ends one; one machine's failure is never "verified"; a result's sums must add up; and the
 # public answers hold no owner, no processor and no time finer than the hour.
@@ -142,6 +143,57 @@ txt, _ = sp.build_signed_join(dict(PROFILE, worker='late', pubkey=w3_pub), w3, n
 runs.clear()
 codes = [call(b2.handle_join, txt, '192.0.2.5')[0] for _ in range(30)]
 ok('a join whose fields do not hold counts against its address', codes[-1] == 429 and len(runs) <= 5, '%s %d' % (codes[-1], len(runs)))
+
+# ---------------------------------------------------------------- one address for many
+b2 = board('tunnel', max_bad_sigs_per_ip_hour=5, max_joins_per_ip_day=3)
+approve(b2, asker_pub, 'annika', 'annika', 'ask')
+approve(b2, w1_pub, 'one', 'annika', 'run')
+runs.clear()
+for _ in range(40):
+    call(b2.handle_ping, ping(w3))
+    call(b2.handle_admin, sp.build_signed_admin('revoke', w3, target_fp=w1_fp, now=clock[0])[0])
+    call(b2.handle_post_revoked, sp.build_signed_revoked([w1_fp], w3, now=clock[0])[0])
+ok('strangers cost no ssh-keygen, also when they write as the owner', not runs, len(runs))
+for i in range(10):
+    call(b2.handle_join, join(b2, w3, w3_pub, 'late')[1].replace('cores=4', 'cores=%d' % (i + 5)))
+ok('bad joins shut their address out of more joins', join(b2, w2, w2_pub, 'two')[0][0] == 429)
+forged = lambda txt: txt.replace('load1=0.10', 'load1=0.20')
+n = len(runs)
+codes = [call(b2.handle_ping, forged(ping(w1)))[0] for _ in range(10)]
+ok('a message that somebody else changed is refused', set(codes) == {403}, codes)
+code, r = call(b2.handle_ping, ping(w1))
+ok('... and after all that, from the same address, the approved key is heard', code == 200, r)
+ok('... its join too', join(b2, w1, w1_pub, 'one')[0][0] == 200 and [join(b2, w1, w1_pub, 'one')[0][0] for _ in range(5)] == [200] * 5)
+code, r = call(b2.handle_admin, sp.build_signed_admin('revoke', owner, target_fp=w1_fp, now=clock[0])[0])
+ok('... and the owner', code == 200, r)
+if hasattr(b2, 'narrow_door'):
+    for _ in range(6):
+        call(b2.handle_post_job, job(asker).replace('tests=^x$', 'tests=^z$'), '192.0.2.70')
+    with b2.narrow_door:
+        codes = [call(b2.handle_post_job, job(asker), ip)[0] for ip in ('192.0.2.70', '192.0.2.71')]
+    ok('of a key in whose name an address sends bad ones, it sends one at a time, and other addresses as ever', codes == [503, 201], codes)
+
+
+def start(*a):
+    p = subprocess.Popen([sys.executable, tools + '/swarm_board.py', '--db', tmp + '/start.db', '--owners-signers', owners, '--allow-writable-for-test',
+                          '--port', '0', *a], stderr=subprocess.PIPE, text=True)
+    line = p.stderr.readline()
+    if 'listening' in line:
+        p.terminate()
+    return p.wait(timeout=20), line
+
+
+code, said = start()
+ok('a board that is not told whether a proxy is before it does not start, and says what to write', code == 2 and '--trust-proxy-header NAME' in said and '--no-proxy' in said, said)
+ok('... nor one that is told both', start('--no-proxy', '--trust-proxy-header', 'X-Real-IP')[0] == 2)
+for a in (['--no-proxy'], ['--trust-proxy-header', 'X-Real-IP']):
+    ok('it starts with ' + a[0], 'listening' in start(*a)[1])
+
+# ---------------------------------------------------------------- two lines of one name
+two = os.path.join(tmp, 'two')
+open(two, 'w').write('annika %s\nannika %s\n' % (w3_pub, asker_pub))
+v = sp.parse_and_verify(job(w3), 'JOB', allowed_signers=two, now=clock[0])
+ok('two keys of one name: the one that signed is the one that counts (a revoked old key stays revoked)', v['fp'] == w3_fp, (v['fp'], w3_fp, asker_fp))
 
 # ---------------------------------------------------------------- an address
 if not hasattr(sb, "rate_address"):

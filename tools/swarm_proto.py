@@ -424,8 +424,8 @@ def verify_against_file(payload_bytes, sig_text, namespace, allowed_signers_path
     )
     if not principal:
         return None, None, err
-    by_p, _ = load_allowed_signers_fps(allowed_signers_path)
-    return principal, by_p.get(principal, ''), ''
+    # the key that signed, not the one that the file has under this name: two lines may have the same one
+    return principal, signature_fingerprint(sig_text), ''
 
 
 def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
@@ -433,15 +433,11 @@ def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
     """Verify signature against an iterable of (principal, pubkey_str) pairs.
     Returns (principal, fp, '') or (None, None, reason)."""
     lines = []
-    fp_map = {}
     for principal, pub in entries:
         try:
-            norm = normalize_pubkey(pub)
-            fp = pubkey_fingerprint(norm)
+            lines.append('%s %s' % (principal, normalize_pubkey(pub)))
         except ProtoError:
             continue
-        lines.append('%s %s' % (principal, norm))
-        fp_map[principal] = fp
     if not lines:
         return None, None, 'no_allowed_keys'
     signers_path = None
@@ -455,7 +451,7 @@ def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
         )
         if not principal:
             return None, None, err
-        return principal, fp_map.get(principal, ''), ''
+        return principal, signature_fingerprint(sig_text), ''
     finally:
         if signers_path:
             try:

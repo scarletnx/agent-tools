@@ -689,7 +689,7 @@ open(owners_ro_tmp, 'w').write('owner1 ' + pub_own + '\n')
 os.chmod(owners_ro_tmp, 0o444)
 r_own_ref = subprocess.run(
     [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-     '--db', os.path.join(tmp, 'ref_own.db'), '--owners-signers', owners_ro_tmp, '--port', '0'],
+     '--db', os.path.join(tmp, 'ref_own.db'), '--owners-signers', owners_ro_tmp, '--port', '0', '--no-proxy'],
     capture_output=True, text=True, env=dict(os.environ, SWARM_BOARD_SKIP_OWNER_CHECK='1'), timeout=10,
 )
 ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for-test (ignores ambient env)', r_own_ref.returncode == 2, r_own_ref.stderr)
@@ -697,7 +697,7 @@ ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for
 # Board MUST still refuse 0644 writable owners_signers even WITH --skip-owner-check-for-test
 r_ref = subprocess.run(
     [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-     '--db', os.path.join(tmp, 'ref.db'), '--owners-signers', owners_rw, '--port', '0',
+     '--db', os.path.join(tmp, 'ref.db'), '--owners-signers', owners_rw, '--port', '0', '--no-proxy',
      '--skip-owner-check-for-test'],
     capture_output=True, text=True, timeout=10,
 )
@@ -724,7 +724,7 @@ def start_board(name, extra_args=()):
     pf = os.path.join(tmp, f'board_{name}.port')
     proc = subprocess.Popen(
         [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-         '--db', db, '--owners-signers', owners_ro, '--port', '0', '--port-file', pf,
+         '--db', db, '--owners-signers', owners_ro, '--port', '0', '--no-proxy', '--port-file', pf,
          '--skip-owner-check-for-test',
          '--max-joins-per-ip-day', '50', '--max-jobs-per-key-hour', '100'] + list(extra_args),
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
@@ -1302,10 +1302,12 @@ try:
         raise sb_busy.sp.ProtoError('verify_busy', 'busy')
     sb_busy.sp.parse_and_verify = _raise_busy
     busy_codes = []
-    busy_txt = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^busy$', k_req)[0]
+    busy_txt = sp.build_signed_join({
+        'worker': 'busy', 'pubkey': pub_w3, 'os': 'linux', 'os_ver': '6.18', 'arch': 'x86_64', 'cpu': 'Test CPU', 'isa': ['avx2'], 'cores': 4,
+        'ram_gb': 16.0, 'swap_gb': 0.0, 'disk_gb': 50.0, 'vulkan': False, 'quiet_utc': 'none'}, k_w3)[0]
     for _ in range(4):
         try:
-            sb_busy._verify_msg(busy_txt, 'JOB', pubkeys=[], client_ip='198.51.100.9')
+            sb_busy._verify_msg(busy_txt, 'JOIN', client_ip='198.51.100.9')
         except sb_mod.BoardError as be:
             busy_codes.append((be.status, be.code))
     sb_busy.sp.parse_and_verify = orig_pv
@@ -1333,13 +1335,13 @@ try:
        'trust_proxy_header=none (using peer IP)' in errC
        and errC.count('ignoring forwarding header') == 1, errC)
 
-    # Bad-signature per-IP rate limit -> 3rd bad sig gets 429! (on a fresh mini-board D)
+    # Bad-signature per-IP rate limit -> 3rd bad join gets 429! (on a fresh mini-board D)
     pD, urlD, _dbD = start_board('D', ['--max-bad-sigs-per-ip-hour', '2'])
     procs.append(pD)
-    bad_job_signed, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^x$', k_w3)
-    c_b1, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b2, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b3, r_b3 = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
+    bad_join = busy_txt.replace('\ncpu=Test CPU', '\ncpu=Best CPU')
+    c_b1, _ = req_json(urlD + '/api/v1/join', 'POST', bad_join)
+    c_b2, _ = req_json(urlD + '/api/v1/join', 'POST', bad_join)
+    c_b3, r_b3 = req_json(urlD + '/api/v1/join', 'POST', bad_join)
     ok('board: bad-signature per-IP rate limit returns 429 after cap',
        c_b1 in (401, 403) and c_b2 in (401, 403) and c_b3 == 429, str((c_b1, c_b2, c_b3, r_b3)))
 

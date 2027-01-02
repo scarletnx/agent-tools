@@ -2,10 +2,11 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """swarm_board.py: zero-trust stdlib HTTP + SQLite (WAL) task board for xspe swarm.
 
-Binds 127.0.0.1 only by default (opt-in --trust-proxy-header behind a reverse
-proxy), enforces per-connection socket timeouts, bounded handler concurrency
+Binds 127.0.0.1 only by default (and wants to know whether a proxy is before it:
+--trust-proxy-header NAME or --no-proxy), enforces per-connection socket timeouts, bounded handler concurrency
 (excess connections rejected with HTTP 503), bounded request body size (HTTP
-413), per-IP failed-signature rate limiting (HTTP 429), verifies all 6 OpenSSH
+413), per-IP limits for failed joins (HTTP 429) that never hold an approved key
+or the owner, verifies all 6 OpenSSH
 `ssh-keygen -Y` namespaces via `swarm_proto.py` with bounded verification
 concurrency, deduplicates messages by `msg_id = sha256(payload)` until expiry
 (no monotonic `seq`), enforces owner-based read-only checks up to `/` on
@@ -573,6 +574,7 @@ class SwarmBoard:
         self.max_bad_sigs_per_ip_hour = max(1, int(max_bad_sigs_per_ip_hour))
         self._clock = clock or (lambda: int(time.time()))
         self.verify_sem = threading.Semaphore(max(1, int(max_verify_concurrency)))
+        self.narrow_door = threading.Semaphore(1)
         self._lock = threading.RLock()
         self._weights_cache = None
         self._weights_dirty = True
@@ -681,22 +683,7 @@ class SwarmBoard:
             'INSERT INTO rate_limits(bucket, ts) VALUES (?, ?)', (bucket, int(ts)),
         )
 
-    def _check_bad_sig_rate_limit(self, client_ip, now):
-        if not client_ip:
-            return
-        bucket = 'bad_sig_ip:' + str(client_ip)
-        with self._lock:
-            cnt = self._count_rate(bucket, now - BAD_SIG_WINDOW_SEC)
-        if cnt >= self.max_bad_sigs_per_ip_hour:
-            raise BoardError(
-                429, 'bad_signature_rate_limited',
-                'too many failed signature verifications from IP',
-            )
-
-    def _record_bad_sig(self, client_ip, now):
-        if not client_ip:
-            return
-        bucket = 'bad_sig_ip:' + str(client_ip)
+    def _record_bad_sig(self, bucket, now):
         with self._lock:
             self._begin_immediate()
             try:
@@ -706,31 +693,27 @@ class SwarmBoard:
                 self._rollback()
                 raise
 
-    def _snapshot_known_pubkeys(self):
-        with self._lock:
-            rows = self.conn.execute("SELECT fp, pubkey FROM keys WHERE status = 'approved'").fetchall()
-        return [(_safe_principal_label(r['fp']), r['pubkey']) for r in rows]
-
-    def _verify_msg(self, raw_text, msg_type, *, allowed_signers=None, pubkeys=None,
-                    self_signed=False, job_mode='submit', now=None, client_ip=None):
-        """Run swarm_proto.parse_and_verify outside DB write lock, rate-limit repeated bad
-        signatures per IP, and map errors to BoardError."""
+    def _verify_msg(self, raw_text, msg_type, *, now=None, client_ip='', job_mode='submit'):
+        """Run swarm_proto.parse_and_verify outside DB write lock, and map errors to BoardError. What fails is counted, since
+        each try costs a process: a join against its address, which gets no more of them for an hour. A message in the name of
+        a key that counts here, against that key at that address, and those are never turned away for it, because the next one
+        may be the key's own: they go through a door of one at a time."""
         ts_now = self.now() if now is None else int(now)
-        self._check_bad_sig_rate_limit(client_ip, ts_now)
-        self._refuse_cheaply(raw_text, msg_type, client_ip, ts_now)
+        fp, pubkey, known = self._refuse_cheaply(raw_text, msg_type, ts_now)
+        bucket = 'forged:%s:%s' % (client_ip, fp) if known else 'bad_sig_ip:%s' % client_ip
+        with self._lock:
+            many = self._count_rate(bucket, ts_now - BAD_SIG_WINDOW_SEC) >= self.max_bad_sigs_per_ip_hour
+        if many and not known:
+            raise BoardError(429, 'bad_signature_rate_limited', 'too many failed signature verifications from IP')
+        if many and not self.narrow_door.acquire(blocking=False):
+            raise BoardError(503, 'verify_busy', 'many bad signatures came from this address in the name of this key: try again')
         try:
-            return self.sp.parse_and_verify(
-                raw_text, msg_type,
-                allowed_signers=allowed_signers,
-                pubkeys=pubkeys,
-                self_signed=self_signed,
-                now=ts_now,
-                job_mode=job_mode,
-                sem=self.verify_sem,
-            )
+            how = ({'self_signed': True} if msg_type == 'JOIN' else {'allowed_signers': self.owners_signers}
+                   if msg_type in ('ADMIN', 'REVOKED') else {'pubkeys': [(_safe_principal_label(fp), pubkey)]})
+            return self.sp.parse_and_verify(raw_text, msg_type, now=ts_now, job_mode=job_mode, sem=self.verify_sem, **how)
         except self.sp.ClockSkewError as ce:
-            if self_signed:
-                self._record_bad_sig(client_ip, ts_now)
+            if msg_type == 'JOIN':
+                self._record_bad_sig(bucket, ts_now)
             raise BoardError(400, 'clock_skew', ce.detail, extra={
                 'board_ts': ce.board_ts,
                 'msg_ts': ce.msg_ts,
@@ -738,39 +721,44 @@ class SwarmBoard:
             })
         except self.sp.ProtoError as pe:
             if pe.code in TRANSIENT_VERIFY_ERROR_CODES:
-                # Transient verifier contention/timeout must NEVER penalize the IP's bad-sig quota
+                # Transient verifier contention/timeout must NEVER penalize anybody's bad-sig quota
                 raise BoardError(503, pe.code, pe.detail)
-            if pe.code in AUTH_ERROR_CODES:
-                self._record_bad_sig(client_ip, ts_now)
-                raise BoardError(403, pe.code, pe.detail)
-            if self_signed:
-                # anybody can sign a join: one that does not hold costs its address as much as a bad signature
-                self._record_bad_sig(client_ip, ts_now)
-            raise BoardError(400, pe.code, pe.detail)
+            # anybody can sign a join: one that does not hold costs its address as much as a bad signature
+            if pe.code in AUTH_ERROR_CODES or msg_type == 'JOIN':
+                self._record_bad_sig(bucket, ts_now)
+            raise BoardError(403 if pe.code in AUTH_ERROR_CODES else 400, pe.code, pe.detail)
+        finally:
+            if many:
+                self.narrow_door.release()
 
-    def _refuse_cheaply(self, raw_text, msg_type, client_ip, now):
+    def _refuse_cheaply(self, raw_text, msg_type, now):
         """Turn away, before ssh-keygen runs, what it could only confirm: a message seen before (a task's text is there for
-        everybody to read and send again), and one of a key that is not approved. Only an approved key costs the board a
-        process, and a join, which has its own limit for each address."""
+        everybody to read and send again), and one of a key that does not count. Only a key that does costs the board a
+        process, and a join, which has its own limit for each address. That is why nobody is counted for what ends here.
+        (the fingerprint that the signature names, its key, whether it counts): not proven yet"""
         try:
             _payload, _fields, sig, msg_id, _raw = self.sp.extract_envelope(raw_text, msg_type)
         except self.sp.ProtoError as pe:
             raise BoardError(400, pe.code, pe.detail)
+        fp = self.sp.signature_fingerprint(sig)
         with self._lock:
             if self.conn.execute('SELECT 1 FROM seen_msgs WHERE msg_id = ? AND expires_at >= ?', (msg_id, now)).fetchone():
                 raise BoardError(409, 'replay_detected', 'duplicate msg_id rejected')
-            if msg_type in ('ADMIN', 'REVOKED'):
-                return
-            row = self.conn.execute('SELECT status FROM keys WHERE fp = ?', (self.sp.signature_fingerprint(sig),)).fetchone()
-        status = row['status'] if row else ''
+            row = self.conn.execute('SELECT status, pubkey FROM keys WHERE fp = ?', (fp,)).fetchone()
+        if msg_type in ('ADMIN', 'REVOKED'):
+            owner = self.sp.load_allowed_signers_fps(self.owners_signers)[1].get(fp)
+            if not owner:
+                raise BoardError(403, 'untrusted_signer', "not a key of the board's owner")
+            return fp, owner[1], True
+        status, pubkey = (row['status'], row['pubkey']) if row else ('', '')
         if msg_type == 'JOIN':
             if status in ('revoked', 'suspended'):
                 raise BoardError(403, 'key_' + status, 'key is %s' % status)
         elif not status:
-            self._record_bad_sig(client_ip, now)
             raise BoardError(403, 'untrusted_signer', 'unknown key')
         elif status != 'approved':
             raise BoardError(403, ('key_' if msg_type == 'JOB' else 'worker_') + status, 'key status is %s' % status)
+        return fp, pubkey, status == 'approved'
 
     def _job_slots(self, job_id, now):
         """(the slots that are taken, the machines that get none now, the owners at work on it or done with it, when the
@@ -1004,15 +992,17 @@ class SwarmBoard:
     def handle_join(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
         bucket = 'join_ip:' + str(client_ip)
-        # Pre-check IP rate limit & pending cap BEFORE spawning ssh-keygen (anti-DoS)
+        # Pre-check IP rate limit & pending cap BEFORE spawning ssh-keygen (anti-DoS). Not for a key that is approved: a
+        # machine must not be kept out by what others at its address do.
+        _fp, _pub, approved = self._refuse_cheaply(raw_text, 'JOIN', now)
         with self._lock:
-            if self._count_rate(bucket, now - 86400) >= self.max_joins_per_ip_day:
+            if not approved and self._count_rate(bucket, now - 86400) >= self.max_joins_per_ip_day:
                 raise BoardError(429, 'rate_limited', 'join rate limit exceeded for IP')
             pend = int(self.conn.execute("SELECT COUNT(*) AS c FROM keys WHERE status = 'pending'").fetchone()['c'])
-            if pend >= self.max_pending_joins:
+            if not approved and pend >= self.max_pending_joins:
                 raise BoardError(429, 'too_many_pending_joins', 'pending join queue is full')
 
-        verified = self._verify_msg(raw_text, 'JOIN', self_signed=True, now=now, client_ip=client_ip)
+        verified = self._verify_msg(raw_text, 'JOIN', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         fp = verified['fp']
         if fp != parsed['fp']:
@@ -1041,7 +1031,7 @@ class SwarmBoard:
             try:
                 self._prune_housekeeping(now)
                 self._record_msg_id(verified['msg_id'], verified['expires_at'])
-                if self._count_rate(bucket, now - 86400) >= self.max_joins_per_ip_day:
+                if not approved and self._count_rate(bucket, now - 86400) >= self.max_joins_per_ip_day:
                     raise BoardError(429, 'rate_limited', 'join rate limit exceeded for IP')
 
                 existing = self.conn.execute('SELECT status FROM keys WHERE fp = ?', (fp,)).fetchone()
@@ -1067,7 +1057,8 @@ class SwarmBoard:
                     cur_status = existing['status']
                     if cur_status in ('revoked', 'suspended'):
                         raise BoardError(403, 'key_' + cur_status, 'key is %s' % cur_status)
-                    self._add_rate(bucket, now)
+                    if not approved:
+                        self._add_rate(bucket, now)
                     if cur_status == 'approved':
                         self.conn.execute(
                             'UPDATE keys SET caps_json = ?, probe_tests_json = ?, updated_at = ? WHERE fp = ?',
@@ -1094,9 +1085,7 @@ class SwarmBoard:
 
     def handle_admin(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        verified = self._verify_msg(
-            raw_text, 'ADMIN', allowed_signers=self.owners_signers, now=now, client_ip=client_ip,
-        )
+        verified = self._verify_msg(raw_text, 'ADMIN', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         action = parsed['action']
 
@@ -1247,7 +1236,7 @@ class SwarmBoard:
 
     def handle_post_revoked(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        verified = self._verify_msg(raw_text, 'REVOKED', allowed_signers=self.owners_signers, now=now, client_ip=client_ip)
+        verified = self._verify_msg(raw_text, 'REVOKED', now=now, client_ip=client_ip)
         ts, fps = verified['parsed']['ts'], verified['parsed']['revoked']
         with self._lock:
             self._begin_immediate()
@@ -1272,15 +1261,7 @@ class SwarmBoard:
 
     def handle_post_job(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        pubkeys = self._snapshot_known_pubkeys()
-        if not pubkeys:
-            self._check_bad_sig_rate_limit(client_ip, now)
-            self._record_bad_sig(client_ip, now)
-            raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
-
-        verified = self._verify_msg(
-            raw_text, 'JOB', pubkeys=pubkeys, job_mode='submit', now=now, client_ip=client_ip,
-        )
+        verified = self._verify_msg(raw_text, 'JOB', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         fp = verified['fp']
 
@@ -1390,13 +1371,7 @@ class SwarmBoard:
 
     def handle_claim(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        pubkeys = self._snapshot_known_pubkeys()
-        if not pubkeys:
-            self._check_bad_sig_rate_limit(client_ip, now)
-            self._record_bad_sig(client_ip, now)
-            raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
-
-        verified = self._verify_msg(raw_text, 'CLAIM', pubkeys=pubkeys, now=now, client_ip=client_ip)
+        verified = self._verify_msg(raw_text, 'CLAIM', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
         job_id = int(parsed['job_id'])
@@ -1502,13 +1477,7 @@ class SwarmBoard:
 
     def handle_ping(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        pubkeys = self._snapshot_known_pubkeys()
-        if not pubkeys:
-            self._check_bad_sig_rate_limit(client_ip, now)
-            self._record_bad_sig(client_ip, now)
-            raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
-
-        verified = self._verify_msg(raw_text, 'PING', pubkeys=pubkeys, now=now, client_ip=client_ip)
+        verified = self._verify_msg(raw_text, 'PING', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
 
@@ -1583,13 +1552,7 @@ class SwarmBoard:
 
     def handle_post_result(self, raw_text, client_ip='127.0.0.1'):
         now = self.now()
-        pubkeys = self._snapshot_known_pubkeys()
-        if not pubkeys:
-            self._check_bad_sig_rate_limit(client_ip, now)
-            self._record_bad_sig(client_ip, now)
-            raise BoardError(403, 'no_allowed_keys', 'no approved keys registered')
-
-        verified = self._verify_msg(raw_text, 'RESULT', pubkeys=pubkeys, now=now, client_ip=client_ip)
+        verified = self._verify_msg(raw_text, 'RESULT', now=now, client_ip=client_ip)
         parsed = verified['parsed']
         worker_fp = verified['fp']
         lease_id = parsed['lease_id']
@@ -2441,8 +2404,11 @@ def build_parser():
                     help='TCP port to listen on (default: 8787; 0 for ephemeral)')
     ap.add_argument('--port-file', default='',
                     help='Optional file to write the bound port number to once listening')
-    ap.add_argument('--trust-proxy-header', default='',
-                    help='Opt-in HTTP header to read client IP from behind reverse proxy (e.g. X-Forwarded-For)')
+    ap.add_argument('--trust-proxy-header', default='', metavar='NAME',
+                    help='Behind a tunnel or reverse proxy: the HTTP header in which it writes who asks (e.g. X-Forwarded-For). '
+                         'This or --no-proxy is needed to serve')
+    ap.add_argument('--no-proxy', action='store_true',
+                    help='There is no tunnel or proxy: who asks connects here himself')
     ap.add_argument('--audit-rate', type=float, default=DEFAULT_AUDIT_RATE,
                     help='Fraction (0.0..1.0) of worker=any jobs marked for blind dual-run (default: 0.10)')
     ap.add_argument('--owner-priority-sec', type=int, default=sp.OWNER_PRIORITY_SEC,
@@ -2510,6 +2476,10 @@ def main(argv=None):
         trust_hdr = (args.trust_proxy_header or '').strip()
         if trust_hdr and not HEADER_NAME_RE.match(trust_hdr):
             raise StartupError('invalid --trust-proxy-header: %s' % trust_hdr)
+        if bool(trust_hdr) == bool(args.no_proxy):
+            raise StartupError('say how the requests come, with one of: --trust-proxy-header NAME, behind a tunnel or reverse proxy, the '
+                               'header in which it writes who asks; or --no-proxy, when they connect here themselves. Behind a '
+                               'proxy that this board does not know of, everybody is one address, and one shuts out all')
 
         skip_owner = bool(args.skip_owner_check_for_test)
         owners_real = check_owners_signers_readonly(

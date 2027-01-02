@@ -2548,6 +2548,7 @@ def run_worker(args):
         seen_path = os.path.join(state_dir, 'seen-msgs.json')
         seen_msgs = _prune_seen_msgs(read_json(seen_path, {}), int(time.time()))
         next_idle_ping = 0.0
+        ping_told = ''
         not_now = {}        # job id: (not before, how long that was), of the tasks that the board did not give
         revoked = RevokedKeys(cfg['board_url'], cfg['owner_signers'], os.path.join(state_dir, 'revoked.json'))
 
@@ -2571,9 +2572,15 @@ def run_worker(args):
                         'none', 0, 0.0, probe_load1(), ram_now['avail_gb'],
                         probe_disk_free_gb(work_dir), interval, cfg['key'],
                     )
-                    board_post_signed(cfg['board_url'], '/api/v1/ping', idle_txt)
-                except Exception:
-                    pass
+                    icode, iresp = board_post_signed(cfg['board_url'], '/api/v1/ping', idle_txt)
+                    told = '' if icode == 200 else '%d: %s' % (icode, iresp.get('error', ''))
+                except Exception as e:
+                    icode, told = 0, type(e).__name__
+                if told != ping_told:
+                    _log('the board %s' % ('takes its pings' if not told else 'does not take its pings (%s)' % told))
+                    ping_told = told
+                if icode == 403:        # the key is not approved, or not any more: a question now and then is enough
+                    interval = max(interval, NOT_NOW_SEC[1])
                 next_idle_ping = time.monotonic() + interval
 
             if not args.dry_run:

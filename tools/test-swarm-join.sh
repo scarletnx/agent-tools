@@ -96,7 +96,7 @@ users0=$(users) cards0=$(cards) things0=''
 ssh-keygen -q -t ed25519 -N '' -f /root/admin; ssh-keygen -q -t ed25519 -N '' -f /root/stranger
 awk '{print "admin", $1, $2}' /root/admin.pub > /etc/owners_signers
 chmod 444 /etc/owners_signers
-python3 /repo/swarm_board.py --db /root/board.db --owners-signers /etc/owners_signers --port 0 --port-file /root/port \
+python3 /repo/swarm_board.py --db /root/board.db --owners-signers /etc/owners_signers --port 0 --no-proxy --port-file /root/port \
     --allow-writable-for-test --max-joins-per-ip-day 50 --audit-rate 0 --owner-priority-sec 0 2>/root/board.log &
 for _ in $(seq 100); do [ -s /root/port ] && break; sleep 0.1; done
 B=http://127.0.0.1:$(cat /root/port)

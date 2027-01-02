@@ -163,7 +163,7 @@ J1 = commit('j1', 'j', M1, tests='{"tests": [[7]]}')
 
 # ---- a board and a worker
 os.mkdir(T + '/keys', 0o700)
-for n in ('owner', 'asker', 'worker', 'late', 'other'):
+for n in ('owner', 'asker', 'worker', 'late', 'other', 'nobody'):
     sh('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', n, '-f', '%s/keys/%s' % (T, n))
 pub = lambda n: sp.normalize_pubkey(open('%s/keys/%s.pub' % (T, n)).read().strip())
 home, st, wd = T + '/home', T + '/home/state', T + '/home/work'
@@ -181,7 +181,7 @@ write(cfg + '/open.json', json.dumps({'wall_ro': [T + '/bin', st]}))
 for n in os.listdir(cfg):
     os.chmod(cfg + '/' + n, 0o444)
 os.chmod(cfg, 0o555)
-board = subprocess.Popen([sys.executable, tools + '/swarm_board.py', '--db', T + '/board.db', '--owners-signers', cfg + '/owners_signers', '--port', '0',
+board = subprocess.Popen([sys.executable, tools + '/swarm_board.py', '--db', T + '/board.db', '--owners-signers', cfg + '/owners_signers', '--port', '0', '--no-proxy',
                           '--port-file', T + '/port', '--skip-owner-check-for-test', '--audit-rate', '0', '--owner-priority-sec', '0'], stderr=subprocess.DEVNULL)
 try:
     end = time.monotonic() + 30
@@ -282,13 +282,20 @@ try:
     # ---- a task that another machine is at stays in the list
     n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'names', 't-one', T + '/keys/asker')[0])['job_id']
     ask('/api/v1/claim', sp.build_signed_claim(n, 1.0, 8.0, 50.0, 2, T + '/keys/other')[0])
-    p = subprocess.Popen([sys.executable, T + '/tools/lock.py', 'join', '--config', cfg + '/config.json', '--board', url, '--git-url', up, '--poll-sec', '1',
-                          '--allowed-signers', cfg + '/allowed_signers', '--key', key, '--state-dir', st, '--work-dir', wd, '--worker-id', 'w1'],
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
-    time.sleep(6)
-    p.terminate()
-    out = p.communicate(timeout=60)[0]
+
+    def stay(key, seconds):
+        p = subprocess.Popen([sys.executable, T + '/tools/lock.py', 'join', '--config', cfg + '/config.json', '--board', url, '--git-url', up, '--poll-sec', '1',
+                              '--allowed-signers', cfg + '/allowed_signers', '--key', key, '--state-dir', st, '--work-dir', wd, '--worker-id', 'w1'],
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        time.sleep(seconds)
+        p.terminate()
+        return p.communicate(timeout=60)[0]
+
+    out = stay(key, 6)
     ok('a worker asks for it once, and not at each look', out.count('claim job #%d declined (409: not_available)' % n) == 1, out)
+
+    out = stay(T + '/keys/nobody', 4)
+    ok('a worker whose key the board does not take says so', out.count('does not take its pings (403: untrusted_signer)') == 1, out)
 
     # ---- revoked keys
     def admin(*a):
