@@ -160,6 +160,10 @@ def ncpu():
 
 
 def loadavg_1m():
+    path = os.environ.get('LOCK_PROC_LOADAVG')      # in place of /proc/loadavg, as lock.sh has it (the gate test's)
+    if path:
+        with open(path, encoding='ascii') as f:
+            return float(f.read().split()[0])
     try:
         return os.getloadavg()[0]
     except (AttributeError, OSError):
