@@ -10,7 +10,8 @@ the worker fetches that one, if the commit pins it, and CMake tries again. The n
 The published plan sets come the same way. Their archives are pinned too (index.tsv has each one's SHA-256), index.tsv is
 not: xspe proves each plan again before it takes it.
 
-An address comes from the commit, so only public ones are asked: nothing of the worker's own network.
+An address comes from the commit, so only public ones are asked, over https: nothing of the worker's own network. (The
+few that xspe pins with http alone are read only by XSPE_REGEN=ON, which no task sets.)
 """
 import hashlib
 import http.client
@@ -37,14 +38,24 @@ STALL_SEC = 30                       # a server that sends nothing for so long i
 TRIES = 3
 
 
+UNICAST = ipaddress.ip_network('2000::/3')        # all that is given out of IPv6
+SIX_TO_FOUR = ipaddress.ip_network('2002::/16')   # an IPv4 address of anybody's in it, and a gateway that goes there
+NAT64 = ipaddress.ip_network('64:ff9b::/96')      # as the one before; a network without IPv4 reaches the rest by it
+
+
+def on_the_internet(ip):
+    if ip.version == 6:
+        v4 = ip.ipv4_mapped or (ipaddress.ip_address(int(ip) & 0xffffffff) if ip in NAT64 else None)
+        if not v4:
+            return ip.is_global and ip in UNICAST and ip not in SIX_TO_FOUR
+        ip = v4
+    return ip.is_global and not ip.is_multicast
+
+
 def public_address(host, port):
     """The addresses of HOST that are on the internet, and not in this machine or its network"""
-    found = []
-    for fam, kind, proto, _n, at in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
-        ip = ipaddress.ip_address(at[0].split('%')[0])
-        if (getattr(ip, 'ipv4_mapped', None) or ip).is_global:
-            found.append((fam, kind, proto, at))
-    return found
+    return [(fam, kind, proto, at) for fam, kind, proto, _n, at in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            if on_the_internet(ipaddress.ip_address(at[0].split('%')[0]))]
 
 
 def connect(host, port):
@@ -61,20 +72,12 @@ def connect(host, port):
     raise last
 
 
-class PublicHTTP(http.client.HTTPConnection):
-    def connect(self):
-        self.sock = connect(self.host, self.port)
-
-
 class PublicHTTPS(http.client.HTTPSConnection):
     def connect(self):
         self.sock = ssl.create_default_context().wrap_socket(connect(self.host, self.port), server_hostname=self.host)
 
 
-class Handler(urllib.request.HTTPHandler, urllib.request.HTTPSHandler):
-    def http_open(self, req):
-        return self.do_open(PublicHTTP, req)
-
+class Handler(urllib.request.HTTPSHandler):
     def https_open(self, req):
         return self.do_open(PublicHTTPS, req)
 
@@ -141,9 +144,11 @@ class Deps:
                 # cmake/cpmutil/CPMUtil.cmake, get_package_url
                 url = 'https://%s/%s/%s' % (e.get('git_host', 'github.com'), e['repo'], (
                     'releases/download/%s/%s' % (e.get('version'), e['artifact']) if e.get('artifact') else 'archive/%s.tar.gz' % e.get('version')))
-            if not str(url).startswith(('https://', 'http://')):
+            if not str(url).startswith('https://'):
                 continue
-            name = re.sub('[^A-Za-z0-9._+-]', '_', url.rstrip('/').rsplit('/', 1)[1])[-100:]
+            name = re.sub('[^A-Za-z0-9._+-]', '_', url.rstrip('/').rsplit('/', 1)[-1])[-100:]
+            if name in ('.', '..'):
+                name = 'file'
             self.pins[e['hash']] = (key, url, name)
             e['url'] = 'file://' + self.path(e['hash'])
         return json.dumps(pins, indent=4) + '\n'

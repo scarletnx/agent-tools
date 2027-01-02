@@ -1,12 +1,16 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Tests swarm_deps.py: only pinned files with their sum come, only from the internet, and the cpmfile.json names them.
+# Tests swarm_deps.py: only pinned files with their sum come, only from the internet and over https, and the cpmfile.json
+# names them.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "${T:?}"' EXIT
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=test -addext subjectAltName=IP:127.0.0.1,DNS:localhost \
+    -keyout "$T/key.pem" -out "$T/cert.pem" 2>/dev/null || { echo "FAIL openssl makes no certificate"; exit 1; }
+export SSL_CERT_FILE=$T/cert.pem
 python3 -B - "$HERE" "$T" <<'PY'
-import hashlib, http.server, json, os, sys, threading, time, urllib.request
+import hashlib, http.server, json, os, ssl, sys, threading, time, urllib.request
 sys.path.insert(0, sys.argv[1])
 T = sys.argv[2]
 import swarm_deps as sd
@@ -32,12 +36,16 @@ class H(http.server.BaseHTTPRequestHandler):
         self.wfile.write(b or b'')
     def log_message(self, *a):
         pass
-def serve():
+def serve(tls=True):
     s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), H)
+    if tls:
+        c = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        c.load_cert_chain(T + '/cert.pem', T + '/key.pem')
+        s.socket = c.wrap_socket(s.socket, server_side=True)
     threading.Thread(target=s.serve_forever, daemon=True).start()
     return s.server_port
-port, other = serve(), serve()
-base = 'http://127.0.0.1:%d' % port
+port, other, clear = serve(), serve(), serve(False)
+base = 'https://127.0.0.1:%d' % port
 here = urllib.request.build_opener(urllib.request.ProxyHandler({}))      # may ask this machine, as a worker may not
 sd.time.sleep, sleep = lambda s: None, time.sleep
 sha = lambda b, a='sha512': hashlib.new(a, b).hexdigest()
@@ -45,20 +53,35 @@ p = T + '/one/file'
 
 # --- where it asks
 served['/a'] = b'aaaa'
-for url in (base + '/a', 'http://localhost:%d/a' % port, 'http://[::1]:%d/a' % port, 'http://[::ffff:127.0.0.1]:%d/a' % port, 'http://192.168.1.1/a', 'http://10.0.0.1/a',
-            'http://169.254.169.254/a', 'http://100.64.0.1/a', 'https://127.0.0.1:%d/a' % port):
+for url in (base + '/a', 'https://localhost:%d/a' % port, 'https://[::1]:%d/a' % port, 'https://[::ffff:127.0.0.1]:%d/a' % port, 'https://192.168.1.1/a', 'https://10.0.0.1/a',
+            'https://169.254.169.254/a', 'https://100.64.0.1/a'):
     why = sd.download(url, p, 'sha512', '', 100)
     ok('asks nobody in this network: %s' % url.replace(str(port), 'PORT'), 'no address on the internet' in why and not asked and not os.path.exists(p), why)
+real_names = sd.socket.getaddrinfo
+for at, there in (('1.1.1.1', True), ('224.0.0.1', False), ('2606:4700::1111', True), ('fe80::1', False), ('fd00::1', False), ('fec0::1', False), ('ff02::1', False), ('::127.0.0.1', False),
+                  ('64:ff9b::1.1.1.1', True), ('64:ff9b::127.0.0.1', False), ('64:ff9b::192.168.1.1', False), ('64:ff9b:1::1.1.1.1', False), ('2002:7f00:1::1', False), ('2002:c0a8:101::1', False)):
+    sd.socket.getaddrinfo = lambda h, n, **k: [(10, 1, 6, '', (at, n))]
+    got = sd.public_address('name.example', 443)
+    ok('%s is %s' % (at, 'on the internet' if there else 'not: it may lead into this network'), bool(got) == there, got)
+sd.socket.getaddrinfo = real_names
 for url in ('file:///etc/passwd', 'ftp://example.org/a'):
     why = sd.download(url, p, 'sha512', '', 1 << 20)
     ok('takes no %s' % url.split(':')[0], why and not os.path.exists(p), why)
 real = sd.public_address
-sd.public_address = lambda h, n: [(2, 1, 6, ('127.0.0.1', n))] if n == port else real(h, n)
+sd.public_address = lambda h, n: [(2, 1, 6, ('127.0.0.1', n))] if n in (port, clear) else real(h, n)
 ok('(the same with the address allowed does ask)', sd.download(base + '/a', p, 'sha512', sha(b'aaaa'), 100) == '' and open(p).read() == 'aaaa')
 os.unlink(p)
 asked.clear()
-why = sd.download(base + '/to/http://127.0.0.1:%d/a' % other, p, 'sha512', '', 100)
+why = sd.download(base + '/to/https://127.0.0.1:%d/a' % other, p, 'sha512', '', 100)
 ok('a server on the internet cannot send it there either', 'no address on the internet' in why and len(asked) == 1 and not os.path.exists(p), (why, asked))
+asked.clear()
+why = sd.download('http://127.0.0.1:%d/a' % clear, p, 'sha512', sha(b'aaaa'), 100)
+ok('it asks over https alone', why and not asked and not os.path.exists(p), (why, asked))
+sd.shutil.rmtree(T + '/one')
+asked.clear()
+why = sd.download(base + '/to/http://127.0.0.1:%d/a' % clear, p, 'sha512', sha(b'aaaa'), 100)
+ok('and a server cannot send it to one without', why and len(asked) == 1 and not os.path.exists(p), (why, asked))
+sd.shutil.rmtree(T + '/one')
 sd.public_address = real
 
 # --- what it keeps
@@ -79,12 +102,14 @@ pins = {
     'loose': {'url': base + '/x/one.tar.gz'},
     'local': {'url': 'file:///etc/passwd', 'hash': 'c' * 128},
     'system': {'package': 'Foo', 'min_version': '1'},
+    'clear': {'url': 'http://127.0.0.1:%d/x/one.tar.gz' % clear, 'hash': 'd' * 128},
 }
 d = new()
 out = json.loads(d.take_pins(json.dumps(pins)))
 ok('each pinned url is a file of the folder', out['one']['url'] == 'file://' + T + '/dl/' + sha(b'1' * 10) + '/one.tar.gz')
 ok('the rest of the entry stays', out['one']['version'] == '1' and out['system'] == pins['system'])
 ok('what has no sum stays as it is', out['loose'] == pins['loose'] and out['local'] == pins['local'])
+ok('and what has no https', out['clear'] == pins['clear'], out['clear'])
 ok('a repository has the address that CPMUtil gives it', d.pins['a' * 128][1] == 'https://github.com/o/r/archive/v1.tar.gz'
    and d.pins['b' * 128][1] == 'https://codeberg.org/o/r/releases/download/v1/x.7z', d.pins)
 served['/plan-sets/index.tsv'] = b''
@@ -113,6 +138,15 @@ for text in ('[1]', '{"a": 3, "b": {"hash": 7}}', 'not json', '[' * 100000):
     except (ValueError, RecursionError) as x:
         how = type(x).__name__
     ok('a cpmfile.json %.12s ends in no other way' % text, True, how)
+
+for url in ('https://example.org/..', 'https://example.org/.', 'https://example.org/../', 'https://example.org/a/..//', 'https://example.org/%2e%2e', 'https://example.org', 'https://'):
+    e = new('3')
+    try:
+        e.take_pins(json.dumps({'x': {'url': url, 'hash': 'e' * 128}}))
+        name = e.pins['e' * 128][2]
+    except IndexError as x:
+        name = repr(x)
+    ok('%s names a file' % url, name not in ('', '.', '..') and '/' not in name and 'Error' not in name, name)
 
 # --- plan sets
 ar = b'plans of c' * 9
