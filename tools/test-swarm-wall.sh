@@ -38,12 +38,22 @@ home = base + '/home'
 key, state, work = home + '/state/worker_ed25519', home + '/state', home + '/work'
 src, zone = work + '/official/src', work + '/zone'
 write(key, 'PRIVATE')
+os.chmod(key, 0o400)
 write(home + '/.netrc', 'PRIVATE')
 write(work + '/logs/other.log', 'PRIVATE')
 write(src + '/a.c', 'int main(void) { return 0; }\n')
 os.makedirs(zone, exist_ok=True)
 HIDE = [key, state, home + '/.netrc', work + '/logs']
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/tmp/home', 'TMPDIR': '/tmp'}
+SYS = 'freebsd' if sw.FREEBSD else 'linux'
+nowhere = base + '/link-to-nowhere'
+os.symlink(base + '/gone', nowhere)
+sw.SYSTEM[SYS] += (nowhere,)
+ok('a link to nowhere among the system\'s folders is left out', nowhere not in sw.system_paths(SYS))
+if not sw.FREEBSD:
+    w = sw.wall_of([work + '/official'], [zone], HIDE)
+    ok('... and the wall stands', w.output(['/bin/sh', '-c', 'exit 7'], src, ENV, 60, 99)[0] == 7)
+sw.SYSTEM[SYS] = sw.SYSTEM[SYS][:-1]
 wall = sw.wall_of([work + '/official'], [zone], HIDE)
 wall.prove()
 
@@ -89,9 +99,15 @@ for p in (src + '/a.c', src + '/new', work + '/official/new', '/usr/bin/new', '/
     go('echo bad >> "$1"', p)
     rc, out = go('tail -1 "$1"', p)
     ok('a task cannot write ' + p.replace(base, 'DIR'), out != 'bad', out)
-go('echo left > /tmp/left; mkdir -p /tmp/a/b; chmod 0 /tmp/a')
+kept = zone + '/kept/f'
+write(kept)
+os.chmod(kept, 0o400)
+os.chmod(zone + '/kept', 0o500)
+go('echo left > /tmp/left; mkdir -p /tmp/a/b; ln -s "$1/f" "$1" /tmp/a/b; chmod 0 /tmp/a', zone + '/kept')
 rc, out = go('ls -A /tmp')
 ok('what it left in /tmp is not there for the next step', not {'left', 'a'} & set(out.split()), out)
+ok('... and what its links there led to is as it was', [os.stat(f).st_mode & 0o777 for f in (kept, zone + '/kept')] == [0o400, 0o500])
+os.chmod(zone + '/kept', 0o700)
 py('from multiprocessing import shared_memory as m\ns = m.SharedMemory("left", create=True, size=99)\nimport os; os._exit(0)')
 rc, out = py('from multiprocessing import shared_memory as m\nm.SharedMemory("left")')
 ok('... nor is its shared memory', rc != 0, (rc, out))
@@ -261,7 +277,7 @@ if not wall.fds:
     enter('m3', True)
     ok('nor does main, which has its own back as it was',
        read('caches/ccache/x') == 'main' and read('builds/ps3/o') == 'main' and not os.listdir(z.parked))
-    ok('what a link pointed to is still there', os.path.isfile(key))
+    ok('what a link pointed to is still there, as it was', os.path.isfile(key) and os.stat(key).st_mode & 0o777 == 0o400)
     enter('a1', False, room=10)
     ok('a copy that does not fit is not made, and that is said', not os.path.exists(at('caches')) and 'without a copy of ccache' in logged[-1], logged)
     write(z.note, '{"kind": "moving", "shas": []}')

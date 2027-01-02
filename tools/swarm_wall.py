@@ -58,7 +58,8 @@ class NoWall(Exception):
 
 
 def system_paths(kind):
-    return [p for pat in SYSTEM[kind] for p in (sorted(glob.glob(pat)) if '*' in pat else [pat]) if os.path.lexists(p)]
+    # exists, not lexists: a link to nowhere, which a system has after a package went, can be mounted by neither wall
+    return [p for pat in SYSTEM[kind] for p in (sorted(glob.glob(pat)) if '*' in pat else [pat]) if os.path.exists(p)]
 
 
 def memory_bytes():
@@ -463,7 +464,7 @@ def serve_one(step, out, uid, gid, roots):
             null = os.open('/dev/null', os.O_RDONLY)
             for a, b in ((null, 0), (out[0], 1), (out[1], 2)):
                 os.dup2(a, b)
-            os.closerange(3, 1024)
+            os.closerange(3, os.sysconf('SC_OPEN_MAX'))
             os.setgroups([])
             os.setgid(gid)
             os.setuid(uid)
