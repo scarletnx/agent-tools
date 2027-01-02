@@ -1,0 +1,3 @@
+# The owner of the swarm's board, whose signed list of revoked keys every machine follows (OpenSSH's allowed_signers format).
+# tools/swarm-join.sh puts it in DIR/etc/owner_signers; another board has another owner (--board-owner).
+dravee namespaces="xspe-swarm-revoked" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAID7fAbQhHGX4/qkRX/5wJeRbEEsjy8HBq5FJ0QoMSgNg

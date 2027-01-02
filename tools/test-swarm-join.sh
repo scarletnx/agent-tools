@@ -2,7 +2,7 @@
 # Gate test of tools/swarm-join.sh, offline. Linux only. The script runs whole and as root, in a user namespace with a
 # root folder of its own (in memory: /etc, /var, /dev, the cards of /sys; the machine's /usr and so on are only looked
 # at), so its users, owners and folders are real ones and none is the machine's. The board is swarm_board.py on
-# 127.0.0.1. Not tested here: FreeBSD's branches (pw, pciconf, hw.dri).
+# 127.0.0.1. It needs bubblewrap. Not tested here: FreeBSD's branches (pw, pciconf, hw.dri, the jail).
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -51,7 +51,7 @@ if [ "$SWARM_JOIN_ROOM" != / ]; then
     done
     mount --rbind "$TOOLS" repo
     mount -t proc none proc && mount --rbind /sys/devices sys/devices
-    for d in null zero urandom random; do : > dev/$d; mount --bind /dev/$d dev/$d; done
+    for d in null zero full urandom random tty; do : > dev/$d; mount --bind /dev/$d dev/$d; done
     ln -s /proc/self/fd dev/fd
     for f in login.defs nsswitch.conf ld.so.cache ld.so.conf ld.so.conf.d pam.d security alternatives ssl python3 env.d; do
         [ ! -e /etc/$f ] || cp -rP /etc/$f etc/ 2>/dev/null
@@ -72,7 +72,9 @@ if [ "$SWARM_JOIN_ROOM" != / ]; then
     for t in vulkaninfo cmake ninja cc; do printf '#!/bin/sh\nexit 1\n' > fake/$t; done
     chmod 755 fake/*
     cp "$SWARM_JOIN_ROOM"/.config/xspe-swarm/liz_ed25519* root/
-    exec chroot . /usr/bin/env -i SWARM_JOIN_ROOM=/ HOME=/root PATH="$PATH:/fake" bash /repo/test-swarm-join.sh
+    # Not by chroot: in one the kernel makes no user namespace, and so no wall
+    mkdir old && pivot_root . old && exec /usr/bin/env -i SWARM_JOIN_ROOM=/ HOME=/root PATH="$PATH:/fake" \
+        sh -c 'cd / && umount -l /old && rmdir /old && exec bash /repo/test-swarm-join.sh'
 fi
 
 # ------------------------------------------------- root, in the room
@@ -99,20 +101,20 @@ python3 /repo/swarm_board.py --db /root/board.db --owners-signers /etc/owners_si
 for _ in $(seq 100); do [ -s /root/port ] && break; sleep 0.1; done
 B=http://127.0.0.1:$(cat /root/port)
 admin() { python3 /repo/lock.py join --sign-admin --key /root/admin --board "$B" --action approve "$@" >/dev/null; }
-LIZ="--name lizbox --owner liz --board $B --asker /root/liz_ed25519.pub --allow-gpu 8086"
+LIZ="--name lizbox --owner liz --board $B --board-owner /root/admin.pub --asker /root/liz_ed25519.pub --allow-gpu 8086"
 
 join $LIZ --dry-run
 check "--dry-run says it all and does nothing" '[ $rc = 0 ] && has "signed by aogo, geshina, liz" "$out" &&
     has "8086:3e98 0000:00:02.0 /dev/dri/renderD128, and no other" "$out" && [ ! -e $D ] && [ "$(users)" = "$users0" ]'
 
 things0=$(things)
-mkdir /few /root/clone; cp /repo/*.py /repo/swarm-askers /root/clone
+mkdir /few /root/clone; cp /repo/*.py /repo/swarm-askers /repo/swarm-owner /root/clone
 sed 's|^PATH=.*|PATH=/few|' /repo/swarm-join.sh > /root/clone/swarm-join.sh
 for t in uname dirname sed tr id find grep awk sh cat python3 ssh-keygen; do ln -s "$(command -v $t)" /few/$t; done
 printf '#!/bin/sh\n' > /few/apt-get; chmod 755 /few/apt-get
 out=$(sh /root/clone/swarm-join.sh $LIZ 2>&1); rc=$?
-check "what is missing is listed with the system's command, and nothing is done" '[ $rc = 1 ] && has "missing: git cmake ninja cc vulkaninfo" "$out" &&
-    has "apt-get install git cmake ninja-build clang vulkan-tools" "$out" && [ ! -e $D ]'
+check "what is missing is listed with the system's command, and nothing is done" '[ $rc = 1 ] && has "missing: git cmake ninja cc bwrap vulkaninfo" "$out" &&
+    has "apt-get install git cmake ninja-build clang bubblewrap vulkan-tools" "$out" && [ ! -e $D ]'
 
 join $LIZ --allow-gpu 10de
 check "a card that is not there is refused, with those that are" '[ $rc = 1 ] && has "no such card" "$out" && has "1002:73df" "$out"'
@@ -126,6 +128,10 @@ join $LIZ --dir /srv/his/swarm
 check "a folder of somebody else is refused" '[ $rc = 1 ] && has "/srv/his must be root" "$out"'
 join $LIZ --asker /root/liz_ed25519
 check "a private key given as --asker is refused" '[ $rc = 1 ] && has "not an ssh-ed25519 public key" "$out"'
+join --name lizbox --owner liz --board "$B"
+check "another board without its owner's key is refused" '[ $rc = 1 ] && has "needs --board-owner" "$out"'
+join $LIZ --asker geshina=/root/stranger.pub
+check "a name that asks already cannot be given another key" '[ $rc = 1 ] && has "geshina asks already" "$out"'
 check "after the refusals nothing is there" '[ ! -e $D ] && [ "$(users)" = "$users0" ] && [ "$(cards)" = "$cards0" ]'
 
 # A set-up that broke half way, at the user
@@ -147,6 +153,9 @@ check "the user has no login, no password and no other group" 'grep -q "^xspejoi
 check "the user has a number that no container has" '[ -n "$taken" ] && [ "$(id -u xspejoin) $(id -g xspejoin)" = "53781 53781" ]'
 check "the scripts and settings are root's, the home is the worker's" '[ "$(own $D) $(own $D/tools) $(own $D/etc) $(own $D/home)" = "root 755 root 755 root 755 xspejoin 700" ] &&
     [ -z "$(find $D/tools $D/etc \( ! -user 0 -o -perm /022 \))" ] && [ "$(own $D/home/state/worker_ed25519)" = "xspejoin 600" ]'
+check "each key counts for tasks alone, and the board's owner's for the list of revoked ones" '
+    [ "$(awk "{print \$1, \$2}" $D/etc/allowed_signers | tr "\n" ";")" = "aogo namespaces=\"xspe-swarm-job\";geshina namespaces=\"xspe-swarm-job\";liz namespaces=\"xspe-swarm-job\";" ] &&
+    [ "$(cat $D/etc/owner_signers)" = "owner namespaces=\"xspe-swarm-revoked\" $(cut -d" " -f1,2 /root/admin.pub)" ]'
 check "the worker has its own card, and not the other" '[ "$(cards)" = "/dev/dri/renderD128 xspejoin /dev/dri/renderD129 root " ]'
 out=$(python3 /repo/swarm_board.py --db /root/board.db --status)
 check "the board has its key, and waits for an approval" 'has "$fp" "$out" && has pending "$out"'
@@ -156,11 +165,18 @@ python3 - $D/etc/config.json <<'PY'
 import json, sys
 c = json.load(open(sys.argv[1])); c.update(git_url='file:///root/none.git', poll_sec=1); json.dump(c, open(sys.argv[1], 'w'))
 PY
-keep() { (cd $D && sha256sum etc/allowed_signers etc/asker etc/made home/state/worker*; users; python3 -m json.tool --sort-keys etc/config.json); }
+keep() { (cd $D && sha256sum etc/allowed_signers etc/owner_signers etc/asker etc/made home/state/worker*; users; python3 -m json.tool --sort-keys etc/config.json); }
 before=$(keep)
 join --name lizbox --owner liz
 check "a second run changes nothing, and keeps the key and what it is not told" '[ $rc = 0 ] && has "signed by aogo, geshina, liz" "$out" &&
     has "Key to send us:  $fp" "$out" && has "file:///root/none.git" "$before" && [ "$(keep)" = "$before" ]'
+join --name lizbox --owner liz --asker pal=/root/stranger.pub
+check "--asker NAME=FILE lets somebody else ask too" '[ $rc = 0 ] && has "signed by aogo, geshina, liz, pal" "$out" && grep -q "^pal .*$(cut -d" " -f2 /root/stranger.pub)" $D/etc/allowed_signers'
+join --name lizbox --owner liz --asker pal=none
+check "--asker NAME=none takes him out again" '[ $rc = 0 ] && [ "$(keep)" = "$before" ]'
+sed -i 's/ namespaces="[^"]*"//' $D/etc/asker
+join --name lizbox --owner liz
+check "a line that an earlier version wrote gets its namespace" '[ $rc = 0 ] && [ "$(keep)" = "$before" ]'
 join --name other --owner liz
 check "another name is refused" '[ $rc = 1 ] && has "already lizbox" "$out"'
 
@@ -184,6 +200,12 @@ for _ in $(seq 60); do grep -q "refused job #2" $D/home/worker.log && break; sle
 out=$(cat $D/home/worker.log)
 check "a task of its owner's key is taken (and refused here: no such repository)" 'has "refused job #2: git_fetch_failed" "$out"'
 check "a task of a key that the board takes and this machine does not is left" 'has "ignoring job #1" "$out" && ! has "refused job #1" "$out"'
+admin_says() { python3 /repo/lock.py join --sign-admin --key /root/admin --board "$B" "$@" >/dev/null; }
+admin_says --action revoke --target-fp "$(ssh-keygen -lf /root/stranger.pub | awk '{print $2}')"
+job /root/liz_ed25519 "$(printf '3%.0s' $(seq 40))"
+for _ in $(seq 60); do grep -q "refused job #3" $D/home/worker.log && break; sleep 1; done
+out=$(cat $D/home/worker.log)
+check "the worker hears of a revoked key" 'has "1 key(s) are revoked" "$out" && has "refused job #3" "$out"'
 out=$(sh $J --stop 2>&1); rc=$?
 for _ in $(seq 20); do at_work || break; sleep 1; done
 check "--stop" '[ $rc = 0 ] && ! at_work'

@@ -574,7 +574,7 @@ def up(folder, user, work, cards, extra):
         os.makedirs(where, 0o755, exist_ok=True)
         run('mount', '-t', kind, '-o', opts, what, where)
     for rule in [['hide']] + [['path', p, 'unhide'] for p in ('null', 'zero', 'full', 'random', 'urandom', 'fd', 'fd/*', 'stdin',
-                                                              'stdout', 'stderr')] + card_rules(cards):
+                                                              'stdout', 'stderr')] + card_rules(cards, who.pw_uid):
         run('devfs', 'rule', '-s', rules, 'add', *rule)
     run('mount', '-t', 'devfs', '-o', 'ruleset=' + rules, 'devfs', root + '/dev')
     run('devfs', '-m', root + '/dev', 'rule', 'applyset')
@@ -585,12 +585,13 @@ def up(folder, user, work, cards, extra):
     limits(name)
 
 
-def card_rules(cards):
-    """devfs: the render node of each card, by its real name and by its link in dri/"""
+def card_rules(cards, uid):
+    """devfs: the render node of each card, by its real name and by its link in dri/. In the jail it is UID's: owners are
+    of each /dev by itself."""
     rules = []
     for node in cards:
         for p in {os.path.relpath(node, '/dev'), os.path.relpath(os.path.realpath(node), '/dev')}:
-            rules += [['path', os.path.dirname(p), 'unhide'], ['path', p, 'unhide']]
+            rules += [['path', os.path.dirname(p), 'unhide'], ['path', p, 'unhide', 'user', str(uid), 'mode', '600']]
     return rules
 
 

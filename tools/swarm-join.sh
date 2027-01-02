@@ -17,16 +17,22 @@
 #   --ram-reserve-gb N       memory that it leaves free (8; less by itself on a small machine with swap)
 #   --allow-gpu CARD|none    the one card that it may use, VENDOR:DEVICE, or VENDOR alone when one card has it (none)
 #   --asker FILE.pub         your own asking key, so that this machine does your tasks too
-#   --board URL              another board
+#   --asker NAME=FILE.pub    the same for somebody else's; NAME=none takes it out again
+#   --board URL              another board; then also
+#   --board-owner FILE.pub   the key of its owner, whose list of revoked keys this machine follows
 #
 # What it makes, and nothing else:
 #   the user xspejoin        no password, no login, no group but its own
 #   DIR/tools, DIR/etc       root's, read-only for the worker: these scripts, its settings, and whose tasks it takes
 #   DIR/home                 the worker's: its key, its clone of xspe, builds, caches, log
+#   DIR/wall, a jail         FreeBSD, from --start on: the jail without network where the tasks run, its mounts and its
+#                            devfs ruleset (names that were free, noted in DIR/etc/made). On Linux bubblewrap makes the
+#                            same for each task, without root
 #   the card's render node   with --allow-gpu: xspejoin's until the next reboot (--start gives it again)
 #
 # The worker opens no port: it asks the board by https, runs only tasks signed by a key in DIR/etc/allowed_signers, and
-# only commits of xspe's own branches. Run the same command again after a `git pull` to renew the scripts: the key stays,
+# only commits of xspe's own branches. What a commit says to run, runs behind that wall: without network, without the
+# worker's key, settings and home, and without what another branch's tasks left. Run the same command again after a `git pull` to renew the scripts: the key stays,
 # and an option that is left out keeps its value.
 set -eu
 umask 022
@@ -34,7 +40,7 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
 export PATH
 
 WHO=xspejoin
-FILES='lock.py lock_join.py swarm_proto.py shared-test.py swarm-join.sh swarm-askers'
+FILES='lock.py lock_join.py swarm_proto.py swarm_wall.py swarm_deps.py shared-test.py swarm-join.sh swarm-askers swarm-owner'
 SRC=$(cd "$(dirname "$0")" && pwd -P)
 OS=$(uname -s)
 
@@ -137,6 +143,7 @@ processes() {
 check_tools() {
     lack='' pkgs=''
     need="python3 git cmake ninja ssh-keygen cc"
+    [ "$OS" = FreeBSD ] || need="$need bwrap"
     [ "$GPU" = none ] || need="$need vulkaninfo"
     for p in 'FreeBSD pkg install' 'apt-get apt-get install' 'dnf dnf install' 'pacman pacman -S' 'emerge emerge' ''; do
         sys=${p%% *}
@@ -152,6 +159,7 @@ check_tools() {
             *:ssh-keygen) k=openssh ;;
             FreeBSD:cc) k=llvm ;;
             *:cc) k=clang ;;
+            *:bwrap) k=bubblewrap ;;
             *:vulkaninfo) k=vulkan-tools ;;
             *) k=$t ;;
         esac
@@ -181,6 +189,19 @@ check_dir() {
 ours() { [ -f "$DIR/etc/made" ]; }
 made() { ours && grep -qx "$1" "$DIR/etc/made"; }
 
+# The jail of a FreeBSD machine: swarm_wall.py makes it and takes it away, as root. Linux needs none.
+wall() { python3 -I -B "$DIR/tools/swarm_wall.py" "$@"; }
+jail_down() { ! grep -q '^jail ' "$DIR/etc/made" || wall down "$DIR"; }
+
+# `KIND KEY` of a public key's file
+public_key() {
+    kind='' key=''
+    [ -r "$2" ] || die "$1 $2: cannot read it"
+    read -r kind key _ < "$2" || :
+    [ "$kind" = ssh-ed25519 ] && [ -n "$key" ] || die "$1 $2: not an ssh-ed25519 public key"
+    say "$kind $key"
+}
+
 check_word() {
     case $2 in ''|any|[!a-z0-9]*|*[!a-z0-9_-]*) die "$1 '$2': small letters, digits, - and _" ;; esac
     [ ${#2} -le 32 ] || die "$1 '$2': at most 32 letters"
@@ -208,21 +229,33 @@ set_up() {
     line=''
     if [ "$GPU" != none ]; then line=$(card "$GPU"); GPU=${line%% *}; fi
     askers=$(grep -v '^#' "$SRC/swarm-askers")
-    own=''
-    if [ -n "$ASKER" ]; then
-        kind='' key=''
-        [ -r "$ASKER" ] || die "--asker $ASKER: cannot read it"
-        read -r kind key _ < "$ASKER" || :
-        [ "$kind" = ssh-ed25519 ] && [ -n "$key" ] || die "--asker $ASKER: not an ssh-ed25519 public key"
-        own="$OWNER $kind $key"
-    elif [ -f "$DIR/etc/asker" ]; then
-        own=$(cat "$DIR/etc/asker")
+    only='namespaces="xspe-swarm-job"'
+    # An earlier version wrote its one line without the namespace
+    own=$([ ! -f "$DIR/etc/asker" ] || sed "s/^\([^ ]*\) ssh-ed25519 /\1 $only ssh-ed25519 /" "$DIR/etc/asker")
+    while IFS= read -r a; do
+        [ -n "$a" ] || continue
+        case $a in *=*) who=${a%%=*} ;; *) who=$OWNER ;; esac
+        check_word --asker "$who"
+        ! say "$askers" | grep -q "^$who " || die "--asker $a: $who asks already, by swarm-askers"
+        own=$(say "$own" | grep -v "^$who " || :)
+        [ "${a#*=}" = none ] || { line2=$(public_key --asker "${a#*=}"); own="$own
+$who $only $line2"; }
+    done <<EOF
+$ASKER
+EOF
+    own=$(say "$own" | sed '/^$/d')
+    if [ -n "$KING" ]; then k=$(public_key --board-owner "$KING"); k="owner namespaces=\"xspe-swarm-revoked\" $k"
+    elif [ -f "$DIR/etc/board-owner" ] && [ "$BOARD" = "$(conf board_url)" ]; then k=$(cat "$DIR/etc/board-owner")
+    elif [ "$BOARD" = https://swarm.scarletnx.dev ]; then k=''
+    else die "--board $BOARD needs --board-owner FILE.pub: the key of its owner, whose list of revoked keys counts here"
     fi
     near=$DIR; [ -d "$near" ] || near=$(dirname "$DIR")
 
     say "swarm-join: this machine becomes \"$NAME\", $OWNER's, on $BOARD:"
     say "  user    $WHO, without password or login ($(if id "$WHO" >/dev/null 2>&1; then say "here already"; else say new; fi))"
     say "  files   $DIR/tools and $DIR/etc, root's own and read-only for $WHO"
+    say "  wall    each task runs without network and sees only its checkout, one folder to write in, and the system's programs$(
+        [ "$OS" != FreeBSD ] || say ": in a jail that --start makes")"
     say "  disk    at most $DISK GB in $DIR/home ($(df -Pk "$near" | awk 'NR == 2 {printf "%.1f", $4 / 1048576}') GB free now; it takes no task under 5)"
     say "  memory  it leaves ${RAM:-8} GB free$([ -n "$RAM" ] || say ", or less on a small machine with swap")"
     say "  tasks   signed by $(say "$askers
@@ -257,16 +290,18 @@ $own" | awk 'NF {printf "%s%s", s, $1; s = ", "}'), and only commits of xspe's o
 
     # Scripts and settings
     [ "$SRC" = "$DIR/tools" ] || for f in $FILES; do install -o 0 -g 0 -m 444 "$SRC/$f" "$DIR/tools/$f"; done
-    [ -z "$own" ] || say "$own" > "$DIR/etc/asker"
+    say "$own" > "$DIR/etc/asker"
     say "$askers
 $own" > "$DIR/etc/allowed_signers"
+    if [ -n "$k" ]; then say "$k" | tee "$DIR/etc/board-owner" > "$DIR/etc/owner_signers"
+    else rm -f "$DIR/etc/board-owner"; grep -v '^#' "$SRC/swarm-owner" > "$DIR/etc/owner_signers"; fi
     python3 -I - "$DIR" "$NAME" "$OWNER" "$BOARD" "$DISK" "$RAM" "$GPU" <<'PY'
 import json, os, sys
 d, name, owner, board, disk, ram, gpu = sys.argv[1:]
 path = d + '/etc/config.json'
 cfg = json.load(open(path)) if os.path.exists(path) else {}
 cfg.update(worker_id=name, owner=owner, board_url=board, work_dir=d + '/home/work', state_dir=d + '/home/state',
-           allowed_signers=d + '/etc/allowed_signers', disk_cap_gb=float(disk), allow_gpu=[] if gpu == 'none' else [gpu])
+           allowed_signers=d + '/etc/allowed_signers', owner_signers=d + '/etc/owner_signers', disk_cap_gb=float(disk), allow_gpu=[] if gpu == 'none' else [gpu])
 if ram:
     cfg.update(ram_reserve_gb=float(ram), ram_abort_gb=float(ram) / 2)
 with open(path + '.new', 'w') as f:
@@ -303,8 +338,16 @@ start() {
     [ -z "$pid" ] || die "it runs already (process $pid)"
     give_card
     # A stop that was asked for while nothing ran would end this one at once. What killed tests left in tmp goes too.
-    pid=$(as_worker "cd $DIR/home && rm -rf tmp && rm -f $STATE/stop && mkdir tmp && { [ ! -f worker.log ] || mv worker.log worker.log.old; } &&
-        { nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }")
+    as_worker "cd $DIR/home && rm -rf tmp && rm -f $STATE/stop && mkdir tmp && { [ ! -f worker.log ] || mv worker.log worker.log.old; }"
+    if [ "$OS" = FreeBSD ]; then
+        set --
+        [ -z "$gpu" ] || set -- --card "$node"
+        for p in $(conf wall_ro | tr , ' '); do set -- "$@" --ro "$p"; done
+        wall up "$DIR" "$WHO" "$DIR/home/work" "$@"
+        pid=$(wall launch "$DIR" "$WHO" "$DIR/home/worker.log" -- $JOIN --config "$DIR/etc/config.json")
+    else
+        pid=$(as_worker "cd $DIR/home && { nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }")
+    fi
     n=0
     while [ $n -lt 30 ] && [ "$(running)" != "$pid" ] && kill -0 "$pid" 2>/dev/null; do n=$((n + 1)); sleep 1; done
     [ "$(running)" = "$pid" ] || die "it did not start:
@@ -314,8 +357,14 @@ $(as_worker "tail -5 $DIR/home/worker.log")"
 
 stop() {
     ours || die "not set up in $DIR"
-    [ -n "$(running)" ] || { say "No worker runs."; return 0; }
-    as_worker "$JOIN --stop $NOW --state-dir $STATE"
+    if [ -n "$(running)" ]; then
+        as_worker "$JOIN --stop $NOW --state-dir $STATE"
+        n=0
+        while [ -n "$NOW" ] && [ $n -lt 15 ] && [ -n "$(running)" ]; do n=$((n + 1)); sleep 1; done
+    else
+        say "No worker runs."
+    fi
+    [ -n "$(running)" ] || jail_down
 }
 
 remove() {
@@ -323,6 +372,7 @@ remove() {
     say "swarm-join: this stops the worker, and takes away"
     made user && say "  the user $WHO and its group"
     say "  $DIR/tools, $DIR/etc and $DIR/home$(made dir && say ", and $DIR itself")"
+    sed -n "s|^jail \(.*\)|  the jail \1, and its mounts in $DIR/wall|p; s|^devfs |  the devfs ruleset |p" "$DIR/etc/made"
     say "Tell us to revoke its key: $(ssh-keygen -lf "$STATE/worker_ed25519.pub" 2>/dev/null | awk '{print $2}')"
     [ -z "$DRY" ] || exit 0
     if made user && id "$WHO" >/dev/null 2>&1; then
@@ -332,6 +382,9 @@ remove() {
             while [ $n -lt 15 ] && [ -n "$(processes)" ]; do n=$((n + 1)); sleep 1; done
         done
         [ -z "$(processes)" ] || die "these processes of $WHO do not end, so nothing was taken away: $(processes | tr '\n' ' ')"
+    fi
+    jail_down
+    if made user && id "$WHO" >/dev/null 2>&1; then
         take_card_back
         # -f: userdel also counts a container's processes of the same number
         if [ "$OS" = FreeBSD ]; then pw userdel "$WHO"; else userdel -f "$WHO"; fi
@@ -360,7 +413,7 @@ ask() {
 }
 
 main() {
-    do=set_up DRY='' NAME='' OWNER='' DIR='' DISK='' RAM='' GPU='' ASKER='' BOARD='' NOW=''
+    do=set_up DRY='' NAME='' OWNER='' DIR='' DISK='' RAM='' GPU='' ASKER='' BOARD='' KING='' NOW=''
     [ $# -gt 0 ] || set -- --help
     while [ $# -gt 0 ]; do
         case $1 in
@@ -368,7 +421,7 @@ main() {
             --now) NOW=--now ;;
             --start|--stop|--remove|--ask) do=${1#--} ;;
             -h|--help) sed -n '3,/^set -eu/{/^set -eu/d;s/^# \{0,1\}//p;}' "$0"; exit 0 ;;
-            --name|--owner|--dir|--disk-gb|--ram-reserve-gb|--allow-gpu|--asker|--board)
+            --name|--owner|--dir|--disk-gb|--ram-reserve-gb|--allow-gpu|--asker|--board|--board-owner)
                 [ $# -gt 1 ] && [ -n "$2" ] || die "$1 needs a value"
                 case $1 in
                     --name) NAME=$2 ;;
@@ -377,7 +430,9 @@ main() {
                     --disk-gb) DISK=$2 ;;
                     --ram-reserve-gb) RAM=$2 ;;
                     --allow-gpu) GPU=$(say "$2" | tr A-F a-f) ;;
-                    --asker) ASKER=$2 ;;
+                    --asker) ASKER="$ASKER
+$2" ;;
+                    --board-owner) KING=$2 ;;
                     --board) BOARD=$2 ;;
                 esac
                 shift ;;

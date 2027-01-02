@@ -13,7 +13,8 @@ trap 'chmod -R u+rwx "$T"; rm -rf "$T"' EXIT
 
 cat > "$T/wall.py" <<'PY'
 import json, os, signal, socket, subprocess, sys, time
-tools, base = sys.argv[1:]
+tools, base = sys.argv[1:3]
+given = sys.argv[3] if len(sys.argv) > 3 else ''         # FreeBSD: a device let through as a card's would be
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
 import swarm_wall as sw
@@ -138,6 +139,12 @@ for p in glob.glob("/dev/**", recursive=True) + more:
 ''')
 ok('a task opens no card and no other device than the plain ones',
    set(out.split()) <= {'/dev/null', '/dev/zero', '/dev/full', '/dev/random', '/dev/urandom'}, out)
+
+if given:
+    OPEN = 'import os, sys; os.close(os.open(sys.argv[1], os.O_RDWR | os.O_NONBLOCK | os.O_NOCTTY))'
+    other = next(p for p in ('/dev/ttyva', '/dev/ttyv9') if p != given and os.path.exists(p))
+    ok('a card that was let through opens, as the worker\'s, and the one beside it does not', (py(OPEN, given)[0], py(OPEN, other)[0]) == (0, 1),
+       (py(OPEN, given), py(OPEN, other)))
 
 # ---------------------------------------------------------------- what it leaves running
 BEAT = '''
@@ -285,8 +292,9 @@ echo "{\"work_dir\": \"$DIR/home/work\"}" > "$DIR/etc/config.json"
 install -d -o "$WHO" -g "$WHO" -m 700 "$DIR/home" "$DIR/home/work"
 cp -R "$TOOLS" "$DIR/tools"
 cp "$T/wall.py" "$DIR/wall.py"
-python3 "$TOOLS/swarm_wall.py" up "$DIR" "$WHO" "$DIR/home/work"
-pid=$(python3 "$TOOLS/swarm_wall.py" launch "$DIR" "$WHO" "$DIR/home/log" -- python3 "$DIR/wall.py" "$DIR/tools" "$DIR")
+card=/dev/ttyvb; [ -e $card ] || card=''
+python3 "$TOOLS/swarm_wall.py" up "$DIR" "$WHO" "$DIR/home/work" ${card:+--card $card}
+pid=$(python3 "$TOOLS/swarm_wall.py" launch "$DIR" "$WHO" "$DIR/home/log" -- python3 "$DIR/wall.py" "$DIR/tools" "$DIR" $card)
 while kill -0 "$pid" 2>/dev/null; do sleep 1; done
 cat "$DIR/home/log" "$DIR/etc/jail.log"
 rc=0

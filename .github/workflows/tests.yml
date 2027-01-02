@@ -9,7 +9,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: The charts' libraries
-        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends python3-matplotlib python3-numpy zstd
+        run: sudo apt-get update -q && sudo apt-get install -y --no-install-recommends python3-matplotlib python3-numpy zstd bubblewrap
+      - name: Let bubblewrap make the swarm's wall, which Ubuntu forbids to ordinary users
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Gate tests
         env:
           NO_X11: 1  # the runner has no X11 headers; agent-board's window is not tested there
