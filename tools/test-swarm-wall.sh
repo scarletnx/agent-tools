@@ -46,8 +46,8 @@ os.makedirs(zone, exist_ok=True)
 HIDE = [key, state, home + '/.netrc', work + '/logs']
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/tmp/home', 'TMPDIR': '/tmp'}
 SYS = 'freebsd' if sw.FREEBSD else 'linux'
-nowhere = base + '/link-to-nowhere'
-os.symlink(base + '/gone', nowhere)
+nowhere = home + '/link-to-nowhere'
+os.symlink(home + '/gone', nowhere)
 sw.SYSTEM[SYS] += (nowhere,)
 ok('a link to nowhere among the system\'s folders is left out', nowhere not in sw.system_paths(SYS))
 if not sw.FREEBSD:
@@ -241,6 +241,22 @@ sys.platform, sw.FREEBSD = platform, platform.startswith('freebsd')
 names = set(sw.SYSTEM['freebsd']) | set(sw.SYSTEM['linux'])
 ok('neither list of what is shown has a whole /usr, /usr/local, /etc or /var, or a service\'s settings',
    not names & {'/', '/usr', '/usr/local', '/usr/local/etc', '/usr/home', '/etc', '/var', '/home', '/root', '/run', '/tmp', '/proc', '/sys', '/dev'})
+
+# ---------------------------------------------------------------- what a step has in memory, where only the jail sees it
+if wall.fds:
+    EAT = "import time; x = b'x' * (150 << 20); time.sleep(3)"
+    py('import subprocess, sys; ps = [subprocess.Popen([sys.executable, "-c", sys.argv[1]]) for _ in "ab"]; [p.wait() for p in ps]', EAT)
+    two = wall.peak_kb()
+    ok('two processes of 150 MB at one time are 300 MB', 300 << 10 <= two < 450 << 10, two)
+    go('true')
+    ok('... and the next step has its own count', wall.peak_kb() < 60 << 10, wall.peak_kb())
+    p = subprocess.Popen(wall.command([sys.executable, '-c', EAT.replace('(3)', '(60)')], src, ENV), pass_fds=wall.fds)
+    time.sleep(3)
+    p.kill()
+    p.wait()
+    ok('... also that of a step that was stopped', 150 << 10 <= wall.peak_kb() < 300 << 10, wall.peak_kb())
+else:
+    ok('bubblewrap: the worker itself sees what a step has in memory', wall.peak_kb() == 0)
 
 # ---------------------------------------------------------------- whose turn the folder has
 if not wall.fds:

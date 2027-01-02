@@ -148,6 +148,10 @@ class Wall:
     def why_not(self):
         return ''
 
+    def peak_kb(self):
+        """The most memory that the last command's processes had at one time, where the worker cannot see them itself"""
+        return 0
+
 
 class Bubblewrap(Wall):
     def __init__(self, *args, **kw):
@@ -198,6 +202,17 @@ class Jail(Wall):
     def _command(self, argv, cwd, env):
         return [sys.executable, '-I', '-B', os.path.join(HERE, 'swarm_wall.py'), 'client', str(self.fds[0]), cwd, '--',
                 '/usr/bin/env', '-i'] + ['%s=%s' % kv for kv in sorted(env.items())] + argv
+
+    def peak_kb(self):
+        mine, theirs = socket.socketpair()
+        with mine, theirs, socket.socket(fileno=os.dup(self.fds[0])) as line:
+            try:
+                socket.send_fds(line, [b'?'], [theirs.fileno()])
+                theirs.close()
+                mine.settimeout(120)         # it answers when the last command and all that it started is gone
+                return struct.unpack('>q', mine.recv(8, socket.MSG_WAITALL))[0]
+            except (OSError, struct.error) as e:
+                raise NoWall('the jail does not say what the last command had in memory: %s' % e)
 
 
 def wall_of(ro, write, hide, cards=()):
@@ -407,6 +422,7 @@ def serve(fd, uid, gid, roots):
         sys.exit('swarm_wall: serve kills every process that it can see, so it runs in a jail alone')
     line = socket.socket(fileno=fd)
     clean()
+    peak = 0
     while True:
         try:
             msg, fds, _flags, _addr = socket.recv_fds(line, 1, 4)     # room for 3: FreeBSD drops an odd number that just fits
@@ -417,10 +433,16 @@ def serve(fd, uid, gid, roots):
         try:
             if len(fds) == 3:
                 with socket.socket(fileno=fds.pop(0)) as step:
-                    rc = serve_one(step, fds, uid, gid, roots)
+                    rc, peak = serve_one(step, fds, uid, gid, roots)
                     clean()
                     try:
                         step.sendall(struct.pack('>i', rc))
+                    except OSError:
+                        pass
+            elif len(fds) == 1:
+                with socket.socket(fileno=fds.pop()) as who:
+                    try:
+                        who.sendall(struct.pack('>q', peak))
                     except OSError:
                         pass
         finally:
@@ -451,12 +473,21 @@ def read_request(step, roots):
     return argv, cwd
 
 
+def jail_kb():
+    """What all that runs in this jail has in memory, but for this process"""
+    with subprocess.Popen(['ps', '-ax', '-o', 'pid=', '-o', 'rss='], stdout=subprocess.PIPE, text=True) as p:
+        rows = [[int(x) for x in ln.split()] for ln in p.stdout]
+    return sum(kb for pid, kb in rows if pid not in (os.getpid(), p.pid))
+
+
 def serve_one(step, out, uid, gid, roots):
+    """(what the command ended with, the most KB that it and what it started had at one time). Measured here, because a
+    machine may let nobody outside see what runs in a jail (security.bsd.see_jail_proc=0)"""
     try:
         argv, cwd = read_request(step, roots)
     except (OSError, ValueError, KeyError, TypeError) as e:
         os.write(out[1], ('the jail refuses this request: %s\n' % e).encode())
-        return 126
+        return 126, 0
     pid = os.fork()
     if pid == 0:
         try:
@@ -475,17 +506,19 @@ def serve_one(step, out, uid, gid, roots):
         finally:
             os._exit(126)
     step.settimeout(0.1)
+    peak, look = 0, 0.0
     while True:
-        done, status = os.waitpid(pid, os.WNOHANG)
-        if done:
-            return os.waitstatus_to_exitcode(status)
-        try:
-            step.recv(1)         # a byte, or the end: the worker wants no more of it
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-            return -signal.SIGKILL
-        except socket.timeout:
-            pass
+        done, status, used = os.wait4(pid, os.WNOHANG)
+        if not done:
+            if time.monotonic() >= look:
+                peak, look = max(peak, jail_kb()), time.monotonic() + 1
+            try:
+                step.recv(1)         # a byte, or the end: the worker wants no more of it
+                os.kill(pid, signal.SIGKILL)
+                done, status, used = os.wait4(pid, 0)
+            except socket.timeout:
+                continue
+        return os.waitstatus_to_exitcode(status), max(peak, used.ru_maxrss)
 
 
 def clean():

@@ -925,11 +925,11 @@ def record_peak_rss(state_dir, machine, has_kit, peak_rss_kb):
 
 
 def measure_task_rss_kb(pid):
-    """What PID and all that it started have in memory; on FreeBSD also this user's processes in the tasks' jail."""
+    """What PID and all that it started have in memory. What runs in a jail is not among them: Wall.peak_kb() has that."""
     sp = _load_proto()
-    jails = sys.platform.startswith('freebsd')
     try:
-        r = subprocess.run(['ps', '-ax', '-o', 'pid=,ppid=,uid=,rss=' + (',jid=' if jails else '')],
+        # one -o for each: to FreeBSD's ps all that is behind a = is the title of the first
+        r = subprocess.run(['ps', '-ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'rss='],
                            capture_output=True, text=True, env=sp.clean_env(), timeout=5)
         rows = [[int(x) for x in line.split()] for line in r.stdout.splitlines()]
     except (OSError, ValueError, subprocess.SubprocessError):
@@ -943,7 +943,7 @@ def measure_task_rss_kb(pid):
         if p not in tree:
             tree.add(p)
             todo += kids.get(p, [])
-    return sum(row[3] for row in rows if row[0] in tree or (jails and row[4] and row[2] == os.getuid()))
+    return sum(row[2] for row in rows if row[0] in tree)
 
 
 def dir_size_bytes(path):
@@ -1832,7 +1832,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
                                          extra_env=outer_env, pass_fds=wall.fds)
         if rc == sw.WALL_GONE and not why:
             wall.prove()            # raises when it is gone indeed, and the task did not just end with that number
-        return rc, rss, why
+        return rc, max(rss, wall.peak_kb()), why
 
     enter_zone(work_dir, job['sha'], cfg)
     try:
