@@ -1852,25 +1852,23 @@ class SwarmBoard:
                                 majority, minority = (r1, r2), r3
                                 mismatched = sorted(set(c13['mismatched_tests']) | set(c23['mismatched_tests']))
 
+                            if majority and majority[0]['worker_owner'] == majority[1]['worker_owner']:
+                                majority = None      # one owner's two machines outvote nobody: a person looks
+
                             if majority is not None and minority is not None:
                                 if not mismatched:
                                     mismatched = ['status:%s!=%s' % (minority['status'], majority[0]['status'])]
-                                maj_trust = (
-                                    'verified' if majority[0]['worker_owner'] != majority[1]['worker_owner']
-                                    else 'verified_same_owner'
-                                )
                                 job_state = 'done'
-                                trust_state = maj_trust
+                                trust_state = 'verified'
                                 for mr in majority:
                                     self.conn.execute(
-                                        'UPDATE results SET trust_state = ? WHERE result_id = ?',
-                                        (maj_trust, mr['result_id']),
+                                        "UPDATE results SET trust_state = 'verified' WHERE result_id = ?",
+                                        (mr['result_id'],),
                                     )
-                                    if maj_trust == 'verified':
-                                        self.conn.execute(
-                                            'UPDATE keys SET last_verified_at = ?, updated_at = ? WHERE fp = ?',
-                                            (now, now, mr['worker_fp']),
-                                        )
+                                    self.conn.execute(
+                                        'UPDATE keys SET last_verified_at = ?, updated_at = ? WHERE fp = ?',
+                                        (now, now, mr['worker_fp']),
+                                    )
                                 self.conn.execute(
                                     "UPDATE results SET trust_state = 'rejected_minority' WHERE result_id = ?",
                                     (minority['result_id'],),
@@ -1908,10 +1906,10 @@ class SwarmBoard:
                                     """UPDATE jobs
                                        SET state = ?, trust_state = ?, comparison_json = ?, updated_at = ?
                                        WHERE job_id = ?""",
-                                    (job_state, maj_trust, json.dumps(cmp_meta, sort_keys=True), now, job_id),
+                                    (job_state, trust_state, json.dumps(cmp_meta, sort_keys=True), now, job_id),
                                 )
                             else:
-                                # 3-way disagreement -> leave disputed for human review, no auto-suspension
+                                # No two owners agree -> leave disputed for human review, no auto-suspension
                                 job_state = 'disputed'
                                 trust_state = 'disputed'
                                 for dr in defs:

@@ -424,6 +424,32 @@ ok('a result of another signed task is refused', code == 400 and r['error'] == '
 code, r = call(b.handle_post_result, result(w1, lease, jid, P, 'partial', total=3, passed=3, truncated_count=1))
 ok('a result that says what it left out is taken', code == 200, r)
 
+# ---------------------------------------------------------------- who breaks a tie
+for whose, third, says in (('the same owner', 'bobby', 'fail'), ('a third owner', 'carla', 'pass')):
+    b = board('tie-' + third, audit_rate=1.0)
+    approve(b, asker_pub, 'annika', 'annika', 'ask')
+    for k, pub, n, who in ((w1, w1_pub, 'honest', 'annika'), (w2, w2_pub, 'liar', 'bobby'), (w3, w3_pub, 'late', third)):
+        join(b, k, pub, n)
+        approve(b, pub, n, who, 'run')
+    for _ in range(2):
+        jid = call(b.handle_post_job, job(asker))[1]['job_id']
+        clock[0] += 700              # every owner had its time
+        call(b.handle_post_result, result(w1, claim(b, w1, jid), jid, P))
+        call(b.handle_post_result, result(w2, claim(b, w2, jid), jid, dict(P, t1='fail'), 'fail'))
+        clock[0] += 700
+        call(b.handle_post_result, result(w3, claim(b, w3, jid), jid, dict(P, t1=says), says))
+    st = b.get_local_status()
+    who = {m['name']: (m['state'], m['warn_count']) for m in st['machines']}
+    trust = [(j['trust_state'], sorted(x['trust_state'] for x in j['results'])) for j in st['jobs']]
+    if whose == 'the same owner':
+        ok('two machines of one owner against one of another, two times: nobody is warned or suspended',
+           who == dict.fromkeys(('annika', 'honest', 'liar', 'late'), ('approved', 0)), who)
+        ok('... and both tasks wait for a person', trust == [('disputed', ['disputed'] * 3)] * 2 and len(st['disputes']) == 2, trust)
+    else:
+        ok('two machines of two owners against one, two times: who was alone is suspended',
+           who == dict.fromkeys(('annika', 'honest', 'late'), ('approved', 0)) | {'liar': ('suspended', 2)}, who)
+        ok('... and the tasks are verified', [t for t, _ in trust] == ['verified'] * 2, trust)
+
 # ---------------------------------------------------------------- what a result is worth to who decides by it
 b = board('worth', audit_rate=1.0, cross_owner_fallback_sec=0)
 approve(b, asker_pub, 'annika', 'annika', 'ask')
