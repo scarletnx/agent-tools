@@ -258,7 +258,7 @@ try:
     write('%s/official/downloads/%s/one.tar.gz' % (wd, pin), one.decode())
     _, job, s5, out = task(P1)
     ok('the configure finds a file that the commit pins, from the worker\'s folder', s5[-4]['pins'] == {'one': one.decode(), 'two': None}, (s5, out))
-    ok('and the worker tried to fetch the one that is not there', 'could not fetch two (https://example.invalid/two.tar.gz)' in out, out)
+    ok('and the worker asks no server for another that main does not name', 'could not fetch two (https://example.invalid/two.tar.gz): example.invalid is no server that' in out, out)
 
     # ---- links, answers that are none, held back results
     _, job, _, out = task(L1)

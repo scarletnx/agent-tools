@@ -51,6 +51,7 @@ CODE = ('lock.py', 'lock_join.py', 'swarm_proto.py', 'swarm_wall.py', 'swarm_dep
 DEFAULT_DISK_CAP_GB = 60.0
 DEFAULT_DISK_FLOOR_GB = 5.0
 DEFAULT_CCACHE_CAP_GB = 10.0
+DEFAULT_DOWNLOAD_CAP_GB = 4.0         # what one task may download for its configure
 DEFAULT_SEARCH_CACHE_CAP_GB = 8.0
 DEFAULT_CTIL_CACHE_CAP_GB = 8.0
 DEFAULT_RAM_RESERVE_GB = 8.0
@@ -84,7 +85,7 @@ GPU_NAME_RE = re.compile(r'(?:^|_)(?:gpu|vk|vulkan|sdl|window|audio|render)(?:_|
 
 CONFIG_KEYS = frozenset((
     'board_url', 'repo', 'git_url', 'worker_id', 'owner', 'work_dir', 'state_dir',
-    'allowed_signers', 'owner_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb',
+    'allowed_signers', 'owner_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb', 'download_cap_gb',
     'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
     'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
     'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
@@ -1732,7 +1733,7 @@ def enter_zone(work_dir, sha, cfg):
         raise DeferTask('the folder for the task: %s' % e)
 
 
-def deps_for(work_dir, state_dir, src_dir, sha, stop_event):
+def deps_for(work_dir, state_dir, src_dir, sha, why_stop, most_gb):
     """The files that the commit's configure downloads (swarm_deps.py), with the checkout's cpmfile.json pointing at them.
     None when the commit pins none."""
     sd = _load_deps()
@@ -1741,7 +1742,10 @@ def deps_for(work_dir, state_dir, src_dir, sha, stop_event):
     if r.returncode != 0:
         return None
     deps = sd.Deps(os.path.join(work_dir, 'official', 'downloads'), os.path.join(state_dir, 'deps-used.json'), _log,
-                   stop=lambda: stop_event[0])
+                   why_stop, int(most_gb * (1 << 30)))
+    main = _git(['--git-dir', repo_git, 'show', MAIN_REF + ':cpmfile.json'], work_dir=work_dir)
+    if main.returncode == 0:
+        deps.take_main(main.stdout)
     text = deps.take_pins(r.stdout)
     path = os.path.join(src_dir, 'cpmfile.json')
     with open(path, encoding='utf-8') as f:
@@ -1753,6 +1757,10 @@ def deps_for(work_dir, state_dir, src_dir, sha, stop_event):
     _git(['update-index', '--assume-unchanged', 'cpmfile.json'], cwd=src_dir, work_dir=work_dir)
     deps.fetch_known()
     return deps
+
+
+def deps_failed(deps):
+    return ['download: %s: %s' % (deps.pins[d][0] if d in deps.pins else d, why) for d, why in deps.failed.items()] if deps else []
 
 
 def read_results(wall, junit_dir, env):
@@ -1836,7 +1844,9 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
 
     enter_zone(work_dir, job['sha'], cfg)
     try:
-        deps = deps_for(work_dir, state_dir, src_dir, job['sha'], stop_event)
+        deps = deps_for(work_dir, state_dir, src_dir, job['sha'],
+                        lambda: 'the worker stops' if stop_event[0] else 'the time of the task is over' if time.monotonic() > deadline else '',
+                        float(cfg.get('download_cap_gb', DEFAULT_DOWNLOAD_CAP_GB)))
     except (ValueError, RecursionError) as e:
         _log('job #%d: its cpmfile.json: %s' % (job_id, e))
         return None, {}, {}, [], 'bad_cpmfile_in_commit'
@@ -1849,6 +1859,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         if deps:
             with _load_deps().Watch(deps, cfg_log) as watch:
                 rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
+                deps.over = abort_why    # then no file is waited for
         else:
             rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
         peak_rss_kb = max(peak_rss_kb, rss)
@@ -1863,7 +1874,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if rc != 0:
         err = _first_error_line(cfg_log)
         return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
-                {}, {}, ['configure: ' + (err or 'exit %d' % rc)], '')
+                {}, {}, ['configure: ' + (err or 'exit %d' % rc)] + deps_failed(deps), '')
 
     ct_rc, ct_out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
     if ct_rc != 0:
@@ -2330,6 +2341,7 @@ def load_config(args):
         'disk_cap_gb': DEFAULT_DISK_CAP_GB,
         'disk_floor_gb': DEFAULT_DISK_FLOOR_GB,
         'ccache_cap_gb': DEFAULT_CCACHE_CAP_GB,
+        'download_cap_gb': DEFAULT_DOWNLOAD_CAP_GB,
         'search_cache_cap_gb': DEFAULT_SEARCH_CACHE_CAP_GB,
         'ctil_cache_cap_gb': DEFAULT_CTIL_CACHE_CAP_GB,
         'ram_reserve_gb': None,
