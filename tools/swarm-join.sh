@@ -374,6 +374,8 @@ start() {
     [ "$(running)" = "$pid" ] || die "it did not start:
 $(as_worker "tail -5 $DIR/home/worker.log")"
     say "The worker runs (process $pid). Its log: $DIR/home/worker.log"
+    say "What it cannot hide: a task's commit sees this machine's processor and memory, and the servers that xspe's main
+downloads from see its address, so who pushes a commit and has files there can learn it."
 }
 
 stop() {

@@ -258,7 +258,7 @@ chown 0 /dev/dri/renderD128; : > $D/home/state/stop   # as after a reboot before
 out=$(sh $J --stop 2>&1)
 check "--stop with no worker" 'has "No worker runs" "$out" && ! at_work'
 out=$(sh $J --start 2>&1); rc=$?; pid=$(cat $D/home/state/worker.pid)
-check "--start, as the user and not as root" '[ $rc = 0 ] && has "The worker runs" "$out" && [ "$(stat -c %U /proc/$pid)" = xspejoin ]'
+check "--start, as the user and not as root" '[ $rc = 0 ] && has "The worker runs" "$out" && has "see its address" "$out" && [ "$(stat -c %U /proc/$pid)" = xspejoin ]'
 cg=/sys/fs/cgroup/xspe-swarm; ram=$(awk '/^MemTotal/ {print $2 * 1024}' /proc/meminfo)
 check "the worker is in its cgroup, and that of the tasks has limits that only root changes" '[ "$(cat $cg/worker/cgroup.procs)" = 0 ] &&
     [ "$(cat $cg/task/memory.max)" -lt "$ram" ] && [ "$(cat $cg/task/memory.max)" -ge $((ram / 2 - 4096)) ] && [ "$(own $cg/task/memory.max) $(own $cg/task/cgroup.procs)" = "root 644 xspejoin 644" ] && [ -s $cg/task/pids.max ]'
