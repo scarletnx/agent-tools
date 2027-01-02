@@ -6,14 +6,14 @@
 # whether another one checks its task, and no machine alone ends one; a machine's processor is the one that was approved; one
 # machine's failure is never "verified"; a result is of the task that was signed and its sums add up; and the public answers
 # hold no owner, no processor and no time finer than the hour. What the machines signed is there for who asks, and
-# `lock.py join --check-results` takes nothing else for true.
+# `lock.py join --check-results` takes nothing else for true. Who only holds a connection keeps nobody out.
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 python3 - "$TOOLS" "$T" <<'PY'
-import json, os, subprocess, sys, threading, time
+import json, os, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 tools, tmp = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -515,6 +515,76 @@ ok('who approves a machine has it noted in the list', p.returncode == 0 and sort
 httpd.shutdown()
 httpd.server_close()
 clock[0] = was
+
+# ---------------------------------------------------------------- connections that only hold a place, and a long history
+b, _, _ = both('crowd', P, P)
+httpd = sb.SwarmHTTPServer(('127.0.0.1', 0), b, max_workers=4)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+url = 'http://127.0.0.1:%d' % httpd.server_port
+
+
+def get(path='/api/v1/health'):
+    try:
+        with urllib.request.urlopen(url + path, timeout=10) as r:
+            return r.status, json.load(r)
+    except urllib.error.HTTPError as e:
+        return e.code, {}
+
+
+def connect(say=b''):
+    s = socket.create_connection(('127.0.0.1', httpd.server_port))
+    s.sendall(say)
+    return s
+
+
+POST = b'POST /api/v1/jobs HTTP/1.1\r\nContent-Length: 500\r\n\r\nhalf'
+for name, say in (('say nothing', b''), ('say half of a head', b'GET /api/v1/st'), ('say half of a message', POST)):
+    held = [connect(say) for _ in range(12)]
+    time.sleep(0.3)
+    t = time.monotonic()
+    code, _ = get()
+    ok('many that %s keep nobody out' % name, code == 200 and time.monotonic() - t < 3, (code, time.monotonic() - t))
+    for s in held:
+        s.close()
+real_status, gate = b.handle_get_status, threading.Event()
+b.handle_get_status = lambda sha='': (200, 'x' * (30 << 20))
+held = [connect(b'GET /api/v1/status?sha=%s HTTP/1.1\r\n\r\n' % (b'a' * 40)) for _ in range(4)]
+time.sleep(1)
+ok('... nor do many that do not take their answer', get()[0] == 200)
+for s in held:
+    s.close()
+time.sleep(0.5)
+b.handle_get_status = lambda sha='': gate.wait(20) and (200, {})
+held = [connect(b'GET /api/v1/status?sha=%s HTTP/1.1\r\n\r\n' % (b'a' * 40)) for _ in range(4)]
+time.sleep(0.5)
+ok('what the board is at work on is not hung up on: the next is told to come again', get()[0] == 503)
+gate.set()
+ok('... and the others have their answers', all(s.recv(99).startswith(b'HTTP/1.1 200') for s in held))
+b.handle_get_status = real_status
+cols = [r[1] for r in b.conn.execute('PRAGMA table_info(results)') if r[1] != 'result_id']
+b.conn.execute("UPDATE results SET tests_json = ?", (json.dumps({'t%d' % i: ['pass', 1.0] for i in range(200)}),))
+jcols = [r[1] for r in b.conn.execute('PRAGMA table_info(jobs)') if r[1] != 'job_id']
+pick = lambda cols, other: ', '.join(other.get(c, c) for c in cols)
+b.conn.execute('WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 3000) INSERT INTO jobs (%s) SELECT %s FROM jobs, n' % (
+    ', '.join(jcols), pick(jcols, {'msg_id': "msg_id || i", 'state': "'done'"})))
+b.conn.execute('INSERT INTO results (%s) SELECT %s FROM results, (SELECT job_id AS jid FROM jobs WHERE job_id > 1)' % (
+    ', '.join(cols), pick(cols, {'job_id': 'jid', 'lease_id': 'lease_id || jid'})))
+b.conn.commit()
+t = time.monotonic()
+st = b.handle_get_status()[1]
+took = time.monotonic() - t
+ok('the status reads the results of the tasks that it shows, and not of all 3000', took < 0.5 and len(st['jobs']) == 200 and all(len(j['results']) == 2 for j in st['jobs']), took)
+asked = []
+b.handle_get_status = lambda sha='': asked.append(1) or real_status(sha)
+for _ in range(5):
+    get('/api/v1/status')
+ok('who asks again at once has the same answer', len(asked) == 1, asked)
+clock[0] = int(time.time())
+urllib.request.urlopen(urllib.request.Request(url + '/api/v1/ping', data=ping(w1).encode())).read()
+get('/api/v1/status')
+ok('... until a message was taken', len(asked) == 2, asked)
+httpd.shutdown()
+httpd.server_close()
 
 # ---------------------------------------------------------------- what everybody may read
 b, _, _ = both('public', P, P)

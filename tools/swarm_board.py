@@ -63,6 +63,7 @@ BAD_SIG_WINDOW_SEC = 3600
 
 PENDING_JOIN_SEC = 72 * 3600    # a join that nobody approves is forgotten after this
 LEASE_MOST_SEC = 4 * 3600       # the longest that a machine may hold a task, however well it pings
+ANSWER_KEPT_SEC = 5             # a public answer is given again for so long, if no message was taken since
 PUBLIC_TIME_SEC = 3600          # the finest time that the public answers give
 
 BAD_TEST = frozenset(('fail', 'timeout'))
@@ -558,6 +559,7 @@ class SwarmBoard:
     ):
         sp = _load_proto()
         self.sp = sp
+        self.taken = 0               # messages that changed something
         self.db_path = os.path.abspath(db_path)
         self.owners_signers = os.path.realpath(owners_signers) if owners_signers else ''
         self.audit_rate = max(0.0, min(1.0, float(audit_rate)))
@@ -2206,14 +2208,49 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
             else min(MAX_HTTP_BODY_BYTES, int(max_body_bytes))
         )
         self._conn_sem = threading.BoundedSemaphore(self.max_workers)
+        self._on_line = {}           # connection: when it came, of those whose request or answer is on its way
+        self._line_lock = threading.Lock()
+        self._answers, self._answers_lock = {}, threading.Lock()
         self._executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=self.max_workers, thread_name_prefix='swarm-http',
         )
         super().__init__(server_address, SwarmRequestHandler)
 
+    def on_line(self, request, came):
+        """REQUEST waits for its client, since CAME; None: it does not, the board is at work on it"""
+        with self._line_lock:
+            if came is None:
+                self._on_line.pop(request, None)
+            else:
+                self._on_line[request] = came
+
+    def _hang_up_oldest(self):
+        """End the connection that has waited longest for its client. Whether there was one"""
+        with self._line_lock:
+            if not self._on_line:
+                return False
+            request = min(self._on_line, key=self._on_line.get)
+            del self._on_line[request]
+            try:
+                request.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+        return True
+
+    def kept(self, what, answer):
+        """ANSWER(), or what it gave less than ANSWER_KEPT_SEC ago when no message was taken since"""
+        with self._answers_lock:
+            at, taken, got = self._answers.get(what, (0.0, -1, None))
+            if taken != self.board.taken or time.monotonic() - at > ANSWER_KEPT_SEC:
+                taken = self.board.taken
+                got = answer()
+                self._answers[what] = time.monotonic(), taken, got
+            return got
+
     def process_request(self, request, client_address):
-        """Bound concurrent handler threads; immediately reject excess connections with HTTP 503."""
-        if not self._conn_sem.acquire(blocking=False):
+        """Bound the handler threads. When all are taken, whoever keeps one waiting longest loses it: a client that is there
+        sends its request and takes its answer at once. With none of those: HTTP 503."""
+        if not (self._conn_sem.acquire(blocking=False) or self._conn_sem.acquire(timeout=1 if self._hang_up_oldest() else 0.05)):
             try:
                 request.settimeout(2.0)
                 body = b'{"detail":"too many concurrent requests","error":"server_busy"}\n'
@@ -2235,10 +2272,13 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
                 self.shutdown_request(request)
             return
 
+        self.on_line(request, time.monotonic())
+
         def _worker():
             try:
                 self.process_request_thread(request, client_address)
             finally:
+                self.on_line(request, None)
                 self._conn_sem.release()
 
         try:
@@ -2257,10 +2297,14 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
                 pass
 
 
+GONE = (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError)
+
+
 class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
     protocol_version = 'HTTP/1.1'
 
     def setup(self):
+        self.came = time.monotonic()
         if self.request is not None:
             self.request.settimeout(self.server.socket_timeout)
         super().setup()
@@ -2268,7 +2312,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
     def handle(self):
         try:
             super().handle()
-        except (socket.timeout, TimeoutError, BrokenPipeError, ConnectionResetError):
+        except GONE:
             pass
 
     def log_message(self, fmt, *args):
@@ -2304,6 +2348,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _send_json(self, status, payload):
         body = (json.dumps(payload, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')
+        self.server.on_line(self.request, self.came)
         self.send_response(int(status))
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(body)))
@@ -2339,12 +2384,14 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
             raise BoardError(408, 'request_timeout', 'timed out reading request body')
         if len(data) != cl:
             raise BoardError(400, 'truncated_body', 'incomplete request body')
+        self.server.on_line(self.request, None)
         try:
             return data.decode('utf-8')
         except UnicodeDecodeError:
             raise BoardError(400, 'invalid_utf8', 'request body must be valid UTF-8')
 
     def do_GET(self):
+        self.server.on_line(self.request, None)
         self._client_ip()
         parsed_url = urllib.parse.urlsplit(self.path)
         path = parsed_url.path
@@ -2355,11 +2402,12 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 code, resp = board.handle_health()
             elif path == '/api/v1/jobs':
                 status_filter = (qs.get('status') or ['open'])[0]
-                code, resp = board.handle_get_jobs(status_filter=status_filter)
+                code, resp = self.server.kept('jobs', board.handle_get_jobs) if status_filter == 'open' else board.handle_get_jobs(status_filter=status_filter)
             elif path == '/api/v1/weights':
                 code, resp = board.handle_get_weights()
             elif path == '/api/v1/status':
-                code, resp = board.handle_get_status((qs.get('sha') or [''])[0])
+                sha = (qs.get('sha') or [''])[0]
+                code, resp = board.handle_get_status(sha) if sha else self.server.kept('status', board.handle_get_status)
             elif path == '/api/v1/revoked':
                 code, resp = board.handle_get_revoked()
             else:
@@ -2367,6 +2415,8 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
             self._send_json(code, resp)
         except BoardError as be:
             self._send_json(be.status, be.to_dict())
+        except GONE:
+            raise                    # the client: handle() ends it
         except Exception as exc:
             _log('internal GET error on %s: %s' % (path, type(exc).__name__))
             self._send_json(500, {'error': 'internal_error', 'detail': 'internal server error'})
@@ -2399,9 +2449,12 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 code, resp = board.handle_post_result(raw_text, client_ip)
             else:
                 raise BoardError(404, 'not_found', 'unknown endpoint')
+            board.taken += 1
             self._send_json(code, resp)
         except BoardError as be:
             self._send_json(be.status, be.to_dict())
+        except GONE:
+            raise                    # the client: handle() ends it
         except Exception as exc:
             _log('internal POST error on %s: %s' % (path, type(exc).__name__))
             self._send_json(500, {'error': 'internal_error', 'detail': 'internal server error'})
