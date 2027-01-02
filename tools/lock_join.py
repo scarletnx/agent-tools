@@ -1638,7 +1638,7 @@ def map_abort_status(abort_why):
         return 'timeout'
     if abort_why == 'aborted_low_ram':
         return 'aborted_low_ram'
-    # 'aborted_disk' too: the board has no word of its own for it
+    # 'aborted_disk' too: the board has no word of its own for it, and reads it in the result's first line
     return 'runner_failed'
 
 
@@ -1868,7 +1868,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [], ''
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [abort_why], ''
     if rc != 0:
         err = _first_error_line(cfg_log)
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
@@ -1984,7 +1984,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [], ''
+        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [abort_why], ''
 
     got = read_results(wall, junit_dir, job_env)
 

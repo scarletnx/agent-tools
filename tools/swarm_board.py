@@ -2058,13 +2058,13 @@ class SwarmBoard:
                     'truncated_count': int(rr['truncated_count']),
                     'elapsed_s': float(rr['elapsed_s']),
                     'log_sha256': rr['log_sha256'],
-                    'isa': json.loads(rr['isa_json'] or '[]'),
                     'tests': json.loads(rr['tests_json'] or '{}'),
                     'fails': json.loads(rr['fails_json'] or '[]'),
                     'trust_state': rr['trust_state'],
                 }
                 if local_operator:
-                    res_obj.update(peak_rss_mb=int(rr['peak_rss_mb']), worker_owner=rr['worker_owner'], cpu=rr['cpu'])
+                    res_obj.update(peak_rss_mb=int(rr['peak_rss_mb']), worker_owner=rr['worker_owner'], cpu=rr['cpu'],
+                                   isa=json.loads(rr['isa_json'] or '[]'))
                 results_by_job.setdefault(int(rr['job_id']), []).append(res_obj)
 
         jobs_out = []
@@ -2129,8 +2129,8 @@ class SwarmBoard:
 
     def handle_get_status(self):
         """Public status endpoint: per-worker exposes ONLY name, state, speed, and busy, of the machines that the operator
-        approved (not of who only asks, waits, or was revoked). Strips owners, processors, quiet_utc, load, RAM, disk, schedule, and host telemetry, and gives no
-        time finer than the hour."""
+        approved (not of who only asks, waits, or was revoked). Strips owners, processors and what they can do, quiet_utc, load,
+        RAM, disk, schedule, and host telemetry, and gives no time finer than the hour."""
         now = self.now()
         with self._lock:
             self._begin_immediate()

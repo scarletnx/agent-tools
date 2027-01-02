@@ -244,7 +244,7 @@ for what, got in (('status', b.handle_get_status()[1]), ('jobs', None)):
     walk(got)
     text = json.dumps(got)
     ok('public %s: no owner, no processor' % what,
-       not [k for k in keys if k.endswith('_owner') or k in ('owner', 'cpu', 'requester_principal')]
+       not [k for k in keys if k.endswith('_owner') or k in ('owner', 'cpu', 'isa', 'requester_principal')]
        and not [w for w in ('Ryzen', 'annika', 'bobby') if w in text], sorted(keys))
     ok('public %s: no time finer than the hour' % what, all(v % 3600 == 0 for _, v in times), times)
 ok('the operator still sees them', 'Ryzen' in json.dumps(b.get_local_status()))
