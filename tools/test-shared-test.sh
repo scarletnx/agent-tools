@@ -711,6 +711,18 @@ check "--accept from a folder in no git tree is refused" '[ $rc = 2 ] && has "is
 sed 's/"slots": 2/"slots": 0/' "$T/hosts2.json" > "$T/hosts0.json"
 out=$(python3 -I $TOOLS/shared-test.py HEAD good1 --hosts-file "$T/hosts0.json" 2>&1) rc=$?
 check "a slot count below 1 is refused, named" '[ $rc = 2 ] && has "\"slots\" 0 is no whole number of 1 or more" "$out"'
+asked() { sed "s/\"ssh\": \"far\",/& \"asked\": $1,/" "$T/hosts2.json" > "$T/hostsq.json"; }
+Q="python3 -I $TOOLS/shared-test.py HEAD good1 --dry-run --hosts-file $T/hostsq.json"
+asked true; out=$($Q 2>&1) rc=$?; took() { grep -qE "^ *[0-9:]* *(shared-test: )?far: " <<<"$1"; }
+check "a host that is \"asked\" is left out of a run without --hosts, whose first line says which and why" '[ $rc = 0 ] && has "left out: far, which $T/hostsq.json has as \"asked\": only a run that names it in --hosts goes there" "$(head -n 1 <<<"$out")" && ! took "$out"'
+out=$($Q --hosts ws,far 2>&1) rc=$?
+check "... and takes part in one that names it, with no such line" '[ $rc = 0 ] && ! has "left out:" "$out" && took "$out"'
+asked false; out=$($Q 2>&1) rc=$?
+check "... and with \"asked\": false in every run" '[ $rc = 0 ] && ! has "left out:" "$out" && took "$out"'
+asked '"yes"'; out=$($Q 2>&1) rc=$?
+check "an \"asked\" that is neither true nor false is refused, named" '[ $rc = 2 ] && has "\"asked\" of far is '"'yes'"', not true or false" "$out"'
+echo "{\"archive\": \"$T/archive\", \"hosts\": {\"ws\": {\"repo\": \"$R\", \"asked\": true}}}" > "$T/hostsq.json"; out=$($Q 2>&1) rc=$?
+check "every host \"asked\" and none named: refused" '[ $rc = 2 ] && has "has every host as \"asked\": name one in --hosts" "$out"'
 
 # ---- a checkout that a stopped run left between two commits (hosts1: one slot; far's tree is $T/area/far2-src)
 A=$(git -C "$R" rev-parse HEAD); S5=$T/area/far2-src
