@@ -185,6 +185,11 @@ elif a[:2] == ['api', 'graphql']:
                  'checkRuns': {'nodes': [{'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}]}}
         print(json.dumps({'data': {al: {'checkSuite': suite} for al in aliases}}))
     elif os.path.exists(F + '/hang'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'QUEUED', 'conclusion': None, 'checkRuns': {'nodes': []}}}}}))
+    elif os.path.exists(F + '/half'):  # two machines: one done at the first look, the other once "done" stands in the file
+        both = open(F + '/half').read().strip() == 'done'
+        print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
+            {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'},
+            {'name': 'tree (0)', 'status': 'COMPLETED' if both else 'IN_PROGRESS', 'conclusion': 'SUCCESS' if both else None}]}}}}}))
     elif os.path.exists(F + '/busy'): print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'IN_PROGRESS', 'conclusion': None, 'checkRuns': {'nodes': [
         {'name': 'part (0)', 'status': 'COMPLETED', 'conclusion': 'SUCCESS'}, {'name': 'results', 'status': 'QUEUED', 'conclusion': None}]}}}}}))
     else: print(json.dumps({'data': {'resource': {'checkSuite': {'status': 'COMPLETED', 'conclusion': 'FAILURE' if os.path.exists(F + '/dies') else 'SUCCESS',
@@ -365,4 +370,24 @@ check "poll_interval backoff (30->45->60s) and batched multi-slot GraphQL (1 cal
 : > "$T/gh.log"; rm -f "$T/state/github-tests/public.json"
 out=$($ST HEAD good --hosts gh 2>&1); rc=$?
 check "shared-test: skips redundant prepare() for github host (no double list+prepare)" '[ $rc = 0 ] && [ ! -e "$(ls -td "$T"/archive/*/*/ | head -1)logs/gh-prepare.log" ]'
+# two machines, one done: the register says 8 lanes, then 4 while the other works
+echo "pc 1 900" > "$T/cost"; sed -i "s#\"cost_data\": \[\]#\"cost_data\": [\"$T/cost\"]#" "$T/hosts.json"  # work for two
+touch "$T/half"; python3 -I - "$T" > "$T/held" <<'E' &
+import glob, json, sys, time
+T, seen = sys.argv[1], []
+for _ in range(1200):
+    for f in glob.glob(T + '/archive/.slot-*.json'):
+        with open(f) as s:
+            n = (json.load(s).get('hosts') or {}).get('gh', 0)
+        if n and seen[-1:] != [n]:
+            seen.append(n)
+    if seen[-1:] == [4]:
+        break
+    time.sleep(0.05)
+with open(T + '/half', 'w') as s:
+    s.write('done')
+print(*seen)
+E
+out=$(SHARED_TEST_POLL=0.2 $ST HEAD good pc --hosts gh 2>&1); rc=$?; wait; rm "$T/half"
+check "shared-test: the lanes of a machine that is done go back while the other still works" '[ $rc = 0 ] && [ "$(cat "$T/held")" = "8 4" ]'
 echo; [ $fails = 0 ] && echo "test-github-tests: all passed" || { echo "test-github-tests: $fails FAILED"; exit 1; }
