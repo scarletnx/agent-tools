@@ -22,6 +22,7 @@ import errno
 import fcntl
 import glob
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
@@ -1334,52 +1335,41 @@ def _first_error_line(log_path):
 
 # ---------------------------------------------------------------- Board HTTP client & randomized lease pinger
 
-def _read_bounded_response(resp, most=MAX_HTTP_RESPONSE_BYTES):
-    raw = resp.read(most + 1)
-    if len(raw) > most:
-        raise ValueError('response_too_large')
-    return json.loads(raw.decode('utf-8'))
+def _board_call(board_url, path, body=None, most=MAX_HTTP_RESPONSE_BYTES):
+    """(HTTP code, the answer). The answer is a table whatever the board sends; 0 when there is none, with why in 'error'"""
+    validate_board_url(board_url)
+    headers = {'User-Agent': 'xspe-lock-join/1'}
+    if body is not None:
+        headers['Content-Type'] = 'text/plain; charset=utf-8'
+    req = urllib.request.Request(board_url.rstrip('/') + path, data=body, headers=headers)
+    try:
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                code, raw = resp.status, resp.read(most + 1)
+        except urllib.error.HTTPError as e:
+            code, raw = e.code, e.read(most + 1)
+        if len(raw) > most:
+            return 0, {'error': 'response_too_large'}
+        try:
+            got = json.loads(raw.decode('utf-8', errors='replace'))
+        except (ValueError, RecursionError):
+            got = None
+        if not isinstance(got, dict):
+            got = {'error': 'http_%d' % code}
+            code = 0 if code == 200 else code
+        if 'error' in got:
+            got['error'] = ascii(got['error']).strip("'")[:200]
+        return code, got
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
 
 
 def board_get_json(board_url, path, most=MAX_HTTP_RESPONSE_BYTES):
-    validate_board_url(board_url)
-    url = board_url.rstrip('/') + path
-    req = urllib.request.Request(url, headers={'User-Agent': 'xspe-lock-join/1'}, method='GET')
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, _read_bounded_response(resp, most)
-    except urllib.error.HTTPError as e:
-        try:
-            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
-            body = json.loads(raw.decode('utf-8', errors='replace'))
-        except ValueError:
-            body = {'error': 'http_%d' % e.code}
-        return e.code, body
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
+    return _board_call(board_url, path, most=most)
 
 
 def board_post_signed(board_url, path, signed_text):
-    validate_board_url(board_url)
-    url = board_url.rstrip('/') + path
-    req = urllib.request.Request(
-        url,
-        data=signed_text.encode('utf-8'),
-        headers={'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 'xspe-lock-join/1'},
-        method='POST',
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, _read_bounded_response(resp)
-    except urllib.error.HTTPError as e:
-        try:
-            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
-            body = json.loads(raw.decode('utf-8', errors='replace'))
-        except ValueError:
-            body = {'error': 'http_%d' % e.code}
-        return e.code, body
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
+    return _board_call(board_url, path, signed_text.encode('utf-8'))
 
 
 class RevokedKeys:
@@ -1415,10 +1405,10 @@ class RevokedKeys:
     def refresh(self):
         """Ask the board. False when no task may be taken: who knows what is revoked now?"""
         code, data = board_get_json(self.board_url, '/api/v1/revoked')
-        raw = data.get('raw_signed') if code == 200 and isinstance(data, dict) else None
+        raw = data.get('raw_signed') if code == 200 else None
         if not isinstance(raw, str):
             self._say('no task is taken: the board does not say which keys are revoked (HTTP %d %s)' % (
-                code, data.get('error', '') if isinstance(data, dict) else ''))
+                code, data.get('error', '')))
             return False
         if not raw and self.ts:
             self._say('the board shows no list of revoked keys any more: the one from before counts')
@@ -2695,10 +2685,10 @@ def run_worker(args):
             if code == 200 and isinstance(data.get('jobs'), list) and data['jobs'] and revoked.refresh():
                 wcode, weights_data = board_get_json(cfg['board_url'], '/api/v1/weights')
                 my_speed = 1.0
-                if wcode == 200 and isinstance(weights_data, dict):
+                if wcode == 200:
                     try:
                         my_speed = float((weights_data.get('speeds') or {}).get(cfg['worker_id'], 1.0) or 1.0)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, AttributeError):
                         my_speed = 1.0
 
                 not_now = {j: v for j, v in not_now.items() if any(isinstance(i, dict) and i.get('job_id') == j for i in data['jobs'])}
@@ -2710,7 +2700,7 @@ def run_worker(args):
                     try:
                         job_id = int(item.get('job_id', 0))
                         est_weight = float(item.get('est_weight_s', 30.0))
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         _log('skipping job with malformed numeric field from board: %r' % (item.get('job_id'),))
                         continue
                     if job_id <= 0 or est_weight < 0:
@@ -2796,7 +2786,10 @@ def run_worker(args):
                         _log('refusing job #%d: board swapped raw_signed payload on claim' % job_id)
                         continue
 
-                    lease_id = cresp['lease_id']
+                    lease_id = cresp.get('lease_id')
+                    if not isinstance(lease_id, str) or not sp.LEASE_ID_RE.match(lease_id):
+                        _log('the board gives job #%d without a lease' % job_id)
+                        continue
                     claimed_at = time.monotonic()
                     ping_min_s, ping_max_s = (1, 2) if _is_test_mode() else ping_range(cresp)
 

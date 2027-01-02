@@ -2599,7 +2599,13 @@ def main(argv=None):
         sys.stderr.write('swarm_board.py: %s\n' % exc)
         return 2
 
-    actual_host, actual_port = server.server_address[:2]
+    actual_host, actual_port = server.socket.getsockname()[:2]
+    if not (args.allow_non_loopback or ipaddress.ip_address(actual_host).is_loopback):
+        # A FreeBSD jail without a network of its own: the kernel puts the jail's address in its place
+        sys.stderr.write('swarm_board.py: asked for %s and got %s, which others reach without the proxy: give the jail a loopback '
+                         'address of its own (vnet, or ip4.addr with 127.0.0.2 on lo0)\n' % (bind_host, actual_host))
+        server.server_close()
+        return 2
     if args.port_file:
         with open(args.port_file, 'w', encoding='utf-8') as pf:
             pf.write('%d\n' % actual_port)

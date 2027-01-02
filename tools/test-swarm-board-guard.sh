@@ -191,8 +191,8 @@ if hasattr(b2, 'narrow_door'):
     ok('of a key in whose name an address sends bad ones, it sends one at a time, and other addresses as ever', codes == [503, 201], codes)
 
 
-def start(*a):
-    p = subprocess.Popen([sys.executable, tools + '/swarm_board.py', '--db', tmp + '/start.db', '--owners-signers', owners, '--allow-writable-for-test',
+def start(*a, by=()):
+    p = subprocess.Popen([sys.executable, *(by or [tools + '/swarm_board.py']), '--db', tmp + '/start.db', '--owners-signers', owners, '--allow-writable-for-test',
                           '--port', '0', *a], stderr=subprocess.PIPE, text=True)
     line = p.stderr.readline()
     if 'listening' in line:
@@ -205,6 +205,18 @@ ok('a board that is not told whether a proxy is before it does not start, and sa
 ok('... nor one that is told both', start('--no-proxy', '--trust-proxy-header', 'X-Real-IP')[0] == 2)
 for a in (['--no-proxy'], ['--trust-proxy-header', 'X-Real-IP']):
     ok('it starts with ' + a[0], 'listening' in start(*a)[1])
+JAILED = '''import socket, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, %r)
+import swarm_board as sb
+class S(socket.socket):
+    def getsockname(self):           # as in a FreeBSD jail that has an address and no network of its own
+        return ('192.0.2.7',) + super().getsockname()[1:]
+sb.socket.socket = S
+sys.exit(sb.main(sys.argv[1:]))''' % tools
+code, said = start('--no-proxy', by=('-c', JAILED))
+ok('where 127.0.0.1 turns out to be an address that others reach, it does not start', code == 2 and 'got 192.0.2.7' in said, said)
+ok('... unless that is wanted', 'listening' in start('--no-proxy', '--allow-non-loopback', by=('-c', JAILED))[1])
 
 # ---------------------------------------------------------------- two lines of one name
 two = os.path.join(tmp, 'two')

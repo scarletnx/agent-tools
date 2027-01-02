@@ -90,7 +90,7 @@ chmod +x "$T/bin/cmake" "$T/bin/ctest" "$T/bin/ninja"
 for f in git ssh-keygen python3 du ps uname env sh cat chmod rm cp; do ln -s "$(command -v $f)" "$T/few/$f"; done
 
 cat > "$T/run.py" <<'PY'
-import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.error, urllib.request
+import hashlib, http.server, json, os, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.request
 tools, T = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -293,6 +293,41 @@ try:
 
     out = stay(key, 6)
     ok('a worker asks for it once, and not at each look', out.count('claim job #%d declined (409: not_available)' % n) == 1, out)
+
+    # ---- a board that answers nonsense
+    signed = sp.build_signed_job(M1, 'ps1', 'hle', 'names', 't-one', T + '/keys/asker')[0]
+    good = {'jobs': {'jobs': [{'job_id': 7, 'est_weight_s': 1.0, 'raw_signed': signed}]}, 'revoked': {'raw_signed': ''}, 'weights': {}, 'ping': {}}
+    says = {}
+
+    class Odd(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            name = self.path.split('?')[0].rsplit('/', 1)[1]
+            code, body = (200, json.dumps(good[name]).encode()) if name in says['but'] else says['this']
+            if code:
+                self.send_response(code)
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+            self.wfile.write(body)
+        do_POST = do_GET
+
+        def log_message(self, *a):
+            pass
+
+    odd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Odd)
+    threading.Thread(target=odd.serve_forever, daemon=True).start()
+    real_url, url = url, 'http://127.0.0.1:%d' % odd.server_port
+    for what, this in (('a list', (200, b'[]')), ('a number', (200, b'7')), ('null', (200, b'null')), ('a list in a list, without end', (200, b'[' * 200000)),
+                       ('an empty table', (200, b'{}')), ('a lease that is none', (200, b'{"lease_id": ["x"]}')), ('a lease with a path', (200, b'{"lease_id": "../../../x"}')),
+                       ('tasks that are none', (200, b'{"jobs": [7, {"job_id": Infinity}, {"job_id": 1, "est_weight_s": []}, {"job_id": 2, "raw_signed": 5}], "speeds": [1]}')),
+                       ('nothing', (200, b'')), ('an error that is a list', (500, b'[1]')), ('an error that is a table', (403, b'{"error": {"a": "\\u001b[2J"}}')), ('no HTTP', (0, b'hello\r\n\r\n'))):
+        for but in ((), ('jobs', 'revoked', 'weights', 'ping')) + (('jobs', 'revoked', 'ping'),) * (what == 'tasks that are none'):
+            says.update(this=this, but=but)
+            rc, out = work()
+            ok('a board that answers %s%s: the worker goes on' % (what, ' to a claim' if 'weights' in but else ' to a claim and to who is how fast' if but else ''),
+               rc == 0 and 'Traceback' not in out and '\x1b' not in out and ('claim job #7' in out or 'job #7 without a lease' in out or not but), (rc, out[-900:]))
+    odd.shutdown()
+    url = real_url
 
     out = stay(T + '/keys/nobody', 4)
     ok('a worker whose key the board does not take says so', out.count('does not take its pings (403: untrusted_signer)') == 1, out)
