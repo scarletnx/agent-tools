@@ -105,8 +105,8 @@ def ping(k, lease='none', job=0):
     return sp.build_signed_ping(lease, job, 0.0, 0.1, 8.0, 50.0, 30, k, now=clock[0])[0]
 
 
-def job(k, tests='x'):
-    return sp.build_signed_job('a' * 40, 'ps3', 'hle', 'names', tests, k, now=clock[0])[0]
+def job(k, tests='x', sha='a' * 40):
+    return sp.build_signed_job(sha, 'ps3', 'hle', 'names', tests, k, now=clock[0])[0]
 
 
 def result(k, lease, jid, tests, status='pass', **over):
@@ -510,6 +510,21 @@ lying('another task by the same number', 'a result of another task', 'UPDATE job
 b.conn.execute('UPDATE jobs SET raw_signed = ?', (job_was,))
 b.conn.commit()
 ok('(and with its own words again it counts)', check()[0] == 0)
+# this board gives the second answer to another machine of the same owner at once (others: after 10 minutes)
+approve(b, w1_pub, 'one', 'annika', 'ask,run')
+jid = call(b.handle_post_job, job(w1, sha='c' * 40))[1]['job_id']
+for k in (w1, w3):
+    assert call(b.handle_post_result, result(k, claim(b, k, jid), jid, P, sha='c' * 40))[0] == 200
+SAYS = 'only machines of one owner say this, and no other owner has confirmed it'
+j = b.handle_get_status('c' * 40)[1]['jobs'][0]
+ok('two machines of one owner agree: the task and both results say that nobody else confirmed it',
+   j['trust_state'] == 'verified_same_owner' and [x.get('note') for x in [j] + j['results']] == [SAYS] * 3, j)
+ok('... the operator reads it too', [x.get('note') for x in b.get_local_status()['jobs'] if x['job_id'] == jid] == [SAYS])
+ok('... and a task that two owners checked does not say so', 'note' not in json.dumps(b.handle_get_status('a' * 40)[1]))
+p = subprocess.run([sys.executable, '-B', tools + '/lock.py', 'join', '--status', '--board', url], capture_output=True, text=True)
+ok('... nor does join --status keep it to itself', p.stdout.count(SAYS) == 1, p.stdout + p.stderr)
+rc, out = check('c' * 40)
+ok('... and it never counts', rc == 1 and 'CHECKED' not in out and 'no machines of two owners (%s)' % SAYS in out, out)
 clock[0] += 1
 post_revoked([sp.pubkey_fingerprint(asker_pub), sp.pubkey_fingerprint(w2_pub)])
 rc, out = check()

@@ -2341,6 +2341,8 @@ def cmd_status(args):
             j.get('job_id', '?'), str(j.get('sha', ''))[:10],
             j.get('machine', '?'), j.get('mode', '?'), j.get('state', '?'), j.get('trust_state', '?'),
         ))
+        if j.get('trust_state') == 'verified_same_owner':
+            print('       ' + _load_proto().SAME_OWNER)
     for d in disputes[:10]:
         print('  DISPUTE job #%s (%s) results=%d' % (
             d.get('job_id', '?'), d.get('state', '?'), len(d.get('results') or ()),
@@ -2404,11 +2406,11 @@ def check_results(job, sha, workers, revoked):
             lines.append('%s, of %s: %s, %d of %d pass, %d fail, %d skipped, %d not run' % (
                 name, owner, p['status'], p['passed'], p['total'], p['failed'], p['skipped'], p['notrun'] + p['truncated_count']))
             tests = tuple(sorted((n, t[0]) for n, t in p['tests'].items()))
-            said.setdefault((p['status'], p['total'], p['passed'], p['failed'], p['skipped'], p['notrun'], p['truncated_count'], tests), set()).add(owner)
+            said.setdefault((p['status'], p['total'], p['passed'], p['failed'], p['skipped'], p['notrun'], p['truncated_count'], tests), {})[got['fp']] = owner
     if len(said) > 1:
         lines.append('they do not say the same')
-    elif not said or len(next(iter(said.values()))) < 2:
-        lines.append('no machines of two owners')
+    elif len(set(next(iter(said.values()), {}).values())) < 2:
+        lines.append('no machines of two owners' + (' (%s)' % sp.SAME_OWNER if said and len(next(iter(said.values()))) > 1 else ''))
     else:
         return next(iter(said))[0], what, lines
     return '', what, lines

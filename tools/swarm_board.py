@@ -1981,6 +1981,8 @@ class SwarmBoard:
                     'fails': json.loads(rr['fails_json'] or '[]'),
                     'trust_state': rr['trust_state'],
                 }
+                if rr['trust_state'] == 'verified_same_owner':
+                    res_obj['note'] = self.sp.SAME_OWNER
                 if sha:
                     res_obj['signed'] = rr['raw_signed']
                 if local_operator:
@@ -2018,6 +2020,8 @@ class SwarmBoard:
                 'comparison': {} if hide_results else comp,
                 'results': jresults,
             }
+            if jobj['trust_state'] == 'verified_same_owner':
+                jobj['note'] = self.sp.SAME_OWNER
             if sha:
                 jobj['signed'] = jr['raw_signed']
             if not hide_results:

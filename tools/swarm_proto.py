@@ -40,6 +40,7 @@ import time
 PROTO_VERSION = '2'
 HOW_TO_UPDATE = ('update agent-tools (git pull), and on a machine that takes tasks run as root, again: '
                  'bash tools/swarm-join.sh --name NAME --owner OWNER')
+SAME_OWNER = 'only machines of one owner say this, and no other owner has confirmed it'        # what verified_same_owner means
 MSG_TYPES = ('JOIN', 'ADMIN', 'REVOKED', 'JOB', 'CLAIM', 'PING', 'RESULT')
 NAMESPACES = {
     'JOIN': 'xspe-swarm-join',
