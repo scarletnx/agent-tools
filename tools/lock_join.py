@@ -91,11 +91,6 @@ CONFIG_KEYS = frozenset((
     'run_as', 'wall_ro',
 ))
 
-INTERESTING_X86_ISA = (
-    'sse4_2', 'avx', 'avx2', 'fma', 'bmi2',
-    'avx512f', 'avx512dq', 'avx512bw', 'avx512vl', 'avx512vbmi',
-)
-INTERESTING_ARM_ISA = ('neon', 'asimd', 'crc32', 'sha2', 'aes', 'dotprod', 'sve', 'sve2')
 PREFERRED_PROBE_TESTS = ('xcc_ir', 'reject_locknever', 'rec_rv64_idiom')
 
 GIT_SAFE_CONFIG = (
@@ -563,7 +558,7 @@ def probe_isa_extensions():
                 for line in f:
                     if line.startswith(('flags', 'Features')) and ':' in line:
                         tokens = set(line.split(':', 1)[1].lower().split())
-                        for ext in INTERESTING_X86_ISA + INTERESTING_ARM_ISA:
+                        for ext in sp.ISA_X86 + sp.ISA_ARM:
                             if ext in tokens:
                                 found.add(ext)
                         if 'asimd' in tokens:
@@ -596,7 +591,7 @@ def probe_isa_extensions():
                 norm = tok.strip().lower().replace('.', '_')
                 if norm == 'aesni':
                     norm = 'aes'
-                if norm in INTERESTING_X86_ISA or norm == 'aes':
+                if norm in sp.ISA_X86:
                     found.add(norm)
         if 'aarch64' in (platform.machine() or '').lower() or 'arm64' in (platform.machine() or '').lower():
             found.add('neon')
@@ -610,7 +605,7 @@ def probe_isa_extensions():
             )
             if r.returncode == 0:
                 tokens = set(t.lower().replace('.', '_') for t in r.stdout.split())
-                for ext in INTERESTING_X86_ISA:
+                for ext in sp.ISA_X86:
                     if ext in tokens:
                         found.add(ext)
         except (OSError, subprocess.SubprocessError):
@@ -1828,12 +1823,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if dry_run:
         _log('dry-run: verified job #%d %s (branch %s), machine=%s mode=%s lanes<=%d avail_ram=%.2fGB' % (
             job_id, job['sha'][:12], branch_ref, job['machine'], job['mode'], pre_lanes, ram['avail_gb']))
-        return {
-            'lease_id': lease_id or 'dryrun000', 'job_id': job_id, 'sha': job['sha'],
-            'status': 'pass', 'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': round(time.monotonic() - t0, 2), 'peak_rss_mb': 0,
-            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-        }, {}, {}, [], ''
+        return _mk_result(job, lease_id or 'dryrun000', job_id, 'pass', {}, t0, 0, ()), {}, {}, [], ''
 
     def run_step(argv, log_path):
         """One step of the task, inside: (exit code, peak KB, why it was stopped or '')"""
@@ -1869,37 +1859,29 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [abort_why], ''
+        return _mk_result(job, lease_id, job_id, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [abort_why], ''
     if rc != 0:
         err = _first_error_line(cfg_log)
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['configure: ' + (err or 'exit %d' % rc)], '')
 
     ct_rc, ct_out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
     if ct_rc != 0:
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: failed to list tests'], '')
     try:
         show_only = json.loads(ct_out)
     except ValueError:
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: invalid JSON'], '')
 
     props = st.props_of(show_only)
     notrun_reasons = {}
-    if job['tests_kind'] == 'regex':
-        rx = re.compile(job['tests'])
-        matched = [n for n in sorted(props) if rx.search(n)]
-    else:
-        matched = []
-        for n in job['tests']:
-            if n in props:
-                matched.append(n)
-            else:
-                notrun_reasons[n] = 'unregistered'
+    matched, missing = sp.pick_tests(job['tests_kind'], job['tests'], props)
+    notrun_reasons.update((n, 'unregistered') for n in missing)
 
     if not matched and not notrun_reasons:
-        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'runner_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['no_matching_tests'], '')
 
     units = st.group_units(props, matched, gate=('xspe_ctest_scope',)) if matched else []
@@ -1945,7 +1927,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         # No runnable tests -> NEVER false-green; report every excluded test with its reason and runner_failed
         nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
         trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
-        res = _mk_result(job, lease_id, job_id, profile, 'runner_failed',
+        res = _mk_result(job, lease_id, job_id, 'runner_failed',
                          {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log,),
                          truncated_count=trunc)
         return res, nr_map, notrun_reasons, ['all_requested_tests_excluded'], ''
@@ -1985,7 +1967,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [abort_why], ''
+        return _mk_result(job, lease_id, job_id, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [abort_why], ''
 
     got = read_results(wall, junit_dir, job_env)
 
@@ -1994,7 +1976,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
         trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
         errs = ['run-tests: ' + (_first_error_line(run_log) or ('no junit results (exit %d)' % rc))]
-        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed',
+        return (_mk_result(job, lease_id, job_id, 'runner_failed',
                            {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log, run_log),
                            truncated_count=trunc),
                 nr_map, notrun_reasons, errs, '')
@@ -2034,12 +2016,12 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     except DeferTask:
         pass
 
-    return (_mk_result(job, lease_id, job_id, profile, overall, merged_got, t0, peak_rss_kb, (cfg_log, run_log),
+    return (_mk_result(job, lease_id, job_id, overall, merged_got, t0, peak_rss_kb, (cfg_log, run_log),
                        truncated_count=trunc_count),
             tests_map, notrun_reasons, fail_lines, '')
 
 
-def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log_paths, truncated_count=0):
+def _mk_result(job, lease_id, job_id, status, got, t0, peak_rss_kb, log_paths, truncated_count=0):
     passed = sum(1 for v in got.values() if v[0] == 'pass')
     failed = sum(1 for v in got.values() if v[0] in ('fail', 'timeout'))
     skipped = sum(1 for v in got.values() if v[0] == 'skipped')
@@ -2047,6 +2029,7 @@ def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log
     return {
         'lease_id': lease_id,
         'job_id': job_id,
+        'job_msg': job['msg_id'],
         'sha': job['sha'],
         'status': status,
         'total': len(got),
@@ -2058,8 +2041,6 @@ def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log
         'elapsed_s': round(time.monotonic() - t0, 2),
         'peak_rss_mb': int(round(peak_rss_kb / 1024.0)),
         'log_sha256': _sha256_files(log_paths),
-        'cpu': profile['cpu'],
-        'isa': profile['isa'],
     }
 
 
@@ -2280,10 +2261,10 @@ def cmd_sign_job(args):
     if tokens and tokens[0] == '--':
         tokens = tokens[1:]
     if len(tokens) != 5 or tokens[0] != 'run':
-        raise Refused('--sign-job expects: -- run <40-hex-sha> <machine> <hle|mle|lle> <regex_or_csv>')
+        raise Refused('--sign-job expects: -- run <40-hex-sha> <machine> <hle|mle|lle> <tests>, and <tests> is names with commas, or patterns with * and ?')
     _, sha, machine, mode, tests = tokens
     armored, _mid = sp.build_signed_job(
-        sha, machine, mode, args.tests_kind, tests, args.key,
+        sha, machine, mode, args.tests_kind or ('glob' if re.search('[*?]', tests) else 'names'), tests, args.key,
         requires=args.requires or 'none', worker=args.worker or 'any', ttl_sec=args.ttl_sec,
     )
     if args.board:
@@ -2641,7 +2622,7 @@ def run_worker(args):
                         continue
 
                     msg_id = verified['msg_id']
-                    job = verified['parsed']
+                    job = dict(verified['parsed'], msg_id=msg_id)
                     if msg_id in seen_msgs or time.monotonic() < not_now.get(job_id, (0, 0))[0]:
                         continue
                     if job['worker'] != 'any' and job['worker'] != cfg['worker_id']:
@@ -2724,17 +2705,12 @@ def run_worker(args):
                     except DeferTask as de:
                         _log('deferred job #%d after claim (not marking seen so it can retry): %s' % (job_id, de))
                         deferred_after_claim = True
-                        res_dict = {
-                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
-                            'status': 'aborted_low_ram', 'total': 0, 'passed': 0, 'failed': 0,
-                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
-                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-                        }
+                        res_dict = _mk_result(job, lease_id, job_id, 'aborted_low_ram', {}, claimed_at, 0, ())
                         tests_map, notrun_reasons, fail_lines, refusal = {}, {}, [str(de)], ''
                     except Exception as e:
                         # a list of tests or a result that is no such thing must not end the worker, nor come back at the next poll
                         _log('job #%d: %s' % (job_id, traceback.format_exc()))
-                        res_dict = _mk_result(job, lease_id, job_id, profile, 'runner_failed', {}, claimed_at, 0, ())
+                        res_dict = _mk_result(job, lease_id, job_id, 'runner_failed', {}, claimed_at, 0, ())
                         tests_map, notrun_reasons, fail_lines, refusal = {}, {}, ['worker: ' + type(e).__name__], ''
                     finally:
                         pinger.stop()
@@ -2745,12 +2721,7 @@ def run_worker(args):
 
                     if refusal:
                         _log('refused job #%d: %s' % (job_id, refusal))
-                        res_dict = {
-                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
-                            'status': 'refused', 'total': 0, 'passed': 0, 'failed': 0,
-                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
-                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-                        }
+                        res_dict = _mk_result(job, lease_id, job_id, 'refused', {}, claimed_at, 0, ())
                         tests_map, notrun_reasons, fail_lines = {}, {}, [refusal]
 
                     # Persist signed result BEFORE POSTing so network/5xx failures retry cleanly!
@@ -2874,7 +2845,9 @@ def build_parser():
     ap.add_argument('--reason', help='With --sign-admin: optional short reason')
 
     # --sign-job options
-    ap.add_argument('--tests-kind', choices=('regex', 'names'), default='regex')
+    ap.add_argument('--tests-kind', choices=('glob', 'names'),
+                    help="what --sign-job's last word is: patterns in which * is any number of letters and ? is one, or names "
+                         "(default: patterns when it has a * or a ?)")
     ap.add_argument('--requires', default='none', help='Comma-separated capability tags or none')
     ap.add_argument('--worker', default='any', help='Target worker ID or any')
     ap.add_argument('--ttl-sec', type=int, default=14400, help='Job expiry TTL in seconds (default 14400, max 259200)')

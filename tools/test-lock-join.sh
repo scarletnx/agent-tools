@@ -73,7 +73,7 @@ open(signers_file, 'w').write(
     'w1 ' + sp.normalize_pubkey(pub_worker) + '\n'
 )
 
-# All 6 envelopes roundtrip & msg_id = sha256(payload)
+# All 7 envelopes roundtrip & msg_id = sha256(payload)
 j_txt, j_mid = sp.build_signed_join({
     'worker': 'lizbox', 'pubkey': pub_worker, 'os': 'freebsd', 'os_ver': '15.1', 'arch': 'x86_64',
     'cpu': 'Intel i5-9600K', 'isa': ['avx2', 'fma'], 'cores': 6, 'ram_gb': 24.0,
@@ -86,7 +86,7 @@ ok('proto: JOIN self-signed verifies & carries msg_id', vj['msg_id'] == j_mid an
 # Refusal: JOIN signed by evil key claiming worker's pubkey
 try:
     bad_j, _ = sp.format_envelope('JOIN', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
         ('worker', 'lizbox'), ('pubkey', sp.normalize_pubkey(pub_worker)),
         ('os', 'freebsd'), ('os_ver', '15.1'), ('arch', 'x86_64'),
         ('cpu', 'Intel i5'), ('isa', 'avx2'), ('cores', '6'),
@@ -103,9 +103,9 @@ a_txt, _ = sp.build_signed_admin('approve', k_owner, target_pubkey=pub_worker, p
 va = sp.parse_and_verify(a_txt, 'ADMIN', allowed_signers=signers_file)
 ok('proto: ADMIN approve binds owner & roles', va['parsed']['owner'] == 'liz' and va['parsed']['roles'] == ['run'])
 
-# JOB + wrong namespace + tampered payload + untrusted signer + seq rejected + clock skew + >3d exp + bad regex
+# JOB + wrong namespace + tampered payload + untrusted signer + seq rejected + clock skew + >3d exp + bad pattern
 sha = 'a' * 40
-job_txt, job_mid = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, requires='no-avx512,freebsd')
+job_txt, job_mid = sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_req, requires='no-avx512,freebsd')
 vjob = sp.parse_and_verify(job_txt, 'JOB', allowed_signers=signers_file, job_mode='submit')
 ok('proto: JOB verifies & has no seq', vjob['msg_id'] == job_mid and 'seq' not in vjob['fields'])
 
@@ -118,7 +118,7 @@ except sp.ProtoError:
     ok('proto: tampered JOB payload refused', True)
 
 # Untrusted signer refused
-evil_job, _ = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_evil)
+evil_job, _ = sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_evil)
 try:
     sp.parse_and_verify(evil_job, 'JOB', allowed_signers=signers_file)
     ok('proto: untrusted signer JOB refused', False)
@@ -127,10 +127,9 @@ except sp.ProtoError:
 
 # Cross-namespace replay refused (RESULT sig stuffed into JOB envelope)
 r_txt, _ = sp.build_signed_result({
-    'lease_id': 'lease_12345678', 'job_id': 1, 'sha': sha, 'status': 'pass',
+    'lease_id': 'lease_12345678', 'job_id': 1, 'job_msg': 'e' * 64, 'sha': sha, 'status': 'pass',
     'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
     'elapsed_s': 1.5, 'peak_rss_mb': 200, 'log_sha256': 'c' * 64,
-    'cpu': 'Intel i5', 'isa': ['avx2'],
 }, {'rec_ppcflags': ('pass', 1.5)}, [], k_worker)
 sig_only = r_txt.split(sp.SIG_BEGIN, 1)[1]
 ns_swap = job_txt.split(sp.SIG_BEGIN, 1)[0] + sp.SIG_BEGIN + sig_only
@@ -150,25 +149,49 @@ except sp.ClockSkewError as ce:
 
 # >3-day expiry refused
 try:
-    sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, ttl_sec=4 * 86400)
+    sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_req, ttl_sec=4 * 86400)
     ok('proto: exp > 3 days refused', False)
 except sp.ProtoError as pe:
     ok('proto: exp > 3 days refused', pe.code == 'invalid_exp')
 
-# Bad regexes refused (leading -, shell metachars, ReDoS, >128 chars)
-for label, bad_rx in (
-    ('leading-dash', '-R'),
-    ('shell-semi', 'a;id'),
-    ('backtick', 'a`id`'),
-    ('cmdsubst', '$(id)'),
-    ('redos', '(a+)+b'),
-    ('too-long', 'a' * 129),
-):
+# Patterns are names with * and ?, and no expression is taken: matching costs next to nothing, whatever they are
+def refusal(what, *args):
     try:
-        sp.validate_regex(bad_rx)
-        ok('proto: bad regex refused (%s)' % label, False)
-    except sp.ProtoError:
-        ok('proto: bad regex refused (%s)' % label, True)
+        what(*args)
+    except sp.ProtoError as pe:
+        return pe
+    return None
+
+
+for label, pattern in (
+    ('leading-dash', '-R'), ('shell-semi', 'a;id'), ('backtick', 'a`id`'), ('cmdsubst', '$(id)'), ('expression', '(a|a)*$'),
+    ('class', 'a[bc]*'), ('empty', 'a*,,b*'), ('too-long', 'a' * 129), ('too-many', ','.join('a%d*' % i for i in range(17))),
+):
+    pe = refusal(sp.build_signed_job, sha, 'ps3', 'hle', 'glob', pattern, k_req)
+    ok('proto: bad pattern refused (%s)' % label, pe is not None and pe.code == 'invalid_tests', pe)
+pe = refusal(sp.build_signed_job, sha, 'ps3', 'hle', 'regex', '^a$', k_req)
+ok('proto: an expression is no kind of tests any more', pe is not None and pe.code == 'invalid_tests_kind', pe)
+there = ('rec_a', 'rec_b', 'ab_rec', 'x1', 'x12')
+got = sp.pick_tests('glob', ['rec_*', 'x?'], there)
+ok('proto: patterns pick what they say', got == (['rec_a', 'rec_b', 'x1'], []), got)
+got = sp.pick_tests('names', ['x1', 'rec_*'], there)
+ok('proto: names are names, also with a * in them', got == (['x1'], ['rec_*']), got)
+worst = time.process_time()
+sp.pick_tests('glob', ['*a' * 63 + '*b', '?*' * 63 + 'b'], ['a' * 100 + str(i) for i in range(1000)])
+worst = time.process_time() - worst
+ok('proto: the worst patterns take no time for 1000 tests', worst < 2, worst)
+
+# An older version is refused, and the answer says what to run
+new = sp.PROTO_VERSION
+sp.PROTO_VERSION = '1'
+v1_txt = sp.build_signed_ping('none', 0, 0, 0.1, 10.0, 50.0, 30, k_worker)[0]
+sp.PROTO_VERSION = new
+pe = refusal(lambda: sp.parse_and_verify(v1_txt, 'PING', pubkeys=[('lizbox', pub_worker)]))
+ok('proto: v=1 is refused, with what to run', pe is not None and pe.code == 'unsupported_version' and 'git pull' in pe.detail
+   and 'swarm-join.sh --name' in pe.detail, pe)
+pe = refusal(sp.parse_isa_csv, 'avx2,fast9')
+ok('proto: an extension that no machine looks for is refused', pe is not None and pe.code == 'invalid_isa', pe)
+ok('proto: those that they look for are not', sp.parse_isa_csv('avx2,avx') == ['avx', 'avx2'])
 
 # Sanitizer: @everyone, @here, backticks, local paths, IPs, URLs
 dirty = 'fail: @everyone @here <@123456> ```break``` /home/alice/xspe https://evil.example/a 10.0.0.5'
@@ -273,11 +296,10 @@ ok('trust walk: accepts all root-owned non-writable ancestors up to /', True)
 # False green rejected in swarm_proto, truncated_count + partial accepted, repo test name exempted from leak check
 try:
     sp.validate_result_fields({
-        'v': '1', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
-        'job_id': '1', 'sha': 'a'*40, 'status': 'pass', 'total': '2', 'passed': '1',
+        'v': '2', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
+        'job_id': '1', 'job_msg': 'e'*64, 'sha': 'a'*40, 'status': 'pass', 'total': '2', 'passed': '1',
         'failed': '0', 'skipped': '0', 'notrun': '1', 'truncated_count': '0',
         'elapsed_s': '1.0', 'peak_rss_mb': '100', 'log_sha256': 'b'*64,
-        'cpu': 'Intel i5', 'isa': 'avx2',
         't_1': 'cpu_pass pass 0.500', 't_2': 'gpu_vk_test notrun 0.000 needs_gpu',
     }, check_ts=False)
     ok('no false greens: status=pass with notrun>0 refused', False)
@@ -285,11 +307,11 @@ except sp.ProtoError as pe:
     ok('no false greens: status=pass with notrun>0 refused', pe.code == 'false_green')
 try:
     sp.validate_result_fields({
-        'v': '1', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
-        'job_id': '1', 'sha': 'a'*40, 'status': 'pass', 'total': '260', 'passed': '260',
+        'v': '2', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
+        'job_id': '1', 'job_msg': 'e'*64, 'sha': 'a'*40, 'status': 'pass', 'total': '260', 'passed': '260',
         'failed': '0', 'skipped': '0', 'notrun': '0', 'truncated_count': '10',
         'elapsed_s': '1.0', 'peak_rss_mb': '100', 'log_sha256': 'b'*64,
-        'cpu': 'Intel i5', 'isa': 'avx2', 't_1': 'cpu_pass pass 0.500',
+        't_1': 'cpu_pass pass 0.500',
     }, check_ts=False)
     ok('no false greens: status=pass with truncated_count>0 refused', False)
 except sp.ProtoError as pe:
@@ -742,10 +764,14 @@ def req_json(url, method='GET', body=None):
     r = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode('utf-8'))
+            code, got = resp.status, json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode('utf-8', errors='replace'))
+    if url.endswith('/api/v1/jobs') and code == 201:
+        posted[got['job_id']] = sp.extract_envelope(body, 'JOB')[3]
+    return code, got
 
+posted = {}         # job_id: msg_id of the signed job, by which a result names it
 procs = []
 try:
     # --- Board A: full single-machine worker cycle (join -> approve -> job -> claim -> ping -> result)
@@ -777,7 +803,7 @@ try:
 
     # Server-side sanitization: board rejects signed JOIN containing @everyone or URL
     evil_join, _ = sp.format_envelope('JOIN', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
         ('worker', 'badw'), ('pubkey', pub_w2),
         ('os', 'linux'), ('os_ver', '6.18'), ('arch', 'x86_64'),
         ('cpu', 'Intel @everyone https://evil.example/x'), ('isa', 'avx2'),
@@ -789,11 +815,11 @@ try:
        c_ej == 400 and r_ej.get('error') == 'leak_detected', str((c_ej, r_ej)))
 
     evil_res, _ = sp.format_envelope('RESULT', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
-        ('lease_id', 'lease_deadbeef12'), ('job_id', '1'), ('sha', ok_sha), ('status', 'fail'),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('lease_id', 'lease_deadbeef12'), ('job_id', '1'), ('job_msg', 'e' * 64), ('sha', ok_sha), ('status', 'fail'),
         ('total', '1'), ('passed', '0'), ('failed', '1'), ('skipped', '0'), ('notrun', '0'),
         ('elapsed_s', '1.0'), ('peak_rss_mb', '100'), ('log_sha256', 'a' * 64),
-        ('cpu', 'Intel i5'), ('isa', 'avx2'), ('fail_1', '@everyone https://evil.example/leak'),
+        ('fail_1', '@everyone https://evil.example/leak'),
     ], k_w1)
     c_er, r_er = req_json(urlA + '/api/v1/results', 'POST', evil_res)
     ok('board: rejects signed RESULT with @everyone / URL (server-side check_clean_text)',
@@ -810,7 +836,7 @@ try:
        _FakeH('1.2.3.4, 203.0.113.7')._client_ip() == '203.0.113.7')
 
     # Submit signed JOB matching both cpu_pass AND gpu_vk_test -> worker MUST exclude gpu_vk_test and enforce -DXSPE_CTIL_GPU_BACKENDS=none!
-    job_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^(cpu_pass|gpu_vk_test)$', k_req)
+    job_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass,gpu_vk_test', k_req)
     c1, resp1 = req_json(urlA + '/api/v1/jobs', 'POST', job_txt)
     ok('e2e: signed JOB accepted (201)', c1 == 201 and resp1.get('job_id') == 1, str(resp1))
 
@@ -819,7 +845,7 @@ try:
     ok('board: replayed JOB msg_id rejected (409)', c_dup == 409, str((c_dup, resp_dup)))
 
     # Clock-skew JOB -> 400 with BOTH board_ts= and msg_ts=
-    skew_job, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req, now=int(time.time()) - 900)
+    skew_job, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req, now=int(time.time()) - 900)
     c_sk, resp_sk = req_json(urlA + '/api/v1/jobs', 'POST', skew_job)
     ok('board: clock-skew rejected with board_ts & msg_ts',
        c_sk == 400 and 'board_ts=' in str(resp_sk) and 'msg_ts=' in str(resp_sk), str(resp_sk))
@@ -913,13 +939,13 @@ try:
     import lock_join as lj_mod
     pend_st = os.path.join(tmp, 'pend-retry-st')
     os.makedirs(pend_st, exist_ok=True)
-    j_pend_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req)
+    j_pend_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req)
     _, rj_p = req_json(urlA + '/api/v1/jobs', 'POST', j_pend_txt)
     _, cl_p = req_json(urlA + '/api/v1/claim', 'POST', sp.build_signed_claim(rj_p['job_id'], 5.0, 12.0, 40.0, 2, k_w1)[0])
     res_p_txt, res_p_mid = sp.build_signed_result({
-        'lease_id': cl_p['lease_id'], 'job_id': rj_p['job_id'], 'sha': ok_sha, 'status': 'pass',
+        'lease_id': cl_p['lease_id'], 'job_id': rj_p['job_id'], 'job_msg': posted[rj_p['job_id']], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'Intel i5', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'cpu_pass': ('pass', 0.5)}, [], k_w1)
     pfile = os.path.join(lj_mod._pending_results_dir(pend_st), 'retry.json')
     lj_mod.atomic_write_json(pfile, {'job_id': rj_p['job_id'], 'msg_id': res_p_mid, 'exp': int(time.time()) + 3600, 'status': 'pass', 'mark_seen': True, 'signed': res_p_txt})
@@ -932,7 +958,7 @@ try:
     ok('worker retry: failed result POST persists and succeeds on retry', kept_on_fail and sent_on_retry)
 
     # 0 matching tests / all-excluded GPU-only job -> runner_failed (NEVER false green!)
-    j_gpu_only, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^gpu_vk_test$', k_req)
+    j_gpu_only, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'gpu_vk_test', k_req)
     _, rj_go = req_json(urlA + '/api/v1/jobs', 'POST', j_gpu_only)
     r_run_go = subprocess.run(
         [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--once',
@@ -948,7 +974,7 @@ try:
        f'{j_go_rec} rc={r_run_go.returncode} stderr={r_run_go.stderr}')
 
     # Submit failing job to test end-to-end sanitization (@everyone, backticks, local path, IP)
-    job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_fail$', k_req)
+    job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_fail', k_req)
     c2, resp2 = req_json(urlA + '/api/v1/jobs', 'POST', job_fail_txt)
     ok('e2e: failing job submitted', c2 == 201 and resp2.get('job_id', 0) >= 2)
     r_run2 = subprocess.run(
@@ -966,13 +992,13 @@ try:
        stA2_txt[:300])
 
     # RAM-deferred claim (mark_seen=False) does NOT poison seen-msgs.json (submitted last on urlA so it doesn't sit ahead of --once!)
-    j_def_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req)
+    j_def_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req)
     _, rj_d = req_json(urlA + '/api/v1/jobs', 'POST', j_def_txt)
     _, cl_d = req_json(urlA + '/api/v1/claim', 'POST', sp.build_signed_claim(rj_d['job_id'], 5.0, 12.0, 40.0, 2, k_w1)[0])
     res_d_txt, res_d_mid = sp.build_signed_result({
-        'lease_id': cl_d['lease_id'], 'job_id': rj_d['job_id'], 'sha': ok_sha, 'status': 'aborted_low_ram',
+        'lease_id': cl_d['lease_id'], 'job_id': rj_d['job_id'], 'job_msg': posted[rj_d['job_id']], 'sha': ok_sha, 'status': 'aborted_low_ram',
         'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.1, 'peak_rss_mb': 0, 'log_sha256': '0' * 64, 'cpu': 'Intel i5', 'isa': ['avx2'],
+        'elapsed_s': 0.1, 'peak_rss_mb': 0, 'log_sha256': '0' * 64,
     }, {}, ['low ram'], k_w1)
     pfile_d = os.path.join(lj_mod._pending_results_dir(pend_st), 'deferred.json')
     lj_mod.atomic_write_json(pfile_d, {'job_id': rj_d['job_id'], 'msg_id': res_d_mid, 'exp': int(time.time()) + 3600, 'status': 'aborted_low_ram', 'mark_seen': False, 'signed': res_d_txt})
@@ -1018,7 +1044,7 @@ try:
     join_and_approve(k_w3, pub_w3, 'w3', 'fuddles', 'run', ['avx2'])
 
     # 1. Owner priority window (2s): liz blocked (409), dravee allowed!
-    jt1, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t1$', k_req)
+    jt1, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't1', k_req)
     _, rj1 = req_json(urlB + '/api/v1/jobs', 'POST', jt1)
     jid1 = rj1['job_id']
 
@@ -1042,10 +1068,9 @@ try:
 
     def t1_pass(kp, lid):
         return req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': lid, 'job_id': jid1, 'sha': ok_sha, 'status': 'pass',
+            'lease_id': lid, 'job_id': jid1, 'job_msg': posted[jid1], 'sha': ok_sha, 'status': 'pass',
             'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
             'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
-            'cpu': 'Test CPU', 'isa': ['avx2'],
         }, {'t1': ('pass', 1.0)}, [], kp)[0])
 
     time.sleep(2.2)
@@ -1062,21 +1087,21 @@ try:
     ok('board: same-owner dual-run tagged verified_same_owner', told(jid1)['trust_state'] == 'verified_same_owner', str(told(jid1)))
 
     # 3. ISA divergence (avx2 vs avx2,avx512f): job marked isa_divergence, NEITHER worker suspended!
-    jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t2$', k_req)
+    jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't2', k_req)
     _, rj2 = req_json(urlB + '/api/v1/jobs', 'POST', jt2)
     jid2 = rj2['job_id']
     time.sleep(2.1)
     _, l_a = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, l_b = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w2)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_a['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': l_a['lease_id'], 'job_id': jid2, 'job_msg': posted[jid2], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'AVX2 CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'t2': ('pass', 1.0)}, [], k_w1)[0])
     _, r_div = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_b['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'fail',
+        'lease_id': l_b['lease_id'], 'job_id': jid2, 'job_msg': posted[jid2], 'sha': ok_sha, 'status': 'fail',
         'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'AVX512 CPU', 'isa': ['avx2', 'avx512f'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {'t2': ('fail', 1.0)}, ['t2: diff'], k_w2)[0])
     _, stB = req_json(urlB + '/api/v1/status')
     w2_rec = next(m for m in stB['machines'] if m['name'] == 'w2')
@@ -1085,22 +1110,22 @@ try:
        r_div.get('job_state') == 'isa_divergence' and w2_rec.get('state') == 'approved', str((r_div, w2_rec)))
 
     # 3b. One-sided / notrun subset comparison (Linux vs FreeBSD different subsets, shared test agrees -> NO false dispute!)
-    jt_sub, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^sub_', k_req)
+    jt_sub, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'glob', 'sub_*', k_req)
     _, rj_sub = req_json(urlB + '/api/v1/jobs', 'POST', jt_sub)
     jid_sub = rj_sub['job_id']
     time.sleep(2.1)
     _, ls1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_sub, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, ls2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_sub, 5.0, 12.0, 40.0, 2, k_w3)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ls1['lease_id'], 'job_id': jid_sub, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ls1['lease_id'], 'job_id': jid_sub, 'job_msg': posted[jid_sub], 'sha': ok_sha, 'status': 'partial',
         'total': 3, 'passed': 2, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'Linux CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'sub_common': ('pass', 0.4), 'sub_linux': ('pass', 0.3), 'sub_fbsd': ('notrun', 0.0)}, [], k_w1,
        notrun_reasons={'sub_fbsd': 'unregistered'})[0])
     _, r_sub = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ls2['lease_id'], 'job_id': jid_sub, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ls2['lease_id'], 'job_id': jid_sub, 'job_msg': posted[jid_sub], 'sha': ok_sha, 'status': 'partial',
         'total': 3, 'passed': 2, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'FreeBSD CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {'sub_common': ('pass', 0.5), 'sub_fbsd': ('pass', 0.3), 'sub_linux': ('notrun', 0.0)}, [], k_w3,
        notrun_reasons={'sub_linux': 'unregistered'})[0])
     r_sub = told(jid_sub)
@@ -1109,7 +1134,7 @@ try:
 
     # 3c. 0-overlap dual-run: pass vs partial(all notrun) AND disjoint fail vs pass MUST stay unverified (NEVER false verified!)
     def run_zero_overlap(name, t1_map, st1, t2_map, st2, nr2=None):
-        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^' + name, k_req)
+        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'glob', name + '*', k_req)
         _, rj = req_json(urlB + '/api/v1/jobs', 'POST', jt)
         jid = rj['job_id']
         time.sleep(2.1)
@@ -1119,17 +1144,17 @@ try:
         f1 = sum(1 for v in t1_map.values() if v[0] == 'fail')
         n1 = sum(1 for v in t1_map.values() if v[0] == 'notrun')
         req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l1['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st1,
+            'lease_id': l1['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': st1,
             'total': len(t1_map), 'passed': p1, 'failed': f1, 'skipped': 0, 'notrun': n1,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
         }, t1_map, [], k_w1)[0])
         p2 = sum(1 for v in t2_map.values() if v[0] == 'pass')
         f2 = sum(1 for v in t2_map.values() if v[0] == 'fail')
         n2 = sum(1 for v in t2_map.values() if v[0] == 'notrun')
         _, r2 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l2['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st2,
+            'lease_id': l2['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': st2,
             'total': len(t2_map), 'passed': p2, 'failed': f2, 'skipped': 0, 'notrun': n2,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 2', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
         }, t2_map, [], k_w3, notrun_reasons=nr2)[0])
         return told(jid)
 
@@ -1149,27 +1174,27 @@ try:
     # 3d. Tie-breaker submitting partial all-notrun (corroborated=False) on disputed pass vs runner_failed MUST NOT verify or strike!
     k_w5, pub_w5, _ = gen_key('w5')
     join_and_approve(k_w5, pub_w5, 'w5', 'owner5', 'run', ['avx2'])
-    jt_tb, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^ztb$', k_req)
+    jt_tb, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'ztb', k_req)
     _, rj_tb = req_json(urlB + '/api/v1/jobs', 'POST', jt_tb)
     jid_tb = rj_tb['job_id']
     time.sleep(2.1)
     _, ltb1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, ltb2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w5)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb1['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': ltb1['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'ztb': ('pass', 0.5)}, [], k_w1)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb2['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'runner_failed',
+        'lease_id': ltb2['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'runner_failed',
         'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 5', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {}, ['runner err'], k_w5)[0])
     _, ltb3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_tb3 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb3['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ltb3['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'partial',
         'total': 1, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'CPU 3', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64,
     }, {'ztb': ('notrun', 0.0)}, [], k_w3, notrun_reasons={'ztb': 'needs_gpu'})[0])
     r_tb3 = told(jid_tb)
     ok('board: all-notrun tie-breaker (corroborated=False) does not falsely verify or strike peer',
@@ -1180,21 +1205,21 @@ try:
     join_and_approve(k_w4, pub_w4, 'w4', 'owner4', 'run', ['avx2'])
 
     def run_same_isa_dispute(tname):
-        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^' + tname + '$', k_req)
+        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', tname, k_req)
         _, rj = req_json(urlB + '/api/v1/jobs', 'POST', jt)
         jid = rj['job_id']
         time.sleep(2.1)
         _, l1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w1)[0])
         _, l2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w4)[0])
         req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l1['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': 'pass',
+            'lease_id': l1['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': 'pass',
             'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'd' * 64, 'cpu': 'AVX2 A', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'd' * 64,
         }, {tname: ('pass', 1.0)}, [], k_w1)[0])
         _, r_d = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l2['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': 'fail',
+            'lease_id': l2['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': 'fail',
             'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64, 'cpu': 'AVX2 B', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64,
         }, {tname: ('fail', 1.0)}, [tname + ': lie'], k_w4)[0])
         return jid, told(jid)
 
@@ -1213,9 +1238,9 @@ try:
 
     _, lt3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie1, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_res1 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': lt3['lease_id'], 'job_id': jid_tie1, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': lt3['lease_id'], 'job_id': jid_tie1, 'job_msg': posted[jid_tie1], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64, 'cpu': 'AVX2 C', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64,
     }, {'ttie1': ('pass', 1.0)}, [], k_w3)[0])
     _, stB_t1 = req_json(urlB + '/api/v1/status')
     w4_t1 = next(m for m in stB_t1['machines'] if m['name'] == 'w4')
@@ -1228,9 +1253,9 @@ try:
     jid_tie2, _ = run_same_isa_dispute('ttie2')
     _, lt3_2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie2, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_res2 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': lt3_2['lease_id'], 'job_id': jid_tie2, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': lt3_2['lease_id'], 'job_id': jid_tie2, 'job_msg': posted[jid_tie2], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64, 'cpu': 'AVX2 C', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64,
     }, {'ttie2': ('pass', 1.0)}, [], k_w3)[0])
     _, stB_t2 = req_json(urlB + '/api/v1/status')
     w4_t2 = next(m for m in stB_t2['machines'] if m['name'] == 'w4')
@@ -1240,7 +1265,7 @@ try:
        w4_t2.get('state') == 'suspended' and 'ttie2' in dbB_out, str((r_res2, w4_t2)))
 
     # 5. Canary mismatch immediately suspends cheating worker!
-    jt3, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t3$', k_req)
+    jt3, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't3', k_req)
     _, rj3 = req_json(urlB + '/api/v1/jobs', 'POST', jt3)
     jid3 = rj3['job_id']
     can_txt, _ = sp.build_signed_admin('canary', k_own, job_id=jid3, expected='t3:pass')
@@ -1249,16 +1274,16 @@ try:
     time.sleep(2.1)
     _, l_cheat = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid3, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_cheat = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_cheat['lease_id'], 'job_id': jid3, 'sha': ok_sha, 'status': 'fail',
+        'lease_id': l_cheat['lease_id'], 'job_id': jid3, 'job_msg': posted[jid3], 'sha': ok_sha, 'status': 'fail',
         'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'Cheater', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64,
     }, {'t3': ('fail', 1.0)}, ['t3: fake'], k_w3)[0])
     _, stB2 = req_json(urlB + '/api/v1/status')
     w3_rec = next(m for m in stB2['machines'] if m['name'] == 'w3')
     ok('board: canary mismatch suspends cheating worker immediately', w3_rec.get('state') == 'suspended', str((r_cheat, w3_rec)))
 
     # 6. Requester revocation atomically cancels all their open/disputed jobs!
-    jt_rev, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^trev$', k_req)
+    jt_rev, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'trev', k_req)
     _, rj_rev = req_json(urlB + '/api/v1/jobs', 'POST', jt_rev)
     rev_txt, _ = sp.build_signed_admin('revoke', k_own, target_fp=fp_req, reason='compromised')
     c_rev, r_rev = req_json(urlB + '/api/v1/admin', 'POST', rev_txt)
@@ -1273,7 +1298,7 @@ try:
     procs.append(pC)
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_req, principal='req1', owner='dravee', roles='ask')[0])
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1, principal='w1', owner='dravee', roles='run')[0])
-    _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^tfl$', k_req)[0])
+    _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'tfl', k_req)[0])
     jfl = rj_fl['job_id']
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1b, principal='w1b', owner='dravee', roles='run')[0])
 

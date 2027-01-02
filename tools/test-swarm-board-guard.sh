@@ -1,10 +1,11 @@
 #!/bin/bash
 # Gate test of what tools/swarm_board.py refuses and hides: no ssh-keygen for a key that is not approved, a message seen
-# before or a bad join beyond the address's share; what comes from an address, or in the name of a key, never keeps an
-# approved key or the owner out, and a board that does not know of its proxy does not start; an IPv6 /64 counts as one address; a join nobody approved goes after
-# 72 hours and is in no public answer; whether another machine checks a task, no answer tells who is at work on it, and no
-# machine alone ends one; one machine's failure is never "verified"; a result's sums must add up; and the
-# public answers hold no owner, no processor and no time finer than the hour.
+# before, one of an older version or a bad join beyond the address's share; what comes from an address, or in the name of a
+# key, never keeps an approved key or the owner out, and a board that does not know of its proxy does not start; an IPv6 /64
+# counts as one address; a join nobody approved goes after 72 hours and is in no public answer; no answer tells a machine
+# whether another one checks its task, and no machine alone ends one; a machine's processor is the one that was approved; one
+# machine's failure is never "verified"; a result is of the task that was signed and its sums add up; and the public answers
+# hold no owner, no processor and no time finer than the hour.
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -60,7 +61,19 @@ def board(name, **kw):
     kw.setdefault('audit_rate', 0.0)
     kw.setdefault('owner_priority_sec', 0)
     kw.setdefault('max_joins_per_ip_day', 50)
-    return sb.SwarmBoard(os.path.join(tmp, name + '.db'), owners, clock=lambda: clock[0], **kw)
+    b = sb.SwarmBoard(os.path.join(tmp, name + '.db'), owners, clock=lambda: clock[0], **kw)
+    post = b.handle_post_job
+
+    def posting(txt, *a):
+        r = post(txt, *a)
+        posted[r[1]['job_id']] = sp.extract_envelope(txt, 'JOB')[3]
+        return r
+
+    b.handle_post_job = posting
+    return b
+
+
+posted = {}         # job_id: msg_id of the signed task, by which a result names it
 
 
 def call(fn, *a, **k):
@@ -75,8 +88,8 @@ PROFILE = {'os': 'linux', 'os_ver': '6.1', 'arch': 'x86_64', 'cpu': 'AMD Ryzen 9
            'disk_gb': 50.0, 'gpus': [], 'allowed_gpus': [], 'vulkan': False, 'quiet_utc': 'none', 'probe_tests': {}}
 
 
-def join(b, k, pub, name, ip='192.0.2.1'):
-    txt, _ = sp.build_signed_join(dict(PROFILE, worker=name, pubkey=pub), k, now=clock[0])
+def join(b, k, pub, name, ip='192.0.2.1', **more):
+    txt, _ = sp.build_signed_join(dict(PROFILE, worker=name, pubkey=pub, **more), k, now=clock[0])
     return call(b.handle_join, txt, ip), txt
 
 
@@ -91,22 +104,25 @@ def ping(k, lease='none', job=0):
     return sp.build_signed_ping(lease, job, 0.0, 0.1, 8.0, 50.0, 30, k, now=clock[0])[0]
 
 
-def job(k, tests='^x$'):
-    return sp.build_signed_job('a' * 40, 'ps3', 'hle', 'regex', tests, k, now=clock[0])[0]
+def job(k, tests='x'):
+    return sp.build_signed_job('a' * 40, 'ps3', 'hle', 'names', tests, k, now=clock[0])[0]
 
 
-def result(k, lease, jid, tests, status='pass', isa=('avx', 'avx2'), **over):
+def result(k, lease, jid, tests, status='pass', **over):
     n = {s: sum(1 for v in tests.values() if v == s) for s in ('pass', 'fail', 'timeout', 'skipped', 'notrun')}
-    f = {'lease_id': lease, 'job_id': jid, 'sha': 'a' * 40, 'status': status, 'total': len(tests), 'passed': n['pass'],
+    f = {'lease_id': lease, 'job_id': jid, 'job_msg': posted[jid], 'sha': 'a' * 40, 'status': status, 'total': len(tests), 'passed': n['pass'],
          'failed': n['fail'] + n['timeout'], 'skipped': n['skipped'], 'notrun': n['notrun'], 'elapsed_s': 3.0,
-         'peak_rss_mb': 100, 'log_sha256': '0' * 64, 'cpu': PROFILE['cpu'], 'isa': list(isa)}
+         'peak_rss_mb': 100, 'log_sha256': '0' * 64}
     f.update(over)
     return sp.build_signed_result(f, {t: (s, 1.0) for t, s in tests.items()}, [], k, now=clock[0])[0]
 
 
+def try_claim(b, k, jid):
+    return call(b.handle_claim, sp.build_signed_claim(jid, 10.0, 8.0, 50.0, 2, k, now=clock[0])[0])
+
+
 def claim(b, k, jid):
-    txt, _ = sp.build_signed_claim(jid, 10.0, 8.0, 50.0, 2, k, now=clock[0])
-    r = call(b.handle_claim, txt)
+    r = try_claim(b, k, jid)
     assert r[0] == 200, r
     return r[1]['lease_id']
 
@@ -168,7 +184,7 @@ code, r = call(b2.handle_admin, sp.build_signed_admin('revoke', owner, target_fp
 ok('... and the owner', code == 200, r)
 if hasattr(b2, 'narrow_door'):
     for _ in range(6):
-        call(b2.handle_post_job, job(asker).replace('tests=^x$', 'tests=^z$'), '192.0.2.70')
+        call(b2.handle_post_job, job(asker).replace('tests=x', 'tests=z'), '192.0.2.70')
     with b2.narrow_door:
         codes = [call(b2.handle_post_job, job(asker), ip)[0] for ip in ('192.0.2.70', '192.0.2.71')]
     ok('of a key in whose name an address sends bad ones, it sends one at a time, and other addresses as ever', codes == [503, 201], codes)
@@ -233,12 +249,14 @@ ok('... and is gone after 72', sorted(m['name'] for m in b.get_local_status()['m
 P = {'t1': 'pass', 't2': 'pass'}
 
 
-def both(name, a, c, sa='pass', sc='pass'):
+def both(name, a, c, sa='pass', sc='pass', before=lambda b: None):
     """The trust that a task gets from one's machine saying A and the other's saying C"""
     b = board(name, audit_rate=1.0, cross_owner_fallback_sec=0)
     approve(b, asker_pub, 'annika', 'annika', 'ask')
-    approve(b, w1_pub, 'one', 'annika', 'run')
-    approve(b, w2_pub, 'two', 'bobby', 'run')
+    for k, pub, n, who in ((w1, w1_pub, 'one', 'annika'), (w2, w2_pub, 'two', 'bobby')):
+        join(b, k, pub, n)
+        approve(b, pub, n, who, 'run')
+    before(b)
     jid = call(b.handle_post_job, job(asker))[1]['job_id']
     for k, t, s in ((w1, a, sa), (w2, c, sc)):
         r = call(b.handle_post_result, result(k, claim(b, k, jid), jid, t, s))
@@ -261,11 +279,50 @@ ok('... and nobody is punished for it', all(m['state'] == 'approved' and not m['
 _, trust, _ = both('fails', dict(P, t3='fail'), dict(P, t3='fail'), 'fail', 'fail')
 ok('the same failure on both is verified', trust == 'verified', trust)
 
+# ---------------------------------------------------------------- what a machine says of its processor
+said = {}
+
+
+def other_isa(b):
+    clock[0] += 1
+    said['join'] = join(b, w2, w2_pub, 'two', isa=['avx', 'avx2', 'sve2'])[0]
+
+
+isa_of = lambda st, n: next(m['caps'].get('isa') for m in st['machines'] if m['name'] == n)
+b, trust, st = both('isa', dict(P, t3='pass'), dict(P, t3='fail'), sc='fail', before=other_isa)
+ok('a machine that lies and says another processor is compared as the one that was approved', trust == 'disputed', trust)
+ok('... and is told that its new one waits', said['join'][0] == 200 and 'approves this key again' in said['join'][1].get('note', ''), said['join'])
+ok('... which the operator sees', isa_of(st, 'two') == ['avx', 'avx2'] and 'sve2' in json.dumps(st['machines']), st['machines'])
+approve(b, w2_pub, 'two', 'bobby', 'run')
+ok('... and takes by approving the key again', isa_of(b.get_local_status(), 'two') == ['avx', 'avx2', 'sve2'])
+code, r = join(b, w3, w3_pub, 'three', isa=['avx', 'fast9'])[0]
+ok('an extension that is none is refused', code == 400 and r['error'] == 'invalid_isa', r)
+
+# ---------------------------------------------------------------- an older version
+b = board('old')
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+approve(b, w1_pub, 'one', 'annika', 'run')
+kept = call(b.handle_post_job, job(asker, 'kept'))[1]['job_id']
+left = call(b.handle_post_job, job(asker, 'left'))[1]['job_id']
+claim(b, w1, left)
+runs.clear()
+new, board_sp.PROTO_VERSION, sp.PROTO_VERSION = sp.PROTO_VERSION, sp.PROTO_VERSION, '1'
+old = {'join': lambda: join(b, w3, w3_pub, 'three')[0], 'ping': lambda: call(b.handle_ping, ping(w1)),
+       'claim': lambda: try_claim(b, w1, kept), 'task': lambda: call(b.handle_post_job, job(asker))}
+for what, send in old.items():
+    clock[0] += 1
+    code, r = send()
+    ok('a %s of an older version is refused, with what to run' % what, code == 400 and r['error'] == 'unsupported_version'
+       and 'swarm-join.sh --name' in r['detail'] and 'git pull' in r['detail'], r)
+sp.PROTO_VERSION = new
+ok('... without an ssh-keygen', not runs, len(runs))
+b.conn.execute("UPDATE jobs SET raw_signed = replace(raw_signed, 'v=%s', 'v=1') WHERE job_id = ?" % new, (left,))
+b.close()
+b = board('old')
+state = lambda jid: next(j['state'] for j in b.get_local_status()['jobs'] if j['job_id'] == jid)
+ok('a board that starts on an older database ends the tasks that nobody can take any more', (state(left), state(kept)) == ('cancelled', 'open'), (state(left), state(kept)))
+
 # ---------------------------------------------------------------- does a machine find out that it is checked?
-def try_claim(b, k, jid):
-    return call(b.handle_claim, sp.build_signed_claim(jid, 10.0, 8.0, 50.0, 2, k, now=clock[0])[0])
-
-
 def seen(b):
     st = b.handle_get_status()[1]
     st.pop('now')
@@ -326,7 +383,7 @@ ok('... and the operator sees it', [m.get('tasks_without_verdict') for m in b.ge
 lease = try_claim(b, w2, jid)[1].get('lease_id', 'none')
 call(b.handle_post_result, result(w2, lease, jid, {}, 'timeout'))
 ok('two machines that do end it', state() == 'flagged', state())
-jid = call(b.handle_post_job, job(asker, '^long$'))[1]['job_id']
+jid = call(b.handle_post_job, job(asker, 'long'))[1]['job_id']
 lease, held = claim(b, w1, jid), 0
 while held < 9 * 3600 and call(b.handle_ping, ping(w1, lease, jid))[0] == 200:
     clock[0] += 200
@@ -347,6 +404,8 @@ for name, over in (('a total that is not the sum', {'total': 9}), ('more passes 
     f = dict(over)
     code, r = call(b.handle_post_result, result(w1, lease, jid, P, f.pop('status', 'pass'), **f))
     ok('a result is refused: ' + name, code == 400 and r['error'] == 'bad_sums', r)
+code, r = call(b.handle_post_result, result(w1, lease, jid, P, job_msg='e' * 64))
+ok('a result of another signed task is refused', code == 400 and r['error'] == 'job_mismatch', r)
 code, r = call(b.handle_post_result, result(w1, lease, jid, P, 'partial', total=3, passed=3, truncated_count=1))
 ok('a result that says what it left out is taken', code == 200, r)
 
@@ -354,7 +413,7 @@ ok('a result that says what it left out is taken', code == 200, r)
 b, _, _ = both('public', P, P)
 for what, got in (('status', b.handle_get_status()[1]), ('jobs', None)):
     if got is None:
-        call(b.handle_post_job, job(asker, '^y$'))
+        call(b.handle_post_job, job(asker, 'y'))
         got = b.handle_get_jobs()[1]
         ok('the open tasks are there for the workers', len(got['jobs']) == 1 and 'raw_signed' in got['jobs'][0])
     keys, times = set(), []

@@ -593,6 +593,19 @@ class SwarmBoard:
             self.conn.execute('PRAGMA busy_timeout=5000')
             self.conn.executescript(SCHEMA_SQL)
             self._ensure_migrations()
+            self._close_old_jobs()
+
+    def _close_old_jobs(self):
+        """A task that was asked for in an older version of the protocol can be taken by nobody any more: say so, and do
+        not let it stay in the list until its time is over."""
+        old = [r['job_id'] for r in self.conn.execute("SELECT job_id, raw_signed FROM jobs WHERE state IN ('open', 'disputed')")
+               if '\nv=%s\n' % self.sp.PROTO_VERSION not in r['raw_signed']]
+        for job_id in old:
+            self.conn.execute("UPDATE leases SET state = 'cancelled' WHERE job_id = ? AND state = 'active'", (job_id,))
+            self.conn.execute("UPDATE jobs SET state = 'cancelled', updated_at = ? WHERE job_id = ?", (self.now(), job_id))
+        if old:
+            _log('%d open task(s) cancelled: they were asked for before v=%s, ask again: %s' % (
+                len(old), self.sp.PROTO_VERSION, ', '.join('#%d' % j for j in old[:20])))
 
     def _ensure_migrations(self):
         """Ensure newer columns exist when opening an already-initialized SQLite DB."""
@@ -737,7 +750,8 @@ class SwarmBoard:
         process, and a join, which has its own limit for each address. That is why nobody is counted for what ends here.
         (the fingerprint that the signature names, its key, whether it counts): not proven yet"""
         try:
-            _payload, _fields, sig, msg_id, _raw = self.sp.extract_envelope(raw_text, msg_type)
+            _payload, fields, sig, msg_id, _raw = self.sp.extract_envelope(raw_text, msg_type)
+            self.sp.check_version(fields)
         except self.sp.ProtoError as pe:
             raise BoardError(400, pe.code, pe.detail)
         fp = self.sp.signature_fingerprint(sig)
@@ -894,20 +908,9 @@ class SwarmBoard:
         if not test_ref:
             return 30.0
         global_med = float(statistics.median(test_ref.values()))
-        if tests_kind == 'names':
-            names = [n for n in tests_raw.split(',') if n]
-            if not names:
-                return round(global_med, 2)
-            total = sum(float(test_ref.get(n, global_med)) for n in names)
-            return round(max(0.1, total), 2)
-        try:
-            rx = re.compile(tests_raw)
-        except re.error:
-            return round(global_med, 2)
-        matched = [v for k, v in test_ref.items() if rx.search(k)]
-        if matched:
-            return round(max(0.1, sum(matched)), 2)
-        return round(global_med, 2)
+        known, unknown = self.sp.pick_tests(tests_kind, tests_raw.split(','), test_ref)
+        total = sum(float(test_ref[n]) for n in known) + global_med * len(unknown)
+        return round(max(0.1, total), 2) if known or unknown else round(global_med, 2)
 
     def _append_worker_warning(self, worker_fp, job_id, reason, tests, now):
         """Increment warn_count and record exact disagreeing test name(s) in keys.warnings_json.
@@ -1023,7 +1026,6 @@ class SwarmBoard:
         }
         if 'threads' in parsed:
             caps['threads'] = parsed['threads']
-        caps_json = json.dumps(caps, sort_keys=True)
         probe_json = json.dumps(parsed['probe_tests'], sort_keys=True)
 
         with self._lock:
@@ -1034,7 +1036,14 @@ class SwarmBoard:
                 if not approved and self._count_rate(bucket, now - 86400) >= self.max_joins_per_ip_day:
                     raise BoardError(429, 'rate_limited', 'join rate limit exceeded for IP')
 
-                existing = self.conn.execute('SELECT status FROM keys WHERE fp = ?', (fp,)).fetchone()
+                existing = self.conn.execute('SELECT status, caps_json FROM keys WHERE fp = ?', (fp,)).fetchone()
+                if existing is not None and existing['status'] == 'approved':
+                    # Results are compared among machines with the same extensions. So a machine does not change its own, or
+                    # one that lied would only have to say others: they wait for the owner to approve the key again.
+                    had = json.loads(existing['caps_json'] or '{}').get('isa')
+                    if had is not None and had != caps['isa']:
+                        caps.update(isa=had, isa_asked=caps['isa'])
+                caps_json = json.dumps(caps, sort_keys=True)
                 if existing is None:
                     pend = int(self.conn.execute(
                         "SELECT COUNT(*) AS c FROM keys WHERE status = 'pending'"
@@ -1079,7 +1088,11 @@ class SwarmBoard:
                 self._rollback()
                 raise
 
-        return http_code, {'fp': fp, 'status': status_out}
+        out = {'fp': fp, 'status': status_out}
+        if 'isa_asked' in caps:
+            out['note'] = "the processor's extensions differ from those that were approved (%s), which count until the owner approves this key again" % (
+                ','.join(caps['isa']) or 'none')
+        return http_code, out
 
     # ---- Endpoint 3: POST /api/v1/admin ----
 
@@ -1115,7 +1128,7 @@ class SwarmBoard:
                         )
 
                     existing = self.conn.execute(
-                        'SELECT probe_tests_json FROM keys WHERE fp = ?', (fp,),
+                        'SELECT probe_tests_json, caps_json FROM keys WHERE fp = ?', (fp,),
                     ).fetchone()
                     try:
                         if existing is None:
@@ -1130,12 +1143,15 @@ class SwarmBoard:
                             )
                             probe_tests = {}
                         else:
+                            caps = json.loads(existing['caps_json'] or '{}')
+                            if 'isa_asked' in caps:
+                                caps['isa'] = caps.pop('isa_asked')
                             self.conn.execute(
                                 """UPDATE keys
-                                   SET pubkey = ?, principal = ?, owner = ?, roles_json = ?,
+                                   SET pubkey = ?, principal = ?, owner = ?, roles_json = ?, caps_json = ?,
                                        status = 'approved', warn_count = 0, suspend_reason = '', updated_at = ?
                                    WHERE fp = ?""",
-                                (pub, principal, owner, roles_json, now, fp),
+                                (pub, principal, owner, roles_json, json.dumps(caps, sort_keys=True), now, fp),
                             )
                             try:
                                 probe_tests = json.loads(existing['probe_tests_json'] or '{}')
@@ -1591,7 +1607,7 @@ class SwarmBoard:
                     raise BoardError(409, 'lease_not_active', 'lease is not active for this worker and job')
 
                 jrow = self.conn.execute(
-                    """SELECT job_id, sha, slots_needed, is_canary, expected_json, returns, state
+                    """SELECT job_id, msg_id, sha, slots_needed, is_canary, expected_json, returns, state
                        FROM jobs WHERE job_id = ?""",
                     (job_id,),
                 ).fetchone()
@@ -1599,6 +1615,9 @@ class SwarmBoard:
                     raise BoardError(404, 'unknown_job', 'job_id not found')
                 if parsed['sha'] != jrow['sha']:
                     raise BoardError(400, 'sha_mismatch', 'result sha does not match job sha')
+                if parsed['job_msg'] != jrow['msg_id']:
+                    raise BoardError(400, 'job_mismatch', 'the result is of another signed job than the one under this number')
+                caps = json.loads(krow['caps_json'] or '{}')
 
                 slot = int(lrow['slot'])
                 self.conn.execute(
@@ -1626,7 +1645,7 @@ class SwarmBoard:
                         now, parsed['status'], parsed['total'], parsed['passed'], parsed['failed'],
                         parsed['skipped'], parsed['notrun'], truncated_count,
                         parsed['elapsed_s'], parsed['peak_rss_mb'],
-                        parsed['log_sha256'], parsed['cpu'], json.dumps(parsed['isa']),
+                        parsed['log_sha256'], caps.get('cpu') or 'unknown', json.dumps(caps.get('isa') or []),
                         json.dumps(tests_ser, sort_keys=True), json.dumps(parsed['fails']),
                         init_trust, verified['raw_signed'],
                     ),

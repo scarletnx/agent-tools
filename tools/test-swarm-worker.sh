@@ -210,9 +210,9 @@ try:
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(env, **more), timeout=120)
         return r.returncode, r.stdout
 
-    def task(sha, tests='^t-'):
+    def task(sha, tests='t-*', kind='glob'):
         """Ask for SHA, let the worker run once: (what the board has of it, each step's probe, the worker's output)"""
-        n = ask('/api/v1/jobs', sp.build_signed_job(sha, 'ps1', 'hle', 'regex', tests, T + '/keys/asker')[0])['job_id']
+        n = ask('/api/v1/jobs', sp.build_signed_job(sha, 'ps1', 'hle', kind, tests, T + '/keys/asker')[0])['job_id']
         log = wd + '/zone/builds/ps1-hle/probe.log'
         if os.path.exists(log):
             os.unlink(log)
@@ -224,7 +224,7 @@ try:
     # ---- no wall, no task
     write(wd + '/caches/ccache/of-before', 'x')
     write(wd + '/src/of-before', 'x')
-    n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'regex', '^t-', T + '/keys/asker')[0])['job_id']
+    n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'glob', 't-*', T + '/keys/asker')[0])['job_id']
     state = lambda: next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)['state']
     rc, out = work(PATH=T + '/few')
     ok('without bwrap the worker ends, says so, and takes no task', rc == 2 and 'bubblewrap is missing' in out and state() == 'open', (rc, out, state()))
@@ -275,7 +275,7 @@ try:
     for said, used in (((1, 1), (15, 15)), ((30, 90), (30, 90)), ((500, 9 ** 9), (120, 120)), ((90, 20), (90, 90)), (('x', None), (30, 90)), ((float('inf'), 3), (30, 90))):
         got = lj.ping_range({'ping_min_s': said[0], 'ping_max_s': said[1]})
         ok('a ping each %s to %s s: each %d to %d' % (*said, *used), got == used, got)
-    r = sh(sys.executable, T + '/tools/lock.py', 'join', '--sign-job', '--key', T + '/keys/asker', '--', 'run', M1, 'ps1', 'hle', '^t-')
+    r = sh(sys.executable, T + '/tools/lock.py', 'join', '--sign-job', '--key', T + '/keys/asker', '--', 'run', M1, 'ps1', 'hle', 't-*')
     v = dict(l.split('=', 1) for l in r.splitlines() if '=' in l)
     ok('a task is asked for 4 hours', int(v['exp']) - int(v['ts']) == 4 * 3600, r)
 
