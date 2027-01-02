@@ -828,6 +828,21 @@ try:
     )
     ok('e2e: --dry-run verifies job without claiming', r_dry.returncode == 0 and '"job_id": 1' in r_dry.stdout, r_dry.stderr)
 
+    # Under the free-disk floor no job is claimed: --dry-run and --once both say why and leave it open
+    for how in ('--dry-run', '--once'):
+        r_full = subprocess.run(
+            [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', how,
+             '--config', cfg_run_as,
+             '--board', urlA, '--git-url', upstream, '--allowed-signers', allowed_ro,
+             '--key', k_w1, '--state-dir', st_w1, '--work-dir', wd_w1, '--worker-id', 'w1', '--owner', 'dravee'],
+            capture_output=True, text=True, env=dict(env_w, LOCK_JOIN_FAKE_DISK_FREE_GB='1.0'), timeout=30,
+        )
+        _, st_full = req_json(urlA + '/api/v1/status')
+        j_full = next((j for j in st_full.get('jobs', []) if j['job_id'] == 1), {})
+        ok('e2e: %s with the disk full defers the job without claiming it' % how,
+           r_full.returncode == 0 and 'deferring job #1: disk floor unmet' in r_full.stderr
+           and j_full.get('state') == 'open' and not j_full.get('results'), r_full.stderr + str(j_full))
+
     # Real worker `--once`: claims, sends ping, runs fake cmake/ctest/run-tests.py under run_as, posts signed result!
     r_run = subprocess.run(
         [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--once',
