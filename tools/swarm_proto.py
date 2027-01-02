@@ -3,9 +3,9 @@
 """swarm_proto.py: shared wire format, OpenSSH ssh-keygen -Y crypto, validators,
 and output sanitizer for `swarm_board.py` and `lock_join.py`.
 
-All 6 message types share a single canonical armored envelope:
+All 7 message types share a single canonical armored envelope:
   -----BEGIN XSPE SWARM <TYPE>-----
-  v=1
+  v=2
   ts=<unix-utc>
   nonce=<32-hex>
   <type-specific key=value lines>
@@ -16,8 +16,13 @@ All 6 message types share a single canonical armored envelope:
 
 Replay protection uses msg_id = sha256(signed_payload_bytes) stored until expiry
 (no monotonic per-key seq), so shared keys and out-of-order delivery work cleanly.
+
+v=2 (2027-01): who sends v=1 may be a worker that runs its tasks without a wall, so nobody takes it. A RESULT names
+the task by the msg_id of the JOB that was signed (job_msg), and says nothing about the processor: that is what the
+machine said when its key was approved. The tests are names or simple patterns (* and ?), never an expression.
 """
 import base64
+import fnmatch
 import getpass
 import hashlib
 import os
@@ -32,11 +37,15 @@ import sys
 import tempfile
 import time
 
-PROTO_VERSION = '1'
-MSG_TYPES = ('JOIN', 'ADMIN', 'JOB', 'CLAIM', 'PING', 'RESULT')
+PROTO_VERSION = '2'
+HOW_TO_UPDATE = ('update agent-tools (git pull), and on a machine that takes tasks run as root, again: '
+                 'bash tools/swarm-join.sh --name NAME --owner OWNER')
+SAME_OWNER = 'only machines of one owner say this, and no other owner has confirmed it'        # what verified_same_owner means
+MSG_TYPES = ('JOIN', 'ADMIN', 'REVOKED', 'JOB', 'CLAIM', 'PING', 'RESULT')
 NAMESPACES = {
     'JOIN': 'xspe-swarm-join',
     'ADMIN': 'xspe-swarm-admin',
+    'REVOKED': 'xspe-swarm-revoked',
     'JOB': 'xspe-swarm-job',
     'CLAIM': 'xspe-swarm-claim',
     'PING': 'xspe-swarm-ping',
@@ -58,9 +67,12 @@ PING_MIN_SEC = 30
 PING_MAX_SEC = 90
 LEASE_TTL_SEC = 3 * PING_MAX_SEC
 MAX_JOB_RETURNS = 2
+REVOKED_MOST = 400                   # keys in a list of revoked ones: it must fit in a message
 MAX_FAIL_LINES = 8
 MAX_RESULT_TESTS = 250
+MAX_TEST_GLOBS = 16
 SSH_VERIFY_TIMEOUT_SEC = 5
+SIGN_TIMEOUT_SEC = 300                # somebody may have to type a passphrase
 
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -69,17 +81,20 @@ FP_RE = re.compile(r'^SHA256:[A-Za-z0-9+/]{43}$')
 ID_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}$')
 MACHINE_RE = re.compile(r'^[a-z0-9][a-z0-9_-]{0,31}(?:/[a-z0-9][a-z0-9_-]{0,31})?$')
 TEST_NAME_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,128}$')
-REGEX_CHAR_RE = re.compile(r'^[A-Za-z0-9_^$().|+*?\[\]-]{1,128}$')
-REDOS_RE = re.compile(
-    r'(?:\([^)]*[+*][^)]*\)\s*[+*?]|\{\s*\d+\s*,\s*\}\s*[+*]|\(\.\*[^)]*\)\s*[+*])'
-)
+TEST_GLOB_RE = re.compile(r'^[A-Za-z0-9_.:*?][A-Za-z0-9_.:*?-]{0,127}$')
 QUIET_UTC_RE = re.compile(r'^(?:none|(?:[01]\d|2[0-3]):[0-5]\d-(?:[01]\d|2[0-3]):[0-5]\d)$')
 PCI_ID_RE = re.compile(r'^[0-9a-f]{4}:[0-9a-f]{4}$')
-ISA_TOKEN_RE = re.compile(r'^[a-z0-9_.-]{1,24}$')
 LEASE_ID_RE = re.compile(r'^[A-Za-z0-9_-]{8,64}$')
 UINT_RE = re.compile(r'^[0-9]{1,12}$')
 POSINT_RE = re.compile(r'^[1-9][0-9]{0,11}$')
 FLOAT_RE = re.compile(r'^[0-9]{1,9}(?:\.[0-9]{1,4})?$')
+
+# what a processor may say that it has: what lock_join.py looks for, and nothing else
+ISA_X86 = (
+    'sse4_2', 'avx', 'avx2', 'fma', 'bmi2', 'aes',
+    'avx512f', 'avx512dq', 'avx512bw', 'avx512vl', 'avx512vbmi',
+)
+ISA_ARM = ('neon', 'asimd', 'crc32', 'sha2', 'aes', 'dotprod', 'sve', 'sve2')
 
 ALLOWED_MODES = frozenset(('hle', 'mle', 'lle'))
 ALLOWED_ROLES = frozenset(('ask', 'run'))
@@ -338,16 +353,36 @@ def load_allowed_signers_fps(allowed_signers_path):
 def sign_bytes(payload_bytes, namespace, key_path):
     """Sign PAYLOAD_BYTES with OpenSSH `ssh-keygen -Y sign` under NAMESPACE."""
     check_secret_file_0600(key_path, 'signing key')
-    r = subprocess.run(
-        ['ssh-keygen', '-Y', 'sign', '-n', namespace, '-f', key_path],
-        input=payload_bytes, capture_output=True, env=clean_env(), timeout=30,
-    )
+    try:
+        # a key with a passphrase: an agent that has it signs, or ssh-keygen asks at the terminal. Without both it fails at once
+        r = subprocess.run(
+            ['ssh-keygen', '-Y', 'sign', '-n', namespace, '-f', key_path],
+            input=payload_bytes, capture_output=True, timeout=SIGN_TIMEOUT_SEC,
+            env=clean_env({k: os.environ[k] for k in ('SSH_AUTH_SOCK',) if k in os.environ}),
+        )
+    except subprocess.TimeoutExpired:
+        raise ProtoError('sign_failed', 'ssh-keygen -Y sign had no passphrase after %d s' % SIGN_TIMEOUT_SEC)
     if r.returncode != 0:
-        raise ProtoError('sign_failed', 'ssh-keygen -Y sign failed (rc=%d)' % r.returncode)
+        why = r.stderr.decode('utf-8', errors='replace').strip().splitlines()
+        raise ProtoError('sign_failed', 'ssh-keygen -Y sign failed (rc=%d): %s' % (r.returncode, why[-1] if why else ''))
     sig = r.stdout.decode('utf-8', errors='replace')
     if SIG_BEGIN not in sig or SIG_END not in sig:
         raise ProtoError('sign_failed', 'ssh-keygen -Y sign produced invalid output')
     return sig.strip() + '\n'
+
+
+def signature_fingerprint(sig_text):
+    """The fingerprint of the key that an SSH signature names, read from the signature itself without ssh-keygen, so that
+    who verifies can turn away a key it does not know before it costs a process. '' when it is no ed25519 signature.
+    It proves nothing: anybody can write another's key there."""
+    try:
+        blob = base64.b64decode(''.join(sig_text.replace(SIG_BEGIN, '').replace(SIG_END, '').split()), validate=True)
+        size = int.from_bytes(blob[10:14], 'big')
+        if blob[:10] != b'SSHSIG\x00\x00\x00\x01' or len(blob) < 14 + size:
+            return ''
+        return pubkey_fingerprint('ssh-ed25519 ' + base64.b64encode(blob[14:14 + size]).decode('ascii'))
+    except (ValueError, ProtoError):
+        return ''
 
 
 def _run_verify_with_file(payload_bytes, sig_text, namespace, allowed_signers_path,
@@ -408,8 +443,8 @@ def verify_against_file(payload_bytes, sig_text, namespace, allowed_signers_path
     )
     if not principal:
         return None, None, err
-    by_p, _ = load_allowed_signers_fps(allowed_signers_path)
-    return principal, by_p.get(principal, ''), ''
+    # the key that signed, not the one that the file has under this name: two lines may have the same one
+    return principal, signature_fingerprint(sig_text), ''
 
 
 def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
@@ -417,15 +452,11 @@ def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
     """Verify signature against an iterable of (principal, pubkey_str) pairs.
     Returns (principal, fp, '') or (None, None, reason)."""
     lines = []
-    fp_map = {}
     for principal, pub in entries:
         try:
-            norm = normalize_pubkey(pub)
-            fp = pubkey_fingerprint(norm)
+            lines.append('%s %s' % (principal, normalize_pubkey(pub)))
         except ProtoError:
             continue
-        lines.append('%s %s' % (principal, norm))
-        fp_map[principal] = fp
     if not lines:
         return None, None, 'no_allowed_keys'
     signers_path = None
@@ -439,7 +470,7 @@ def verify_against_pubkeys(payload_bytes, sig_text, namespace, entries,
         )
         if not principal:
             return None, None, err
-        return principal, fp_map.get(principal, ''), ''
+        return principal, signature_fingerprint(sig_text), ''
     finally:
         if signers_path:
             try:
@@ -528,22 +559,22 @@ def format_envelope(msg_type, ordered_pairs, key_path):
 
 # ---------------------------------------------------------------- Field validators
 
-def validate_regex(regex):
-    if not isinstance(regex, str) or not (1 <= len(regex) <= 128):
-        raise ProtoError('invalid_regex', 'regex length must be 1..128')
-    if regex.startswith('-'):
-        raise ProtoError('invalid_regex', 'regex must not start with -')
-    if not REGEX_CHAR_RE.match(regex):
-        raise ProtoError('invalid_regex', 'regex contains disallowed characters')
-    if '$(' in regex:
-        raise ProtoError('invalid_regex', 'regex contains disallowed sequence')
-    if REDOS_RE.search(regex):
-        raise ProtoError('invalid_regex', 'regex contains nested quantifiers (ReDoS guard)')
-    try:
-        re.compile(regex)
-    except re.error as e:
-        raise ProtoError('invalid_regex', 'regex compile error: %s' % e)
-    return regex
+def validate_test_globs(csv_str):
+    """1 to 16 patterns with a comma between them: * is any number of letters, ? is one"""
+    globs = csv_str.split(',')
+    if len(globs) > MAX_TEST_GLOBS:
+        raise ProtoError('invalid_tests', 'at most %d patterns, and these are %d' % (MAX_TEST_GLOBS, len(globs)))
+    for g in globs:
+        if not TEST_GLOB_RE.match(g):
+            raise ProtoError('invalid_tests', 'invalid pattern: %.140s (a test name in which * is any number of letters and ? is one)' % g)
+    return globs
+
+
+def pick_tests(tests_kind, tests, registered):
+    """(those of the REGISTERED tests that a job asks for, the names that it asks for and that are not there)"""
+    if tests_kind == 'names':
+        return [n for n in tests if n in registered], [n for n in tests if n not in registered]
+    return [n for n in sorted(registered) if any(fnmatch.fnmatchcase(n, g) for g in tests)], []
 
 
 def validate_test_names(csv_str):
@@ -573,14 +604,20 @@ def parse_isa_csv(csv_str):
         return []
     tags = csv_str.split(',')
     for t in tags:
-        if not ISA_TOKEN_RE.match(t):
-            raise ProtoError('invalid_isa', 'invalid ISA extension token: %s' % t)
+        if t not in ISA_X86 and t not in ISA_ARM:
+            raise ProtoError('invalid_isa', 'not an ISA extension that counts here: %.24s' % t)
     return sorted(set(tags))
 
 
+def check_version(fields):
+    v = fields.get('v', '')
+    if v != PROTO_VERSION:
+        raise ProtoError('unsupported_version', 'this message is v=%s and v=%s is needed: %s' % (
+            v if UINT_RE.match(v) else '?', PROTO_VERSION, HOW_TO_UPDATE))
+
+
 def _check_common_header(fields, now=None, check_ts=True, max_skew=MAX_CLOCK_SKEW_SEC):
-    if fields.get('v') != PROTO_VERSION:
-        raise ProtoError('unsupported_version', 'expected v=%s' % PROTO_VERSION)
+    check_version(fields)
     if 'seq' in fields:
         raise ProtoError('unexpected_field', 'seq is not used; replay protection uses msg_id + nonce')
     nonce = fields.get('nonce', '')
@@ -754,6 +791,16 @@ def validate_admin_fields(fields, now=None, check_ts=True):
     raise ProtoError('invalid_action', 'admin action must be approve, revoke, or canary')
 
 
+def validate_revoked_fields(fields, now=None, check_ts=True):
+    """The whole list of the keys that count no more. A later one takes its place."""
+    msg_ts, nonce, _ = _check_common_header(fields, now=now, check_ts=check_ts)
+    _req_keys(fields, ('v', 'ts', 'nonce', 'revoked'))
+    fps = [] if fields['revoked'] == 'none' else fields['revoked'].split(',')
+    if len(fps) > REVOKED_MOST or fps != sorted(set(fps)) or not all(FP_RE.match(f) for f in fps):
+        raise ProtoError('invalid_revoked', 'revoked must be none or up to %d fingerprints, each once and in order' % REVOKED_MOST)
+    return {'ts': msg_ts, 'nonce': nonce, 'revoked': fps}
+
+
 def validate_job_fields(fields, now=None, mode='submit'):
     """Validate JOB fields.
     mode='submit': enforces |ts - now| <= MAX_CLOCK_SKEW_SEC and ts < exp <= ts + 3 days.
@@ -784,12 +831,12 @@ def validate_job_fields(fields, now=None, mode='submit'):
     if jmode not in ALLOWED_MODES:
         raise ProtoError('invalid_mode', 'mode must be hle, mle, or lle')
     tk = fields['tests_kind']
-    if tk == 'regex':
-        tests = validate_regex(fields['tests'])
+    if tk == 'glob':
+        tests = validate_test_globs(fields['tests'])
     elif tk == 'names':
         tests = validate_test_names(fields['tests'])
     else:
-        raise ProtoError('invalid_tests_kind', 'tests_kind must be regex or names')
+        raise ProtoError('invalid_tests_kind', 'tests_kind must be glob or names')
     requires = validate_requires(fields['requires'])
     worker = fields['worker']
     if worker != 'any' and not ID_RE.match(worker):
@@ -845,9 +892,9 @@ def validate_ping_fields(fields, now=None, check_ts=True):
 def validate_result_fields(fields, now=None, check_ts=True):
     msg_ts, nonce, _ = _check_common_header(fields, now=now, check_ts=check_ts)
     fixed = (
-        'v', 'ts', 'nonce', 'lease_id', 'job_id', 'sha', 'status',
+        'v', 'ts', 'nonce', 'lease_id', 'job_id', 'job_msg', 'sha', 'status',
         'total', 'passed', 'failed', 'skipped', 'notrun',
-        'elapsed_s', 'peak_rss_mb', 'log_sha256', 'cpu', 'isa',
+        'elapsed_s', 'peak_rss_mb', 'log_sha256',
     )
     optional_fixed = ('truncated_count',)
     missing = [k for k in fixed if k not in fields]
@@ -903,10 +950,8 @@ def validate_result_fields(fields, now=None, check_ts=True):
         raise ProtoError('invalid_number', 'elapsed_s must be a non-negative number')
     if not SHA256_RE.match(fields['log_sha256']):
         raise ProtoError('invalid_log_sha256', 'log_sha256 must be 64 lowercase hex characters')
-    if not (1 <= len(fields['cpu']) <= 96):
-        raise ProtoError('invalid_cpu', 'invalid cpu')
-    check_clean_text(fields['cpu'], 'cpu')
-    isa = parse_isa_csv(fields['isa'])
+    if not SHA256_RE.match(fields['job_msg']):
+        raise ProtoError('invalid_job_msg', 'job_msg must be the msg_id of the signed job, 64 lowercase hex characters')
 
     total = int(fields['total'])
     passed = int(fields['passed'])
@@ -919,14 +964,24 @@ def validate_result_fields(fields, now=None, check_ts=True):
         if any(st in ('fail', 'timeout', 'notrun') for st, _s in tests.values()):
             raise ProtoError('false_green', 'status=pass forbidden when per-test entries contain fail/timeout/notrun')
 
+    # the sums say what the entries say: a failure that is counted and not listed, or a test that is neither, is no result
+    listed = [st for st, _s in tests.values()]
+    for said, kinds in ((passed, ('pass',)), (failed, ('fail', 'timeout')), (skipped, ('skipped',)), (notrun, ('notrun',))):
+        seen = sum(1 for st in listed if st in kinds)
+        if seen > said or (seen < said and not truncated_count):
+            raise ProtoError('bad_sums', '%d %s, and the entries have %d' % (said, '/'.join(kinds), seen))
+    if total != passed + failed + skipped + notrun or total != len(listed) + truncated_count:
+        raise ProtoError('bad_sums', 'total=%d is not the sum of its parts, or of the %d entries and the %d left out' % (
+            total, len(listed), truncated_count))
+
     fails.sort(key=lambda x: x[0])
     return {
         'ts': msg_ts, 'nonce': nonce, 'lease_id': fields['lease_id'],
-        'job_id': int(fields['job_id']), 'sha': fields['sha'], 'status': fields['status'],
+        'job_id': int(fields['job_id']), 'job_msg': fields['job_msg'], 'sha': fields['sha'], 'status': fields['status'],
         'total': total, 'passed': passed, 'failed': failed, 'skipped': skipped, 'notrun': notrun,
         'truncated_count': truncated_count,
         'elapsed_s': float(fields['elapsed_s']), 'peak_rss_mb': int(fields['peak_rss_mb']),
-        'log_sha256': fields['log_sha256'], 'cpu': fields['cpu'], 'isa': isa,
+        'log_sha256': fields['log_sha256'],
         'tests': tests, 'notrun_reasons': notrun_reasons,
         'fails': [txt for _, txt in fails],
     }
@@ -969,6 +1024,9 @@ def parse_and_verify(raw_text, msg_type, *, allowed_signers=None, pubkeys=None,
         expires_at = parsed['ts'] + 2 * MAX_CLOCK_SKEW_SEC
     elif msg_type == 'ADMIN':
         parsed = validate_admin_fields(fields, now=now, check_ts=check_ts)
+        expires_at = parsed['ts'] + 2 * MAX_CLOCK_SKEW_SEC
+    elif msg_type == 'REVOKED':
+        parsed = validate_revoked_fields(fields, now=now, check_ts=check_ts)
         expires_at = parsed['ts'] + 2 * MAX_CLOCK_SKEW_SEC
     elif msg_type == 'JOB':
         parsed = validate_job_fields(fields, now=now, mode=job_mode)
@@ -1180,6 +1238,12 @@ def build_signed_admin(action, key_path, *, target_fp='', target_pubkey='', prin
     return format_envelope('ADMIN', pairs, key_path)
 
 
+def build_signed_revoked(fps, key_path, now=None):
+    ts = int(time.time()) if now is None else int(now)
+    return format_envelope('REVOKED', [
+        ('v', PROTO_VERSION), ('ts', ts), ('nonce', new_nonce()), ('revoked', ','.join(sorted(set(fps))) or 'none')], key_path)
+
+
 def build_signed_job(sha, machine, mode, tests_kind, tests, key_path, *,
                      requires='none', worker='any', ttl_sec=86400, now=None):
     ts = int(time.time()) if now is None else int(now)
@@ -1233,7 +1297,6 @@ def build_signed_result(result_fields, tests_map, fail_lines, key_path, *,
                         notrun_reasons=None, forbidden=(), now=None):
     ts = int(time.time()) if now is None else int(now)
     notrun_reasons = notrun_reasons or {}
-    isa_s = ','.join(sorted(set(result_fields.get('isa') or ()))) or 'none'
     trunc_count = int(result_fields.get('truncated_count', 0))
     if len(tests_map) > MAX_RESULT_TESTS and trunc_count == 0:
         trunc_count = len(tests_map) - MAX_RESULT_TESTS
@@ -1241,6 +1304,7 @@ def build_signed_result(result_fields, tests_map, fail_lines, key_path, *,
         ('v', PROTO_VERSION), ('ts', ts), ('nonce', new_nonce()),
         ('lease_id', result_fields['lease_id']),
         ('job_id', int(result_fields['job_id'])),
+        ('job_msg', result_fields['job_msg']),
         ('sha', result_fields['sha']),
         ('status', result_fields['status']),
         ('total', int(result_fields['total'])),
@@ -1252,8 +1316,6 @@ def build_signed_result(result_fields, tests_map, fail_lines, key_path, *,
         ('elapsed_s', '%.2f' % float(result_fields['elapsed_s'])),
         ('peak_rss_mb', int(result_fields['peak_rss_mb'])),
         ('log_sha256', result_fields['log_sha256']),
-        ('cpu', sanitize_cpu_model(result_fields['cpu'], forbidden=forbidden)),
-        ('isa', isa_s),
     ]
     # Prioritize fail/timeout/notrun entries first before clipping at MAX_RESULT_TESTS
     prio = {'fail': 0, 'timeout': 1, 'notrun': 2, 'skipped': 3, 'pass': 4}

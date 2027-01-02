@@ -8,40 +8,51 @@ a job), verifies official-branch SHA reachability in a local bare clone, runs
 CPU-only tests via `shared-test.py` + `tools/ci/run-tests.py` at nice 20 under
 FreeBSD ZFS-ARC-aware RAM and disk/cache budgets, renews claims with randomized
 signed pings, and posts OpenSSH-signed sanitized results back to the board.
+
+All that a commit says to run, runs behind swarm_wall.py's wall: without network,
+home, key or another task's files. A machine without that wall takes no job.
+What is in the work directory, by who writes it:
+  official/   this program: the clone, the checkout, the files a configure downloads
+              (swarm_deps.py). A task reads it.
+  zone/       the tasks: builds and caches, of one branch at a time (swarm_wall.Zone)
+  parked/, logs/, zone.json    this program. A task does not see them.
 """
 import argparse
 import errno
 import fcntl
 import glob
 import hashlib
+import http.client
 import importlib.util
 import json
 import os
 import platform
+import pwd
 import random
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
 SWARM_PROTO_PY = os.path.join(HERE, 'swarm_proto.py')
+CODE = ('lock.py', 'lock_join.py', 'swarm_proto.py', 'swarm_wall.py', 'swarm_deps.py', 'shared-test.py')
 
 DEFAULT_DISK_CAP_GB = 60.0
 DEFAULT_DISK_FLOOR_GB = 5.0
 DEFAULT_CCACHE_CAP_GB = 10.0
+DEFAULT_DOWNLOAD_CAP_GB = 4.0         # what one task may download for its configure
 DEFAULT_SEARCH_CACHE_CAP_GB = 8.0
 DEFAULT_CTIL_CACHE_CAP_GB = 8.0
 DEFAULT_RAM_RESERVE_GB = 8.0
@@ -52,6 +63,13 @@ DEFAULT_POLL_SEC = 15
 DEFAULT_TEST_TIMEOUT_SEC = 1800
 DEFAULT_TASK_TIMEOUT_SEC = 7200
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+PING_LEAST_SEC, PING_MOST_SEC = 15, 120
+NOT_NOW_SEC = 60, 600                # a task that the board did not give is asked for again after so long, at first and at most
+TASK_DISK_LEFT_GB = 1.0              # a task that leaves less free is stopped
+TASK_LOG_MOST = 1 << 30              # ... and one that prints more
+TASK_OUTPUT_MOST = 128 << 20         # what is read of ctest's list and of the results
+CONFIGURE_ROUNDS = 8                 # at most so often again, because files came that the last one had not
+MAIN_REF = 'refs/remotes/origin/main'
 LOOPBACK_HOSTS = frozenset(('127.0.0.1', 'localhost', '::1'))
 
 VENDOR_ICD_PATTERNS = {
@@ -68,18 +86,13 @@ GPU_NAME_RE = re.compile(r'(?:^|_)(?:gpu|vk|vulkan|sdl|window|audio|render)(?:_|
 
 CONFIG_KEYS = frozenset((
     'board_url', 'repo', 'git_url', 'worker_id', 'owner', 'work_dir', 'state_dir',
-    'allowed_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb',
+    'allowed_signers', 'owner_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb', 'download_cap_gb',
     'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
     'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
     'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
-    'run_as',
+    'run_as', 'wall_ro',
 ))
 
-INTERESTING_X86_ISA = (
-    'sse4_2', 'avx', 'avx2', 'fma', 'bmi2',
-    'avx512f', 'avx512dq', 'avx512bw', 'avx512vl', 'avx512vbmi',
-)
-INTERESTING_ARM_ISA = ('neon', 'asimd', 'crc32', 'sha2', 'aes', 'dotprod', 'sve', 'sve2')
 PREFERRED_PROBE_TESTS = ('xcc_ir', 'reject_locknever', 'rec_rv64_idiom')
 
 GIT_SAFE_CONFIG = (
@@ -88,6 +101,7 @@ GIT_SAFE_CONFIG = (
     '-c', 'filter.lfs.process=',
     '-c', 'filter.lfs.required=false',
     '-c', 'submodule.recurse=false',
+    '-c', 'core.symlinks=false',
 )
 
 
@@ -101,6 +115,8 @@ class DeferTask(Exception):
 
 _ST_MOD = None
 _SP_MOD = None
+_SW_MOD = None
+_SD_MOD = None
 
 
 def _load_mod(name, path):
@@ -125,6 +141,20 @@ def _load_proto():
     if _SP_MOD is None:
         _SP_MOD = _load_mod('swarm_proto_mod', SWARM_PROTO_PY)
     return _SP_MOD
+
+
+def _load_wall():
+    global _SW_MOD
+    if _SW_MOD is None:
+        _SW_MOD = _load_mod('swarm_wall', os.path.join(HERE, 'swarm_wall.py'))
+    return _SW_MOD
+
+
+def _load_deps():
+    global _SD_MOD
+    if _SD_MOD is None:
+        _SD_MOD = _load_mod('swarm_deps', os.path.join(HERE, 'swarm_deps.py'))
+    return _SD_MOD
 
 
 def _is_test_mode():
@@ -220,14 +250,15 @@ def check_readonly_path(path, label, check_parent=False, *, allow_owner_for_test
         raise Refused(pe.detail)
 
 
-def check_trust_and_code_readonly(allowed_signers, config_path=None):
-    """Enforce read-only & non-worker-owned agent-tools, allowed_signers, config.json, and all ancestors to /."""
+def check_trust_and_code_readonly(allowed_signers, owner_signers, config_path=None):
+    """Enforce read-only & non-worker-owned agent-tools, allowed_signers, owner_signers, config.json, and all ancestors to /."""
     check_readonly_path(HERE, 'agent-tools directory', check_parent=False)
-    for fname in ('lock.py', 'lock_join.py', 'swarm_proto.py', 'shared-test.py'):
+    for fname in CODE:
         fpath = os.path.join(HERE, fname)
         if os.path.exists(fpath):
             check_readonly_path(fpath, fname, check_parent=False)
     check_readonly_path(allowed_signers, 'allowed_signers', check_parent=True)
+    check_readonly_path(owner_signers, 'owner_signers (the key of the board\'s owner, whose list of revoked keys counts)', check_parent=True)
     if config_path and os.path.exists(config_path):
         check_readonly_path(config_path, 'config.json', check_parent=True)
 
@@ -529,7 +560,7 @@ def probe_isa_extensions():
                 for line in f:
                     if line.startswith(('flags', 'Features')) and ':' in line:
                         tokens = set(line.split(':', 1)[1].lower().split())
-                        for ext in INTERESTING_X86_ISA + INTERESTING_ARM_ISA:
+                        for ext in sp.ISA_X86 + sp.ISA_ARM:
                             if ext in tokens:
                                 found.add(ext)
                         if 'asimd' in tokens:
@@ -562,7 +593,7 @@ def probe_isa_extensions():
                 norm = tok.strip().lower().replace('.', '_')
                 if norm == 'aesni':
                     norm = 'aes'
-                if norm in INTERESTING_X86_ISA or norm == 'aes':
+                if norm in sp.ISA_X86:
                     found.add(norm)
         if 'aarch64' in (platform.machine() or '').lower() or 'arm64' in (platform.machine() or '').lower():
             found.add('neon')
@@ -576,7 +607,7 @@ def probe_isa_extensions():
             )
             if r.returncode == 0:
                 tokens = set(t.lower().replace('.', '_') for t in r.stdout.split())
-                for ext in INTERESTING_X86_ISA:
+                for ext in sp.ISA_X86:
                     if ext in tokens:
                         found.add(ext)
         except (OSError, subprocess.SubprocessError):
@@ -716,7 +747,11 @@ def probe_disk_free_gb(path):
         if parent == p:
             break
         p = parent
-    return shutil.disk_usage(p or '/').free / float(1024 ** 3)
+    free = shutil.disk_usage(p or '/').free
+    image = pwd.getpwuid(os.getuid()).pw_dir + '.img'       # swarm-join.sh's: it grows on the machine's own disk
+    if os.path.exists(image):
+        free = min(free, shutil.disk_usage(os.path.dirname(image)).free)
+    return free / float(1024 ** 3)
 
 
 def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
@@ -726,15 +761,20 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     st = _load_shared_test()
     if not build_dir or not os.path.isdir(build_dir):
         return {}
-    bench_env = sp.clean_env(build_gpu_env_vars(allow_gpu, src_dir=src_dir))
-    ct = subprocess.run(
-        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=bench_env, timeout=60,
-    )
-    if ct.returncode != 0:
+    sw = _load_wall()
+    src_dir, build_dir = os.path.realpath(src_dir or build_dir), os.path.realpath(build_dir)
+    try:
+        wall = sw.wall_of([src_dir], [build_dir], [])
+        wall.prove()
+    except sw.NoWall as e:
+        _log('no speed tests, they run behind the wall too: %s' % e)
+        return {}
+    bench_env = task_env(build_gpu_env_vars(allow_gpu, src_dir=src_dir))
+    rc, out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], build_dir, bench_env, 60, TASK_OUTPUT_MOST)
+    if rc != 0:
         return {}
     try:
-        show_only = json.loads(ct.stdout)
+        show_only = json.loads(out)
     except ValueError:
         return {}
     props = st.props_of(show_only)
@@ -748,30 +788,14 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     if not chosen:
         return {}
     rx = '^(%s)$' % '|'.join(re.escape(n) for n in chosen)
-    xml_path = None
+    rc, out = wall.output(
+        ['/bin/sh', '-c', 'mkdir /tmp/speed && ctest --test-dir "$0" -R "$1" -j 1 --timeout "$2" --output-junit /tmp/speed/a.xml >/dev/null; '
+         'exec "$3" -I -B "$4" junit /tmp/speed', build_dir, rx, str(int(timeout_sec)), sys.executable, sw.INSIDE + '/swarm_wall.py'],
+        build_dir, bench_env, timeout_sec * len(chosen) + 30, TASK_OUTPUT_MOST)
     try:
-        fd, xml_path = tempfile.mkstemp(prefix='xspe-probe-', suffix='.xml')
-        os.close(fd)
-        subprocess.run(
-            ['ctest', '--test-dir', build_dir, '-R', rx, '-j', '1',
-             '--timeout', str(int(timeout_sec)), '--output-junit', xml_path],
-            capture_output=True, env=bench_env, timeout=timeout_sec * len(chosen) + 30,
-            preexec_fn=_child_preexec,
-        )
-        timings = {}
-        if os.path.isfile(xml_path) and os.path.getsize(xml_path) > 0:
-            for name, status, secs, _out in st.parse_junit(open(xml_path, 'rb').read()):
-                if status == 'pass' and secs > 0:
-                    timings[name] = round(float(secs), 3)
-        return timings
-    except (OSError, ET.ParseError, subprocess.SubprocessError):
+        return {str(n): round(float(t), 3) for n, s, t, _o in json.loads(out) if s == 'pass' and t > 0} if rc == 0 else {}
+    except (ValueError, TypeError):
         return {}
-    finally:
-        if xml_path:
-            try:
-                os.unlink(xml_path)
-            except OSError:
-                pass
 
 
 def default_ram_thresholds(total_gb, swap_gb):
@@ -906,41 +930,36 @@ def record_peak_rss(state_dir, machine, has_kit, peak_rss_kb):
     atomic_write_json(path, hist, mode=0o600)
 
 
-def measure_pgid_rss_kb(pgid):
+def measure_task_rss_kb(pid):
+    """What PID and all that it started have in memory. What runs in a jail is not among them: Wall.peak_kb() has that."""
     sp = _load_proto()
     try:
-        r = subprocess.run(['ps', '-ax', '-o', 'pgid=,rss='], capture_output=True, text=True,
-                           env=sp.clean_env(), timeout=5)
-        if r.returncode != 0:
-            return 0
-        total = 0
-        for line in r.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                try:
-                    if int(parts[0]) == pgid:
-                        total += int(parts[1])
-                except ValueError:
-                    pass
-        return total
-    except (OSError, subprocess.SubprocessError):
+        # one -o for each: to FreeBSD's ps all that is behind a = is the title of the first
+        r = subprocess.run(['ps', '-ax', '-o', 'pid=', '-o', 'ppid=', '-o', 'rss='],
+                           capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+        rows = [[int(x) for x in line.split()] for line in r.stdout.splitlines()]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return 0
+    kids = {}
+    for row in rows:
+        kids.setdefault(row[1], []).append(row[0])
+    tree, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in tree:
+            tree.add(p)
+            todo += kids.get(p, [])
+    return sum(row[2] for row in rows if row[0] in tree)
 
 
 def dir_size_bytes(path):
-    total = 0
-    if not os.path.exists(path):
-        return 0
-    for root, _dirs, files in os.walk(path):
-        for fn in files:
-            p = os.path.join(root, fn)
-            try:
-                st = os.lstat(p)
-                if stat.S_ISREG(st.st_mode):
-                    total += st.st_size
-            except OSError:
-                pass
-    return total
+    return _load_wall().tree_bytes(path)
+
+
+def used_bytes(work_dir):
+    """What WORK_DIR takes of its disk. du counts twice what two files share (a clone), and the filesystem does not, but
+    that may hold other things too."""
+    return min(dir_size_bytes(work_dir), shutil.disk_usage(work_dir).used)
 
 
 def _entry_lru_ts(path):
@@ -966,7 +985,7 @@ def _evict_dir_lru(dir_path, cap_bytes):
         if cur <= cap_bytes:
             break
         try:
-            sz = os.lstat(p).st_size
+            sz = os.lstat(p).st_blocks * 512
             os.unlink(p)
             cur -= sz
             evicted.append(p)
@@ -987,9 +1006,13 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
         ('xspe-ctil', float(cfg.get('ctil_cache_cap_gb', DEFAULT_CTIL_CACHE_CAP_GB))),
         ('ccache', float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB))),
     )
-    for sub, sub_gb in sub_caps:
-        if sub_gb > 0:
-            evicted += _evict_dir_lru(os.path.join(work_dir, 'caches', sub), int(sub_gb * gb))
+    # Tasks made what is in these: a link is no folder
+    sw = _load_wall()
+    tops = [t for t in (os.path.join(work_dir, 'zone'), os.path.join(work_dir, 'parked')) if os.path.isdir(t)]
+    for top in tops:
+        for sub, sub_gb in sub_caps:
+            if sub_gb > 0 and sw.is_folder(top, 'caches', sub):
+                evicted += _evict_dir_lru(os.path.join(top, 'caches', sub), int(sub_gb * gb))
 
     cap_bytes = int(float(cfg['disk_cap_gb']) * gb)
     floor_bytes = int(float(cfg['disk_floor_gb']) * gb)
@@ -998,8 +1021,13 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
         return int(probe_disk_free_gb(work_dir) * gb)
 
     def _need():
-        return dir_size_bytes(work_dir) > cap_bytes or _free_b() < floor_bytes
+        return used_bytes(work_dir) > cap_bytes or _free_b() < floor_bytes
 
+    if not _need():
+        return evicted
+
+    # 0. A branch's commit, before anything of main's
+    sw.Zone(work_dir).let_go()
     if not _need():
         return evicted
 
@@ -1022,14 +1050,14 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
     # 2. Oldest cache files across all caches
     if _need():
         cfiles = []
-        for sub in ('xspe-ctil', 'xspe-search', 'ccache'):
-            cdir = os.path.join(work_dir, 'caches', sub)
-            if not os.path.isdir(cdir):
-                continue
-            for root, _dirs, files in os.walk(cdir):
-                for fn in files:
-                    p = os.path.join(root, fn)
-                    cfiles.append((_entry_lru_ts(p), p))
+        for top in tops:
+            for sub in ('xspe-ctil', 'xspe-search', 'ccache'):
+                if not sw.is_folder(top, 'caches', sub):
+                    continue
+                for root, _dirs, files in os.walk(os.path.join(top, 'caches', sub)):
+                    for fn in files:
+                        p = os.path.join(root, fn)
+                        cfiles.append((_entry_lru_ts(p), p))
         cfiles.sort(key=lambda x: x[0])
         for _ts, p in cfiles:
             if not _need():
@@ -1040,32 +1068,27 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
             except OSError:
                 pass
 
-    # 3. Oldest inactive build dirs
-    builds_dir = os.path.join(work_dir, 'builds')
-    if os.path.isdir(builds_dir) and _need():
-        active_real = os.path.realpath(active_build) if active_build else None
-        bdirs = []
-        for n in os.listdir(builds_dir):
-            p = os.path.join(builds_dir, n)
-            if active_real and os.path.realpath(p) == active_real:
-                continue
-            bdirs.append((_entry_lru_ts(p), p))
-        bdirs.sort(key=lambda x: x[0])
-        for _ts, p in bdirs:
-            if not _need():
-                break
-            try:
-                if os.path.isdir(p) and not os.path.islink(p):
-                    shutil.rmtree(p)
-                else:
-                    os.unlink(p)
-                evicted.append(p)
-            except OSError:
-                pass
+    # 3. Oldest inactive build dirs, and then downloads
+    bdirs = []
+    for top in tops:
+        if sw.is_folder(top, 'builds'):
+            bdirs += [os.path.join(top, 'builds', n) for n in os.listdir(os.path.join(top, 'builds'))]
+    for p in sorted(bdirs, key=_entry_lru_ts):
+        if not _need():
+            break
+        if p == active_build:
+            continue
+        try:
+            sw.remove(p)
+            evicted.append(p)
+        except OSError as e:
+            _log('disk: %s' % e)
+    if _need():
+        _load_deps().Deps(os.path.join(work_dir, 'official', 'downloads'), '', _log).prune(lambda: not _need())
 
-    if dir_size_bytes(work_dir) > cap_bytes:
+    if used_bytes(work_dir) > cap_bytes:
         raise DeferTask('disk cap exceeded after LRU eviction (used %.2f GB > %.2f GB)' % (
-            dir_size_bytes(work_dir) / float(gb), cfg['disk_cap_gb']))
+            used_bytes(work_dir) / float(gb), cfg['disk_cap_gb']))
     if _free_b() < floor_bytes:
         raise DeferTask('disk floor unmet after LRU eviction (free %.2f GB < %.2f GB)' % (
             _free_b() / float(gb), cfg['disk_floor_gb']))
@@ -1089,15 +1112,18 @@ def _git(args, cwd=None, timeout=300, work_dir=None):
 
 def ensure_official_sha_and_checkout(work_dir, git_url, sha):
     """Fetch ONLY refs/heads/* from GIT_URL, verify SHA is reachable from an official branch via
-    merge-base --is-ancestor, and checkout detached worktree (no core.symlinks=false)."""
-    repo_git = os.path.join(work_dir, 'repo.git')
-    src_dir = os.path.join(work_dir, 'src')
-    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    merge-base --is-ancestor, and checkout detached worktree. A symlink of the commit becomes a plain
+    file with its target (core.symlinks=false): this program reads and deletes in the checkout, outside the wall."""
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+    src_dir = os.path.join(work_dir, 'official', 'src')
+    os.makedirs(os.path.dirname(repo_git), mode=0o700, exist_ok=True)
 
     if not os.path.isdir(repo_git):
         r = _git(['init', '--bare', repo_git], work_dir=work_dir)
         if r.returncode != 0:
             return None, None, 'git_init_failed'
+    # for the git that runs inside, too: to it, the plain file is what the commit has
+    _git(['--git-dir', repo_git, 'config', 'core.symlinks', 'false'], work_dir=work_dir)
 
     rf = _git(
         ['--git-dir', repo_git, 'fetch', '--prune', '--no-tags', '--',
@@ -1175,12 +1201,12 @@ def _child_preexec():
         pass
 
 
-def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event, extra_env=None):
+def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event, extra_env=None, pass_fds=()):
     """Run ARGV in its own session at nice 20 with 4 GB emergency RAM watchdog, peak RSS tracking,
-    and SIGTERM/SIGKILL cleanup."""
+    and SIGTERM/SIGKILL cleanup. It also ends when the disk or its output gets too full."""
     sp = _load_proto()
     ram_abort_gb = float(cfg['ram_abort_gb'])
-    tick_sec = 0.2 if _is_test_mode() else 5.0
+    tick_sec = 0.2 if _is_test_mode() else 1.0
     active_file = os.path.join(state_dir, 'active.json')
     os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
 
@@ -1191,7 +1217,7 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
         proc = subprocess.Popen(
             argv, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, env=sp.clean_env(extra_env),
-            preexec_fn=_child_preexec,
+            preexec_fn=_child_preexec, pass_fds=pass_fds,
         )
         pgid = proc.pid
         atomic_write_json(active_file, {'pid': proc.pid, 'pgid': pgid, 'started': int(time.time())})
@@ -1233,7 +1259,7 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
                     wstatus, rusage = ws, ru
                     break
 
-                rss_now = measure_pgid_rss_kb(pgid)
+                rss_now = measure_task_rss_kb(proc.pid)
                 if rss_now > peak_rss_kb:
                     peak_rss_kb = rss_now
 
@@ -1249,6 +1275,12 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
                 if ram['avail_gb'] < ram_abort_gb:
                     abort_reason = 'aborted_low_ram'
                     _log('emergency abort: available RAM %.2f GB < %.2f GB' % (ram['avail_gb'], ram_abort_gb))
+                    wstatus, rusage = _kill_group()
+                    break
+                free_gb = probe_disk_free_gb(log_path)
+                if free_gb < TASK_DISK_LEFT_GB or os.path.getsize(log_path) > TASK_LOG_MOST:
+                    abort_reason = 'aborted_disk'
+                    _log('abort: %.2f GB of disk free, and %d MB of output' % (free_gb, os.path.getsize(log_path) >> 20))
                     wstatus, rusage = _kill_group()
                     break
                 time.sleep(tick_sec)
@@ -1305,8 +1337,9 @@ def _sha256_files(paths):
 
 def _first_error_line(log_path):
     try:
-        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-            lines = [l.strip() for l in f if l.strip()]
+        with open(log_path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(log_path) - 65536))
+            lines = [l.strip() for l in f.read(65536).decode('utf-8', 'replace').splitlines() if l.strip()]
         for l in reversed(lines[-40:]):
             if any(w in l.lower() for w in ('error', 'fatal', 'failed', 'cmake error')):
                 return l
@@ -1317,52 +1350,102 @@ def _first_error_line(log_path):
 
 # ---------------------------------------------------------------- Board HTTP client & randomized lease pinger
 
-def _read_bounded_response(resp):
-    raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
-    if len(raw) > MAX_HTTP_RESPONSE_BYTES:
-        raise ValueError('response_too_large')
-    return json.loads(raw.decode('utf-8'))
-
-
-def board_get_json(board_url, path):
+def _board_call(board_url, path, body=None, most=MAX_HTTP_RESPONSE_BYTES):
+    """(HTTP code, the answer). The answer is a table whatever the board sends; 0 when there is none, with why in 'error'"""
     validate_board_url(board_url)
-    url = board_url.rstrip('/') + path
-    req = urllib.request.Request(url, headers={'User-Agent': 'xspe-lock-join/1'}, method='GET')
+    headers = {'User-Agent': 'xspe-lock-join/1'}
+    if body is not None:
+        headers['Content-Type'] = 'text/plain; charset=utf-8'
+    req = urllib.request.Request(board_url.rstrip('/') + path, data=body, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, _read_bounded_response(resp)
-    except urllib.error.HTTPError as e:
         try:
-            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
-            body = json.loads(raw.decode('utf-8', errors='replace'))
-        except ValueError:
-            body = {'error': 'http_%d' % e.code}
-        return e.code, body
-    except (urllib.error.URLError, OSError, ValueError) as e:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                code, raw = resp.status, resp.read(most + 1)
+        except urllib.error.HTTPError as e:
+            code, raw = e.code, e.read(most + 1)
+        if len(raw) > most:
+            return 0, {'error': 'response_too_large'}
+        try:
+            got = json.loads(raw.decode('utf-8', errors='replace'))
+        except (ValueError, RecursionError):
+            got = None
+        if not isinstance(got, dict):
+            got = {'error': 'http_%d' % code}
+            code = 0 if code == 200 else code
+        if 'error' in got:
+            got['error'] = ascii(got['error']).strip("'")[:200]
+        return code, got
+    except (OSError, ValueError, http.client.HTTPException) as e:
         return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
+
+
+def board_get_json(board_url, path, most=MAX_HTTP_RESPONSE_BYTES):
+    return _board_call(board_url, path, most=most)
 
 
 def board_post_signed(board_url, path, signed_text):
-    validate_board_url(board_url)
-    url = board_url.rstrip('/') + path
-    req = urllib.request.Request(
-        url,
-        data=signed_text.encode('utf-8'),
-        headers={'Content-Type': 'text/plain; charset=utf-8', 'User-Agent': 'xspe-lock-join/1'},
-        method='POST',
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, _read_bounded_response(resp)
-    except urllib.error.HTTPError as e:
+    return _board_call(board_url, path, signed_text.encode('utf-8'))
+
+
+class RevokedKeys:
+    """The keys that the board's owner has revoked: a list that he signs and the board passes on. The worker keeps the
+    newest that it has seen, so a board cannot hide it again behind an older one, or none."""
+
+    def __init__(self, board_url, owner_signers, path):
+        self.board_url, self.owner_signers, self.path = board_url, owner_signers, path
+        self.ts, self.fps, self.raw, self.said = 0, frozenset(), '', ''
+        raw = read_json(path, {}).get('raw')
+        if raw:
+            self._say(self._take(raw))
+
+    def _say(self, text):
+        if text and text != self.said:
+            _log(text)
+        self.said = text
+
+    def _take(self, raw):
+        """'' or what is wrong with RAW"""
         try:
-            raw = e.read(MAX_HTTP_RESPONSE_BYTES)
-            body = json.loads(raw.decode('utf-8', errors='replace'))
-        except ValueError:
-            body = {'error': 'http_%d' % e.code}
-        return e.code, body
-    except (urllib.error.URLError, OSError, ValueError) as e:
-        return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
+            got = _load_proto().parse_and_verify(raw, 'REVOKED', allowed_signers=self.owner_signers, check_ts=False)['parsed']
+        except _load_proto().ProtoError as e:
+            return 'a list of revoked keys that is not of the board\'s owner: %s' % e.detail
+        if got['ts'] < self.ts:
+            return 'the board shows an older list of revoked keys than before: the newer one counts'
+        if got['ts'] > self.ts:
+            self.ts, self.fps, self.raw = got['ts'], frozenset(got['revoked']), raw
+            atomic_write_json(self.path, {'raw': raw})
+            _log('%d key(s) are revoked' % len(self.fps))
+        return ''
+
+    def refresh(self):
+        """Ask the board. False when no task may be taken: who knows what is revoked now?"""
+        code, data = board_get_json(self.board_url, '/api/v1/revoked')
+        raw = data.get('raw_signed') if code == 200 else None
+        if not isinstance(raw, str):
+            self._say('no task is taken: the board does not say which keys are revoked (HTTP %d %s)' % (
+                code, data.get('error', '')))
+            return False
+        if not raw and self.ts:
+            self._say('the board shows no list of revoked keys any more: the one from before counts')
+        elif raw and raw != self.raw:
+            self._say(self._take(raw))
+        else:
+            self._say('')
+        return True
+
+
+def ping_range(answer):
+    """(least, most) seconds between pings, as the board's ANSWER to a claim says, within what it may say: neither a
+    flood nor silence until the lease is over"""
+    sp = _load_proto()
+    try:
+        got = [int(answer.get('ping_min_s', sp.PING_MIN_SEC)), int(answer.get('ping_max_s', sp.PING_MAX_SEC))]
+    except (ValueError, TypeError, OverflowError):
+        got = [sp.PING_MIN_SEC, sp.PING_MAX_SEC]
+    used = [min(max(s, PING_LEAST_SEC), PING_MOST_SEC) for s in got]
+    if used != got:
+        _log('the board asks for a ping each %d to %d s, it gets one each %d to %d' % (*got, *used))
+    return used[0], max(used)
 
 
 class LeasePinger:
@@ -1525,7 +1608,8 @@ def build_cmake_configure_args(src_dir, build_dir, caches_dir, machine, mode, la
     forcing -DXSPE_CTIL_GPU_BACKENDS=none whenever allow_gpu is empty OR the checked-out commit
     does not yet support XSPE_CTIL_GPU_DEVICES."""
     st = _load_shared_test()
-    cmake_argv = ['cmake', '-S', src_dir, '-B', build_dir]
+    # DEBUG: then CPMUtil says what it downloads, which swarm_deps.py reads
+    cmake_argv = ['cmake', '--log-level=DEBUG', '-S', src_dir, '-B', build_dir]
     cmake_argv += st.cmake_args_for(machine)
     cmake_argv += [
         '-DXSPE_MODE=' + mode,
@@ -1556,59 +1640,170 @@ def map_abort_status(abort_why):
         return 'timeout'
     if abort_why == 'aborted_low_ram':
         return 'aborted_low_ram'
+    # 'aborted_disk' too: the board has no word of its own for it, and reads it in the result's first line
     return 'runner_failed'
 
 
-def sandbox_home_env(sandbox_home):
-    """Ensure an isolated empty sandbox HOME + XDG_* tree exists and return its env mapping."""
-    xdg_cache = os.path.join(sandbox_home, '.cache')
-    xdg_data = os.path.join(sandbox_home, '.local', 'share')
-    xdg_config = os.path.join(sandbox_home, '.config')
-    xdg_state = os.path.join(sandbox_home, '.local', 'state')
-    for d in (sandbox_home, xdg_cache, xdg_data, xdg_config, xdg_state):
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    return {
-        'HOME': sandbox_home,
-        'XDG_CACHE_HOME': xdg_cache,
-        'XDG_DATA_HOME': xdg_data,
-        'XDG_CONFIG_HOME': xdg_config,
-        'XDG_STATE_HOME': xdg_state,
-    }
+TASK_HOME = '/tmp/home'               # inside, and new for each step
+TASK_DIRS = {
+    'HOME': TASK_HOME,
+    'XDG_CACHE_HOME': TASK_HOME + '/.cache',
+    'XDG_DATA_HOME': TASK_HOME + '/.local/share',
+    'XDG_CONFIG_HOME': TASK_HOME + '/.config',
+    'XDG_STATE_HOME': TASK_HOME + '/.local/state',
+}
 
 
-def wrap_with_run_as(cmd, run_as, sandbox_home, job_env, host_env=None):
-    """Wrap cmd with optional run_as prefix while isolating the inner job from caller HOME/XDG.
-    - Without run_as: returns (list(cmd), dict(job_env)) where job_env already points HOME/XDG_* at sandbox_home.
-    - With run_as: the outer wrapper (e.g. lock.sh) receives caller's HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME,
-      while the inner job command is immediately re-sandboxed via `env -u ... HOME=<sandbox_home> XDG_*=...`
-      so cmake/ninja/ctest/ctil NEVER see the owner's real HOME or caches."""
+def task_env(extra, wall=None):
+    """The environment inside the wall, whole: nothing of this program's comes in beside it, nor what language and time zone
+    its owner has."""
+    env = {k: v for k, v in _load_proto().clean_env(TASK_DIRS).items() if not k.startswith('LC_')}
+    if wall:
+        env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep) if wall.shows(p))
+    env.update(TMPDIR='/tmp', LANG='C.UTF-8', TZ='UTC', GIT_OPTIONAL_LOCKS='0', PYTHONDONTWRITEBYTECODE='1')
+    env.update(extra)
+    return env
+
+
+def wrap_with_run_as(cmd, run_as, host_env=None):
+    """(argv, environment) to start CMD, which begins with the wall, behind the optional run_as prefix (e.g. lock.sh), which
+    stays outside and needs its caller's HOME. CMD's inside has its own environment either way."""
     if not run_as:
-        return list(cmd), dict(job_env)
+        return list(cmd), {}
     src_env = os.environ if host_env is None else host_env
-    wrapper_env = dict(job_env)
-    for rk in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER'):
-        if rk in src_env:
-            wrapper_env[rk] = src_env[rk]
-    sb = sandbox_home_env(sandbox_home)
-    env_bin = shutil.which('env') or '/usr/bin/env'
-    inner_reset = [env_bin, '-u', 'CLAUDE_LOCK_DIR', '-u', 'USER']
-    for k in sorted(sb):
-        inner_reset.append('%s=%s' % (k, sb[k]))
-    return list(run_as) + inner_reset + list(cmd), wrapper_env
+    return list(run_as) + list(cmd), {k: src_env[k] for k in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER') if k in src_env}
+
+
+def render_nodes(allow_gpu):
+    """The device files of the allowed cards. On FreeBSD swarm-join.sh gave this user the one that it let through."""
+    allowed = parse_allow_gpu_list(allow_gpu)
+    nodes = []
+    for node in sorted(glob.glob('/dev/dri/renderD*')) if allowed else ():
+        if sys.platform.startswith('freebsd'):
+            if os.stat(node).st_uid == os.getuid():
+                nodes.append(node)
+            continue
+        try:
+            dev = '/sys/class/drm/%s/device/' % os.path.basename(node)
+            ids = ':'.join(open(dev + f).read().strip()[2:].lower() for f in ('vendor', 'device'))
+        except OSError:
+            continue
+        if ids in allowed:
+            nodes.append(node)
+    return nodes
+
+
+def wall_for(cfg):
+    """The wall for this worker's tasks, looked at from inside. Raises swarm_wall.NoWall: then no task may run."""
+    work, home = cfg['work_dir'], pwd.getpwuid(os.getuid()).pw_dir
+    ro, write = [os.path.join(work, 'official')] + cfg['wall_ro'], [os.path.join(work, 'zone')]
+    for d in (ro[0], write[0]):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    sw = _load_wall()
+    size = shutil.disk_usage(work).total / 1024.0 ** 3
+    if size > float(cfg['disk_cap_gb']) * 1.1:
+        raise sw.NoWall('Tasks could fill a filesystem of %.1f GB, the one of %s, and disk_cap_gb is %g: swarm-join.sh gives the '
+                        'worker one of that size' % (size, work, cfg['disk_cap_gb']))
+    hide = [cfg['key'], cfg['state_dir'], os.path.join(work, 'logs'), os.path.join(work, 'parked')]
+    for n in sorted(os.listdir(home)) if home != '/' and os.path.isdir(home) else ():
+        p = os.path.join(home, n)
+        if not any(sw.is_under(m, p) for m in ro + write):
+            hide.append(p)
+    wall = sw.wall_of(ro, write, hide, render_nodes(cfg['allow_gpu']))
+    wall.prove()
+    return wall
+
+
+def drop_old_layout(work_dir):
+    """Up to 2027-01 tasks wrote in all of the work directory, the clone too: nothing of then is used or kept."""
+    for n in ('repo.git', 'src', 'builds', 'caches', 'sandbox-home'):
+        p = os.path.join(work_dir, n)
+        if os.path.lexists(p):
+            _log('deleting %s: tasks of before the wall could write there' % p)
+            _load_wall().remove(p)
 
 
 def job_build_dir(work_dir, job):
-    return os.path.join(work_dir, 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+    return os.path.join(work_dir, 'zone', 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+
+
+def enter_zone(work_dir, job, cfg):
+    """Make the folder that tasks write in ready for JOB: main's, or its commit's alone (swarm_wall.Zone). Returns '', or
+    why this machine cannot do it."""
+    sw = _load_wall()
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+
+    on_main = _git(['--git-dir', repo_git, 'merge-base', '--is-ancestor', job['sha'], MAIN_REF], work_dir=work_dir).returncode == 0
+
+    def room():
+        free = probe_disk_free_gb(work_dir) - float(cfg['disk_floor_gb'])
+        return int(min(free, float(cfg['disk_cap_gb']) - used_bytes(work_dir) / 1024.0 ** 3) * 1024 ** 3)
+
+    try:
+        sw.Zone(work_dir).enter(job['sha'], on_main, os.path.basename(job_build_dir(work_dir, job)), room)
+    except sw.NoRoom as e:
+        return str(e)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise DeferTask('the folder for the task: %s' % e)
+    return ''
+
+
+def deps_for(work_dir, state_dir, src_dir, sha, why_stop, most_gb):
+    """The files that the commit's configure downloads (swarm_deps.py), with the checkout's cpmfile.json pointing at them.
+    None when the commit pins none."""
+    sd = _load_deps()
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+    r = _git(['--git-dir', repo_git, 'show', sha + ':cpmfile.json'], work_dir=work_dir)
+    if r.returncode != 0:
+        return None
+    deps = sd.Deps(os.path.join(work_dir, 'official', 'downloads'), os.path.join(state_dir, 'deps-used.json'), _log,
+                   why_stop, int(most_gb * (1 << 30)))
+    main = _git(['--git-dir', repo_git, 'show', MAIN_REF + ':cpmfile.json'], work_dir=work_dir)
+    if main.returncode == 0:
+        deps.take_main(main.stdout)
+    text = deps.take_pins(r.stdout)
+    path = os.path.join(src_dir, 'cpmfile.json')
+    with open(path, encoding='utf-8') as f:
+        same = f.read() == text
+    if not same:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+    # to git the checkout is the commit still: xspe asks it what of its own work a tree has
+    _git(['update-index', '--assume-unchanged', 'cpmfile.json'], cwd=src_dir, work_dir=work_dir)
+    deps.fetch_known()
+    return deps
+
+
+def deps_failed(deps):
+    return ['download: %s: %s' % (deps.pins[d][0] if d in deps.pins else d, why) for d, why in deps.failed.items()] if deps else []
+
+
+def read_results(wall, junit_dir, env):
+    """{test: (status, seconds, output)} from run-tests.py's JUnit files, which a program inside reads"""
+    st, sw = _load_shared_test(), _load_wall()
+    rc, out = wall.output([sys.executable, '-I', '-B', sw.INSIDE + '/swarm_wall.py', 'junit', junit_dir], '/', env, 300, TASK_OUTPUT_MOST)
+    got = {}
+    try:
+        for name, status, secs, text in json.loads(out) if rc == 0 else ():
+            if name in got:
+                status = st.worst(status, got[name][0])
+            got[str(name)] = (str(status), float(secs), str(text))
+    except (ValueError, TypeError):
+        return {}
+    return got
 
 
 def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbidden,
-                dry_run=False, stop_event=None):
-    """Execute one locally-verified JOB using shared-test.py helpers.
+                dry_run=False, stop_event=None, wall=None):
+    """Execute one locally-verified JOB using shared-test.py helpers. All that the commit brings runs behind WALL.
     Returns (result_dict, tests_map, fail_lines, refusal_reason_or_empty)."""
     if stop_event is None:
         stop_event = [False]
     sp = _load_proto()
     st = _load_shared_test()
+    sw = _load_wall()
+    if wall is None and not dry_run:
+        raise sw.NoWall('no wall was given')
     t0 = time.monotonic()
 
     ram = probe_ram()
@@ -1629,25 +1824,18 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if job['machine'] not in valid_machines:
         return None, {}, {}, [], 'unknown_machine_in_commit'
 
-    caches_dir = os.path.join(work_dir, 'caches')
-    for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache'):
-        os.makedirs(os.path.join(caches_dir, sub), mode=0o700, exist_ok=True)
-    os.makedirs(build_dir, mode=0o700, exist_ok=True)
-
-    sandbox_home = os.path.join(work_dir, 'sandbox-home')
-    shutil.rmtree(sandbox_home, ignore_errors=True)
-    job_env = sandbox_home_env(sandbox_home)
-    job_env.update({
+    caches_dir = os.path.join(work_dir, 'zone', 'caches')
+    task_dirs = [build_dir] + [os.path.join(caches_dir, sub) for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache')]
+    job_env = task_env({
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
-    })
-    job_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
+        **build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir),
+    }, wall)
+    task_dirs += [TASK_DIRS[k] for k in TASK_DIRS]
 
     raw_cmake_argv = build_cmake_configure_args(
         src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
     )
-    cmake_argv, cmake_env = wrap_with_run_as(raw_cmake_argv, cfg.get('run_as'), sandbox_home, job_env)
-
     deadline = t0 + float(cfg['task_timeout_sec'])
     logs_dir = os.path.join(work_dir, 'logs')
     os.makedirs(logs_dir, mode=0o700, exist_ok=True)
@@ -1658,67 +1846,83 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if dry_run:
         _log('dry-run: verified job #%d %s (branch %s), machine=%s mode=%s lanes<=%d avail_ram=%.2fGB' % (
             job_id, job['sha'][:12], branch_ref, job['machine'], job['mode'], pre_lanes, ram['avail_gb']))
-        return {
-            'lease_id': lease_id or 'dryrun000', 'job_id': job_id, 'sha': job['sha'],
-            'status': 'pass', 'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': round(time.monotonic() - t0, 2), 'peak_rss_mb': 0,
-            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-        }, {}, {}, [], ''
+        return _mk_result(job, lease_id or 'dryrun000', job_id, 'pass', {}, t0, 0, ()), {}, {}, [], ''
 
-    rc, cfg_rss, abort_why = run_monitored_cmd(
-        cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=cmake_env,
-    )
-    peak_rss_kb = cfg_rss
+    def run_step(argv, log_path):
+        """One step of the task, inside: (exit code, peak KB, why it was stopped or '')"""
+        cmd, outer_env = wrap_with_run_as(wall.command(argv, src_dir, job_env, make=task_dirs), cfg.get('run_as'))
+        rc, rss, why = run_monitored_cmd(cmd, '/', log_path, state_dir, cfg, deadline, stop_event,
+                                         extra_env=outer_env, pass_fds=wall.fds)
+        if rc == sw.WALL_GONE and not why:
+            wall.prove()            # raises when it is gone indeed, and the task did not just end with that number
+        peak = max(rss, wall.peak_kb())
+        if wall.ran_out(peak) and rc and not why:
+            _log('the kernel stopped the task: it wanted more than the %.1f GB of memory that it may have' % (wall.most / 2**30))
+            why = 'aborted_low_ram'
+        return rc, peak, why
+
+    why = enter_zone(work_dir, job, cfg)
+    if why:
+        return None, {}, {}, [], why
+    try:
+        deps = deps_for(work_dir, state_dir, src_dir, job['sha'],
+                        lambda: 'the worker stops' if stop_event[0] else 'the time of the task is over' if time.monotonic() > deadline else '',
+                        float(cfg.get('download_cap_gb', DEFAULT_DOWNLOAD_CAP_GB)))
+    except (ValueError, RecursionError) as e:
+        _log('job #%d: its cpmfile.json: %s' % (job_id, e))
+        return None, {}, {}, [], 'bad_cpmfile_in_commit'
+    if deps:
+        raw_cmake_argv.append('-DXSPE_PLAN_SET_URL=' + deps.plan_url())
+    peak_rss_kb = 0
+    for n in range(CONFIGURE_ROUNDS):
+        if os.path.exists(cfg_log):
+            os.unlink(cfg_log)
+        if deps:
+            with _load_deps().Watch(deps, cfg_log) as watch:
+                rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
+                deps.over = abort_why    # then no file is waited for
+        else:
+            rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
+        peak_rss_kb = max(peak_rss_kb, rss)
+        if abort_why or not deps or not watch.came:
+            break
+        _log('%d file(s) came while it configured: once more' % watch.came)
     if abort_why:
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [], ''
+        return _mk_result(job, lease_id, job_id, mapped, {}, t0, peak_rss_kb, (cfg_log,)), {}, {}, [abort_why], ''
     if rc != 0:
         err = _first_error_line(cfg_log)
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
-                {}, {}, ['configure: ' + (err or 'exit %d' % rc)], '')
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+                {}, {}, ['configure: ' + (err or 'exit %d' % rc)] + deps_failed(deps), '')
 
-    ct = subprocess.run(
-        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=sp.clean_env(job_env), timeout=120,
-    )
-    if ct.returncode != 0:
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+    ct_rc, ct_out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
+    if ct_rc != 0:
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: failed to list tests'], '')
     try:
-        show_only = json.loads(ct.stdout)
+        show_only = json.loads(ct_out)
     except ValueError:
-        return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: invalid JSON'], '')
 
     props = st.props_of(show_only)
     notrun_reasons = {}
-    if job['tests_kind'] == 'regex':
-        rx = re.compile(job['tests'])
-        matched = [n for n in sorted(props) if rx.search(n)]
-    else:
-        matched = []
-        for n in job['tests']:
-            if n in props:
-                matched.append(n)
-            else:
-                notrun_reasons[n] = 'unregistered'
+    matched, missing = sp.pick_tests(job['tests_kind'], job['tests'], props)
+    notrun_reasons.update((n, 'unregistered') for n in missing)
 
     if not matched and not notrun_reasons:
-        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed', {}, t0, peak_rss_kb, (cfg_log,)),
+        return (_mk_result(job, lease_id, job_id, 'runner_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['no_matching_tests'], '')
 
     units = st.group_units(props, matched, gate=('xspe_ctest_scope',)) if matched else []
 
     kits = set()
-    if units and os.path.isfile(os.path.join(build_dir, 'build.ninja')):
-        nq = subprocess.run(
-            ['ninja', '-C', build_dir, '-f', os.path.join(build_dir, 'build.ninja'), '-t', 'query', 'kit'],
-            capture_output=True, text=True, env=sp.clean_env(job_env), timeout=60,
-        )
-        if nq.returncode == 0:
-            kits = st.kit_tests(show_only.get('tests', []), nq.stdout)
+    if units:
+        nq_rc, nq_out = wall.output(['ninja', '-C', build_dir, '-t', 'query', 'kit'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
+        if nq_rc == 0:
+            kits = st.kit_tests(show_only.get('tests', []), nq_out.decode('utf-8', 'replace'))
 
     kit_mem_cfg = float((cfg.get('kit_mem_gb') or {}).get(job['machine'], cfg['kit_default_gb']))
     for u in units:
@@ -1755,7 +1959,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         # No runnable tests -> NEVER false-green; report every excluded test with its reason and runner_failed
         nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
         trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
-        res = _mk_result(job, lease_id, job_id, profile, 'runner_failed',
+        res = _mk_result(job, lease_id, job_id, 'runner_failed',
                          {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log,),
                          truncated_count=trunc)
         return res, nr_map, notrun_reasons, ['all_requested_tests_excluded'], ''
@@ -1780,18 +1984,14 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         return None, {}, {}, [], 'missing_run_tests_py'
 
     junit_dir = os.path.join(build_dir, 'Testing', 'run-tests')
-    shutil.rmtree(junit_dir, ignore_errors=True)
     raw_rt_argv = [
+        '/bin/sh', '-c', 'rm -rf "$0"; exec "$@"', junit_dir,
         sys.executable, run_tests_py,
         '--build', build_dir,
         '--timeout', str(int(cfg['timeout_sec'])),
         '-j', str(lanes),
     ] + allowed_names
-    rt_argv, rt_env = wrap_with_run_as(raw_rt_argv, cfg.get('run_as'), sandbox_home, job_env)
-
-    rc, run_rss, abort_why = run_monitored_cmd(
-        rt_argv, src_dir, run_log, state_dir, cfg, deadline, stop_event, extra_env=rt_env,
-    )
+    rc, run_rss, abort_why = run_step(raw_rt_argv, run_log)
     peak_rss_kb = max(peak_rss_kb, run_rss)
     record_peak_rss(state_dir, job['machine'], has_kit, peak_rss_kb)
 
@@ -1799,24 +1999,21 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         mapped = map_abort_status(abort_why)
         if mapped is None:
             return None, {}, {}, [], '__stopped_now__'
-        return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [], ''
+        return _mk_result(job, lease_id, job_id, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [abort_why], ''
 
-    got = {}
-    for jf in sorted(glob.glob(os.path.join(junit_dir, '*.xml'))):
-        try:
-            for name, status, secs, out in st.parse_junit(open(jf, 'rb').read()):
-                if name in got:
-                    status = st.worst(status, got[name][0])
-                got[name] = (status, secs, out)
-        except (OSError, ET.ParseError):
-            pass
+    # Only what was asked for: the name of any other would be a text of the task's own in the public answer
+    got = read_results(wall, junit_dir, job_env)
+    asked = {n for u in allowed_units for n in u.selected}
+    if set(got) - asked:
+        _log('job #%d: %d test(s) that nobody asked for are not in the result' % (job_id, len(set(got) - asked)))
+    got = {n: v for n, v in got.items() if n in asked}
 
     if not got:
         # 0 tests actually ran -> NEVER report pass even if rc == 0!
         nr_map = {n: ('notrun', 0.0) for n in sorted(notrun_reasons)}
         trunc = max(0, len(nr_map) - sp.MAX_RESULT_TESTS)
         errs = ['run-tests: ' + (_first_error_line(run_log) or ('no junit results (exit %d)' % rc))]
-        return (_mk_result(job, lease_id, job_id, profile, 'runner_failed',
+        return (_mk_result(job, lease_id, job_id, 'runner_failed',
                            {n: ('notrun', 0.0, '') for n in nr_map}, t0, peak_rss_kb, (cfg_log, run_log),
                            truncated_count=trunc),
                 nr_map, notrun_reasons, errs, '')
@@ -1856,12 +2053,12 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     except DeferTask:
         pass
 
-    return (_mk_result(job, lease_id, job_id, profile, overall, merged_got, t0, peak_rss_kb, (cfg_log, run_log),
+    return (_mk_result(job, lease_id, job_id, overall, merged_got, t0, peak_rss_kb, (cfg_log, run_log),
                        truncated_count=trunc_count),
             tests_map, notrun_reasons, fail_lines, '')
 
 
-def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log_paths, truncated_count=0):
+def _mk_result(job, lease_id, job_id, status, got, t0, peak_rss_kb, log_paths, truncated_count=0):
     passed = sum(1 for v in got.values() if v[0] == 'pass')
     failed = sum(1 for v in got.values() if v[0] in ('fail', 'timeout'))
     skipped = sum(1 for v in got.values() if v[0] == 'skipped')
@@ -1869,6 +2066,7 @@ def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log
     return {
         'lease_id': lease_id,
         'job_id': job_id,
+        'job_msg': job['msg_id'],
         'sha': job['sha'],
         'status': status,
         'total': len(got),
@@ -1880,8 +2078,6 @@ def _mk_result(job, lease_id, job_id, profile, status, got, t0, peak_rss_kb, log
         'elapsed_s': round(time.monotonic() - t0, 2),
         'peak_rss_mb': int(round(peak_rss_kb / 1024.0)),
         'log_sha256': _sha256_files(log_paths),
-        'cpu': profile['cpu'],
-        'isa': profile['isa'],
     }
 
 
@@ -2060,11 +2256,41 @@ def cmd_sign_admin(args):
         reason=args.reason or '',
     )
     if args.board:
+        fp = args.target_fp or (pub and sp.pubkey_fingerprint(sp.normalize_pubkey(pub)))
         code, resp = board_post_signed(args.board, '/api/v1/admin', armored)
-        print(json.dumps({'http': code, 'response': resp}, indent=2, sort_keys=True))
-        return 0 if code in (200, 201) else 1
+        said, good = {'http': code, 'response': resp}, code in (200, 201)
+        # A revoked key that the board does not know may still be in some machine's allowed_signers
+        if args.action == 'revoke' or (good and args.action == 'approve'):
+            lcode, said['list'] = change_revoked(args.board, args.key, fp, args.action == 'revoke')
+            good = lcode == 200 and (good or resp.get('error') == 'unknown_key')
+        if args.workers and good and args.action == 'approve' and 'run' in args.roles.split(','):
+            note_worker(args.workers, args.principal, args.owner, pub)
+            said['noted_in'] = args.workers
+        print(json.dumps(said, indent=2, sort_keys=True))
+        return 0 if good else 1
     sys.stdout.write(armored)
     return 0
+
+
+def change_revoked(board_url, key_path, fp, revoke):
+    """Sign the board's list of revoked keys anew with FP in it, or without, for every worker to read: (HTTP code, answer)"""
+    sp = _load_proto()
+    code, data = board_get_json(board_url, '/api/v1/revoked')
+    if code != 200:
+        return code, data
+    fps, ts = set(), 0
+    if data.get('raw_signed'):
+        with open(key_path + '.pub', encoding='utf-8') as f:
+            pub = sp.normalize_pubkey(f.read().strip())
+        try:
+            old = sp.parse_and_verify(data['raw_signed'], 'REVOKED', pubkeys=[('owner', pub)], check_ts=False)['parsed']
+        except sp.ProtoError as e:
+            return 0, {'error': 'the list on the board is not signed by this key, so it was left as it is: %s' % e.detail}
+        fps, ts = set(old['revoked']), old['ts']
+    new = fps | {fp} if revoke else fps - {fp}
+    if new == fps and ts:        # without a list on the board nothing counts: the first one is signed also when it is empty
+        return 200, {'revoked': len(fps), 'changed': False}
+    return board_post_signed(board_url, '/api/v1/revoked', sp.build_signed_revoked(new, key_path, now=max(int(time.time()), ts + 1))[0])
 
 
 def cmd_sign_job(args):
@@ -2075,10 +2301,10 @@ def cmd_sign_job(args):
     if tokens and tokens[0] == '--':
         tokens = tokens[1:]
     if len(tokens) != 5 or tokens[0] != 'run':
-        raise Refused('--sign-job expects: -- run <40-hex-sha> <machine> <hle|mle|lle> <regex_or_csv>')
+        raise Refused('--sign-job expects: -- run <40-hex-sha> <machine> <hle|mle|lle> <tests>, and <tests> is names with commas, or patterns with * and ?')
     _, sha, machine, mode, tests = tokens
     armored, _mid = sp.build_signed_job(
-        sha, machine, mode, args.tests_kind, tests, args.key,
+        sha, machine, mode, args.tests_kind or ('glob' if re.search('[*?]', tests) else 'names'), tests, args.key,
         requires=args.requires or 'none', worker=args.worker or 'any', ttl_sec=args.ttl_sec,
     )
     if args.board:
@@ -2109,20 +2335,123 @@ def cmd_status(args):
     for m in machines:
         name = m.get('name') or m.get('principal') or '?'
         state = m.get('state') or m.get('status') or '?'
-        busy = 'yes' if m.get('busy') else 'no'
-        print('  machine %-16s state=%-10s busy=%-3s speed=%.2f' % (
-            name, state, busy, float(m.get('speed', 1.0)),
-        ))
+        print('  machine %-16s state=%-10s speed=%.2f' % (name, state, float(m.get('speed', 1.0))))
     for j in jobs[:20]:
         print('  job #%-5s %-12s %s/%s state=%-14s trust=%s' % (
             j.get('job_id', '?'), str(j.get('sha', ''))[:10],
             j.get('machine', '?'), j.get('mode', '?'), j.get('state', '?'), j.get('trust_state', '?'),
         ))
+        if j.get('trust_state') == 'verified_same_owner':
+            print('       ' + _load_proto().SAME_OWNER)
     for d in disputes[:10]:
         print('  DISPUTE job #%s (%s) results=%d' % (
             d.get('job_id', '?'), d.get('state', '?'), len(d.get('results') or ()),
         ))
     return 0
+
+
+# ---------------------------------------------------------------- What a result is worth
+
+def read_workers(path):
+    """{fingerprint: (name, owner, key)} of PATH: a line NAME OWNER ssh-ed25519 KEY for each machine that was approved"""
+    sp = _load_proto()
+    out = {}
+    with open(path, encoding='utf-8') as f:
+        for n, line in enumerate(f, 1):
+            part = line.split()
+            if not part or part[0].startswith('#'):
+                continue
+            if len(part) < 4 or not (sp.ID_RE.match(part[0]) and sp.ID_RE.match(part[1])):
+                raise Refused('%s:%d: not NAME OWNER ssh-ed25519 KEY' % (path, n))
+            pub = sp.normalize_pubkey(' '.join(part[2:4]))
+            out[sp.pubkey_fingerprint(pub)] = (part[0], part[1], pub)
+    return out
+
+
+def note_worker(path, name, owner, pub):
+    """Put an approved machine in PATH, for --check-results"""
+    sp = _load_proto()
+    new = sp.pubkey_fingerprint(sp.normalize_pubkey(pub))
+    have = read_workers(path) if os.path.exists(path) else {}
+    have[new] = (name, owner, sp.normalize_pubkey(pub))
+    with open(path + '.new', 'w', encoding='utf-8') as f:
+        f.write('# The machines that were approved: NAME OWNER KEY. lock.py join --check-results reads it\n'
+                + ''.join('%s %s %s\n' % k for k in sorted(have.values())))
+    os.replace(path + '.new', path)
+
+
+def check_results(job, sha, workers, revoked):
+    """What the signed texts of JOB (one of the board's status of SHA) prove, whatever the board says of them: (the status
+    that machines of two owners agree on, or '' when it is a notice and no more; what it was; lines that say why)."""
+    sp = _load_proto()
+    _payload, f, _sig, job_msg, _raw = sp.extract_envelope(str(job.get('signed', '')), 'JOB')
+    what = ascii('%s %s %s' % (f.get('machine'), f.get('mode'), f.get('tests')))[1:-1]
+    if f.get('sha') != sha:
+        return '', what, ['the task is of another commit']
+    said, lines = {}, []
+    for res in job.get('results') or ():
+        try:
+            got = sp.parse_and_verify(str(res.get('signed', '')), 'RESULT', pubkeys=[(name, pub) for name, _o, pub in workers.values()],
+                                      check_ts=False)
+        except sp.ProtoError as e:
+            lines.append('a result that counts for nothing: %s' % ('its key is not in the list' if e.code == 'untrusted_signer' else e.code))
+            continue
+        name, owner, _pub = workers[got['fp']]
+        p = got['parsed']
+        if got['fp'] in revoked:
+            lines.append('%s: its key is revoked' % name)
+        elif p['job_msg'] != job_msg or p['sha'] != sha:
+            lines.append('%s: a result of another task' % name)
+        else:
+            lines.append('%s, of %s: %s, %d of %d pass, %d fail, %d skipped, %d not run' % (
+                name, owner, p['status'], p['passed'], p['total'], p['failed'], p['skipped'], p['notrun'] + p['truncated_count']))
+            tests = tuple(sorted((n, t[0]) for n, t in p['tests'].items()))
+            said.setdefault((p['status'], p['total'], p['passed'], p['failed'], p['skipped'], p['notrun'], p['truncated_count'], tests), {})[got['fp']] = owner
+    if len(said) > 1:
+        lines.append('they do not say the same')
+    elif len(set(next(iter(said.values()), {}).values())) < 2:
+        lines.append('no machines of two owners' + (' (%s)' % sp.SAME_OWNER if said and len(next(iter(said.values()))) > 1 else ''))
+    else:
+        return next(iter(said))[0], what, lines
+    return '', what, lines
+
+
+def cmd_check_results(args):
+    """0 when each task that the board has of the commit was passed by machines of two owners; the signatures say so. How many
+    tasks it has is the board's own word, and the newest are all that it sends: with one missing nothing is decided."""
+    sp = _load_proto()
+    if not (args.board and args.workers):
+        raise Refused('--check-results SHA requires --board URL and --workers FILE (a line NAME OWNER ssh-ed25519 KEY for each approved machine)')
+    workers = read_workers(args.workers)
+    owner = args.owner_signers or os.path.join(HERE, 'swarm-owner')
+    code, data = board_get_json(args.board, '/api/v1/revoked')
+    if code != 200 or not data.get('raw_signed'):
+        raise Refused('the board gives no signed list of revoked keys (%d %s): nothing it has can count' % (code, data.get('error', '')))
+    gone = sp.parse_and_verify(data['raw_signed'], 'REVOKED', allowed_signers=owner, check_ts=False)['parsed']
+    code, data = board_get_json(args.board, '/api/v1/status?sha=' + args.check_results, 32 << 20)
+    if code != 200:
+        raise Refused('the board does not answer: %d %s' % (code, data.get('error', '')))
+    print('%s, with the keys of %s and the list of revoked ones of %s:' % (
+        args.check_results, args.workers, time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(gone['ts']))))
+    jobs, count = data.get('jobs') or [], data.get('jobs_in_all')
+    good = bool(jobs)
+    for job in jobs:
+        try:
+            status, what, lines = check_results(job, args.check_results, workers, set(gone['revoked']))
+        except sp.ProtoError as e:
+            status, what, lines = '', 'a task', ['its signed text cannot be read: %s' % e.code]
+        good = good and status == 'pass'
+        print('%s  %s' % ('CHECKED ' + status if status else 'NOTICE ', what))
+        for line in lines:
+            print('    ' + line)
+    print('The board says that it has %s of this commit; %d judged here.' % (
+        '%d task(s)' % count if isinstance(count, int) else 'an unknown number of tasks', len(jobs)))
+    if count != len(jobs):
+        print('Tasks are missing, and one of them may have failed: nothing is decided.')
+        return 1
+    print('Each of these passed on machines of two owners.' if good else 'This does not say that the commit is good%s.' % (
+        '' if jobs else ': the board has no task of it'))
+    return 0 if good else 1
 
 
 # ---------------------------------------------------------------- Config & main worker loop
@@ -2142,10 +2471,12 @@ def load_config(args):
         'work_dir': os.path.expanduser('~/.cache/xspe-join'),
         'state_dir': os.path.expanduser('~/.local/state/xspe-join'),
         'allowed_signers': os.path.join(config_dir, 'allowed_signers'),
+        'owner_signers': '',
         'key': '',
         'disk_cap_gb': DEFAULT_DISK_CAP_GB,
         'disk_floor_gb': DEFAULT_DISK_FLOOR_GB,
         'ccache_cap_gb': DEFAULT_CCACHE_CAP_GB,
+        'download_cap_gb': DEFAULT_DOWNLOAD_CAP_GB,
         'search_cache_cap_gb': DEFAULT_SEARCH_CACHE_CAP_GB,
         'ctil_cache_cap_gb': DEFAULT_CTIL_CACHE_CAP_GB,
         'ram_reserve_gb': None,
@@ -2161,6 +2492,7 @@ def load_config(args):
         'quiet_utc': 'none',
         'cmake_args': [],
         'run_as': [],
+        'wall_ro': [],
     }
 
     has_config = os.path.exists(config_path)
@@ -2187,6 +2519,7 @@ def load_config(args):
         ('work_dir', args.work_dir),
         ('state_dir', args.state_dir),
         ('allowed_signers', args.allowed_signers),
+        ('owner_signers', args.owner_signers),
         ('key', args.key),
         ('disk_cap_gb', args.disk_cap_gb),
         ('disk_floor_gb', args.disk_floor_gb),
@@ -2220,6 +2553,9 @@ def load_config(args):
     if not isinstance(cfg['run_as'], list) or any(
             not isinstance(x, str) or not x or '\x00' in x for x in cfg['run_as']):
         raise Refused('config.json run_as must be a list of non-empty strings')
+    if not isinstance(cfg['wall_ro'], list) or any(
+            not isinstance(x, str) or not os.path.isabs(x) or os.path.realpath(x) != x for x in cfg['wall_ro']):
+        raise Refused('config.json wall_ro must be a list of full paths without links: folders that tasks may read beside the system\'s')
 
     if cfg['ram_reserve_gb'] is None or cfg['ram_abort_gb'] is None:
         ram0 = probe_ram()
@@ -2231,6 +2567,8 @@ def load_config(args):
     cfg['work_dir'] = os.path.abspath(os.path.expanduser(str(cfg['work_dir'])))
     cfg['state_dir'] = os.path.abspath(os.path.expanduser(str(cfg['state_dir'])))
     cfg['allowed_signers'] = os.path.abspath(os.path.expanduser(str(cfg['allowed_signers'])))
+    cfg['owner_signers'] = os.path.abspath(os.path.expanduser(str(
+        cfg['owner_signers'] or os.path.join(os.path.dirname(cfg['allowed_signers']), 'owner_signers'))))
     if not cfg['key']:
         cfg['key'] = os.path.join(cfg['state_dir'], 'worker_ed25519')
     else:
@@ -2284,7 +2622,7 @@ def run_worker(args):
     sp = _load_proto()
     check_not_root()
     cfg, config_path = load_config(args)
-    check_trust_and_code_readonly(cfg['allowed_signers'], config_path=config_path)
+    check_trust_and_code_readonly(cfg['allowed_signers'], cfg['owner_signers'], config_path=config_path)
     if not args.dry_run or os.path.exists(cfg['key']):
         sp.check_secret_file_0600(cfg['key'], 'signing key')
 
@@ -2294,6 +2632,13 @@ def run_worker(args):
     os.makedirs(work_dir, mode=0o700, exist_ok=True)
 
     lock_fd = acquire_worker_lock(state_dir)
+    wall = None
+    if not args.dry_run:
+        drop_old_layout(work_dir)
+        try:
+            wall = wall_for(cfg)
+        except _load_wall().NoWall as e:
+            raise Refused('no task runs on this machine without the wall around it. %s' % e)
     pid_path = os.path.join(state_dir, 'worker.pid')
     stop_path = os.path.join(state_dir, 'stop')
     stop_event = [False]
@@ -2331,6 +2676,9 @@ def run_worker(args):
         seen_path = os.path.join(state_dir, 'seen-msgs.json')
         seen_msgs = _prune_seen_msgs(read_json(seen_path, {}), int(time.time()))
         next_idle_ping = 0.0
+        ping_told = ''
+        not_now = {}        # job id: (not before, how long that was), of the tasks that the board did not give
+        revoked = RevokedKeys(cfg['board_url'], cfg['owner_signers'], os.path.join(state_dir, 'revoked.json'))
 
         while not stop_event[0]:
             if os.path.exists(stop_path):
@@ -2352,9 +2700,15 @@ def run_worker(args):
                         'none', 0, 0.0, probe_load1(), ram_now['avail_gb'],
                         probe_disk_free_gb(work_dir), interval, cfg['key'],
                     )
-                    board_post_signed(cfg['board_url'], '/api/v1/ping', idle_txt)
-                except Exception:
-                    pass
+                    icode, iresp = board_post_signed(cfg['board_url'], '/api/v1/ping', idle_txt)
+                    told = '' if icode == 200 else '%d: %s' % (icode, iresp.get('error', ''))
+                except Exception as e:
+                    icode, told = 0, type(e).__name__
+                if told != ping_told:
+                    _log('the board %s' % ('takes its pings' if not told else 'does not take its pings (%s)' % told))
+                    ping_told = told
+                if icode == 403:        # the key is not approved, or not any more: a question now and then is enough
+                    interval = max(interval, NOT_NOW_SEC[1])
                 next_idle_ping = time.monotonic() + interval
 
             if not args.dry_run:
@@ -2372,15 +2726,16 @@ def run_worker(args):
             now = int(time.time())
             seen_msgs = _prune_seen_msgs(seen_msgs, now)
 
-            if code == 200 and isinstance(data.get('jobs'), list):
+            if code == 200 and isinstance(data.get('jobs'), list) and data['jobs'] and revoked.refresh():
                 wcode, weights_data = board_get_json(cfg['board_url'], '/api/v1/weights')
                 my_speed = 1.0
-                if wcode == 200 and isinstance(weights_data, dict):
+                if wcode == 200:
                     try:
                         my_speed = float((weights_data.get('speeds') or {}).get(cfg['worker_id'], 1.0) or 1.0)
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, AttributeError):
                         my_speed = 1.0
 
+                not_now = {j: v for j, v in not_now.items() if any(isinstance(i, dict) and i.get('job_id') == j for i in data['jobs'])}
                 for item in data['jobs']:
                     if stop_event[0] or os.path.exists(stop_path):
                         break
@@ -2388,9 +2743,8 @@ def run_worker(args):
                         continue
                     try:
                         job_id = int(item.get('job_id', 0))
-                        prio_until = int(item.get('owner_priority_until', 0))
                         est_weight = float(item.get('est_weight_s', 30.0))
-                    except (ValueError, TypeError):
+                    except (ValueError, TypeError, OverflowError):
                         _log('skipping job with malformed numeric field from board: %r' % (item.get('job_id'),))
                         continue
                     if job_id <= 0 or est_weight < 0:
@@ -2410,19 +2764,18 @@ def run_worker(args):
                         _log('ignoring job #%d (%s)' % (job_id, pe.detail))
                         continue
 
+                    if verified['fp'] in revoked.fps:
+                        _log('ignoring job #%d: the key that asks for it is revoked' % job_id)
+                        continue
+
                     msg_id = verified['msg_id']
-                    job = verified['parsed']
-                    if msg_id in seen_msgs:
+                    job = dict(verified['parsed'], msg_id=msg_id)
+                    if msg_id in seen_msgs or time.monotonic() < not_now.get(job_id, (0, 0))[0]:
                         continue
                     if job['worker'] != 'any' and job['worker'] != cfg['worker_id']:
                         continue
                     ok_req, req_why = worker_satisfies_requires(job['requires'], profile, allow_gpu=cfg['allow_gpu'])
                     if not ok_req:
-                        continue
-
-                    # Respect 60 s requester-owner priority window client-side too
-                    req_owner = str(item.get('requester_owner') or '')
-                    if prio_until > now and cfg['owner'] and req_owner and cfg['owner'] != req_owner:
                         continue
 
                     ram = probe_ram()
@@ -2465,6 +2818,11 @@ def run_worker(args):
                     ccode, cresp = board_post_signed(cfg['board_url'], '/api/v1/claim', claim_txt)
                     if ccode != 200:
                         _log('claim job #%d declined (%d: %s)' % (job_id, ccode, cresp.get('error', '')))
+                        if cresp.get('error') == 'not_available':
+                            # A task stays in the list until it is over, and the board does not say why it is not for this
+                            # machine: most often another one is at it. So ask again later, and later still.
+                            wait = min(NOT_NOW_SEC[1], 2 * not_now.get(job_id, (0, NOT_NOW_SEC[0] / 2))[1])
+                            not_now[job_id] = (time.monotonic() + wait, wait)
                         continue
 
                     # Guard against board swapping job payload between GET /jobs and POST /claim
@@ -2472,15 +2830,12 @@ def run_worker(args):
                         _log('refusing job #%d: board swapped raw_signed payload on claim' % job_id)
                         continue
 
-                    lease_id = cresp['lease_id']
-                    try:
-                        ping_min_s = int(cresp.get('ping_min_s', sp.PING_MIN_SEC))
-                        ping_max_s = int(cresp.get('ping_max_s', sp.PING_MAX_SEC))
-                    except (ValueError, TypeError):
-                        ping_min_s, ping_max_s = sp.PING_MIN_SEC, sp.PING_MAX_SEC
-                    if _is_test_mode():
-                        ping_min_s = min(ping_min_s, 1)
-                        ping_max_s = min(ping_max_s, 2)
+                    lease_id = cresp.get('lease_id')
+                    if not isinstance(lease_id, str) or not sp.LEASE_ID_RE.match(lease_id):
+                        _log('the board gives job #%d without a lease' % job_id)
+                        continue
+                    claimed_at = time.monotonic()
+                    ping_min_s, ping_max_s = (1, 2) if _is_test_mode() else ping_range(cresp)
 
                     pinger = LeasePinger(
                         cfg['board_url'], cfg['key'], work_dir, lease_id, job_id, ping_min_s, ping_max_s,
@@ -2491,18 +2846,22 @@ def run_worker(args):
                     try:
                         res_dict, tests_map, notrun_reasons, fail_lines, refusal = execute_job(
                             job, lease_id, job_id, cfg, profile, state_dir, work_dir,
-                            forbidden, dry_run=False, stop_event=stop_event,
+                            forbidden, dry_run=False, stop_event=stop_event, wall=wall,
                         )
+                    except _load_wall().NoWall as e:
+                        _log('the wall is gone, so this worker ends: %s' % e)
+                        wall = None
+                        res_dict, tests_map, notrun_reasons, fail_lines, refusal = None, {}, {}, [], 'no_wall'
                     except DeferTask as de:
                         _log('deferred job #%d after claim (not marking seen so it can retry): %s' % (job_id, de))
                         deferred_after_claim = True
-                        res_dict = {
-                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
-                            'status': 'aborted_low_ram', 'total': 0, 'passed': 0, 'failed': 0,
-                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
-                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-                        }
+                        res_dict = _mk_result(job, lease_id, job_id, 'aborted_low_ram', {}, claimed_at, 0, ())
                         tests_map, notrun_reasons, fail_lines, refusal = {}, {}, [str(de)], ''
+                    except Exception as e:
+                        # a list of tests or a result that is no such thing must not end the worker, nor come back at the next poll
+                        _log('job #%d: %s' % (job_id, traceback.format_exc()))
+                        res_dict = _mk_result(job, lease_id, job_id, 'runner_failed', {}, claimed_at, 0, ())
+                        tests_map, notrun_reasons, fail_lines, refusal = {}, {}, ['worker: ' + type(e).__name__], ''
                     finally:
                         pinger.stop()
 
@@ -2512,30 +2871,38 @@ def run_worker(args):
 
                     if refusal:
                         _log('refused job #%d: %s' % (job_id, refusal))
-                        res_dict = {
-                            'lease_id': lease_id, 'job_id': job_id, 'sha': job['sha'],
-                            'status': 'refused', 'total': 0, 'passed': 0, 'failed': 0,
-                            'skipped': 0, 'notrun': 0, 'elapsed_s': 0.0, 'peak_rss_mb': 0,
-                            'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
-                        }
+                        res_dict = _mk_result(job, lease_id, job_id, 'refused', {}, claimed_at, 0, ())
                         tests_map, notrun_reasons, fail_lines = {}, {}, [refusal]
 
                     # Persist signed result BEFORE POSTing so network/5xx failures retry cleanly!
                     mark_seen = not deferred_after_claim
+                    signed = None
                     try:
-                        res_txt, _rmid = sp.build_signed_result(
+                        signed = sp.build_signed_result(
                             res_dict, tests_map, fail_lines, cfg['key'],
                             notrun_reasons=notrun_reasons, forbidden=forbidden,
                         )
+                    except sp.ProtoError as le:
+                        # Without any result the board would give the same job out again, here too, for ever
+                        _log('job #%d: its result is not sent (%s), only that it failed' % (job_id, le.detail))
+                        res_dict = dict(res_dict, status='runner_failed', total=0, passed=0, failed=0, skipped=0, notrun=0, truncated_count=0)
+                        mark_seen = True
+                        try:
+                            signed = sp.build_signed_result(res_dict, {}, ['result_withheld'], cfg['key'], forbidden=forbidden)
+                        except sp.ProtoError as le2:
+                            _log('job #%d: nor that (%s)' % (job_id, le2.detail))
+                            seen_msgs[msg_id] = {'exp': int(job['exp']), 'status': 'withheld'}
+                            atomic_write_json(seen_path, seen_msgs)
+                    if signed:
                         pend_path = os.path.join(_pending_results_dir(state_dir), '%d-%s.json' % (job_id, msg_id[:12]))
                         atomic_write_json(pend_path, {
                             'job_id': job_id, 'msg_id': msg_id, 'exp': job['exp'],
                             'status': res_dict['status'], 'mark_seen': mark_seen,
-                            'signed': res_txt,
+                            'signed': signed[0],
                         })
                         flush_pending_results(state_dir, cfg['board_url'], seen_msgs, seen_path)
-                    except sp.LeakDetected as le:
-                        _log('ABORTED result POST (leak guard): %s' % le.detail)
+                    if wall is None:
+                        return 2
 
                     did_task = True
                     break
@@ -2582,6 +2949,10 @@ def build_parser():
     ap.add_argument('--sign-job', action='store_true', help='Sign a JOB block (and optionally POST to --board)')
     ap.add_argument('--sign-admin', action='store_true', help='Sign an ADMIN block (approve/revoke/canary)')
     ap.add_argument('--status', action='store_true', help='Fetch and print board status from --board')
+    ap.add_argument('--check-results', metavar='SHA', help='Check the signatures of the results that --board has of a commit: '
+                                                         'which of them machines of two owners agree on. Needs --workers')
+    ap.add_argument('--workers', metavar='FILE', help='The approved machines, a line NAME OWNER ssh-ed25519 KEY each; '
+                                                      '--sign-admin --action approve adds the machine that it approves')
 
     ap.add_argument('--json', action='store_true', help='With --probe: print JSON profile')
     ap.add_argument('--sign', action='store_true', help='With --probe: print signed JOIN envelope')
@@ -2597,6 +2968,8 @@ def build_parser():
     ap.add_argument('--work-dir', help='Worker cache/checkout/build directory')
     ap.add_argument('--state-dir', help='Worker private state directory')
     ap.add_argument('--allowed-signers', help='Path to read-only OpenSSH allowed_signers file')
+    ap.add_argument('--owner-signers', help='The same for the key of the board\'s owner, whose list of revoked keys counts '
+                                            '(default: owner_signers beside allowed_signers)')
     ap.add_argument('--key', help='Path to Ed25519 private key (mode 0600)')
     ap.add_argument('--repo', help='GitHub OWNER/NAME (default: scarletnx/xspe)')
     ap.add_argument('--git-url', help='Override git fetch URL')
@@ -2626,10 +2999,12 @@ def build_parser():
     ap.add_argument('--reason', help='With --sign-admin: optional short reason')
 
     # --sign-job options
-    ap.add_argument('--tests-kind', choices=('regex', 'names'), default='regex')
+    ap.add_argument('--tests-kind', choices=('glob', 'names'),
+                    help="what --sign-job's last word is: patterns in which * is any number of letters and ? is one, or names "
+                         "(default: patterns when it has a * or a ?)")
     ap.add_argument('--requires', default='none', help='Comma-separated capability tags or none')
     ap.add_argument('--worker', default='any', help='Target worker ID or any')
-    ap.add_argument('--ttl-sec', type=int, default=86400, help='Job expiry TTL in seconds (max 259200)')
+    ap.add_argument('--ttl-sec', type=int, default=14400, help='Job expiry TTL in seconds (default 14400, max 259200)')
     ap.add_argument('job_cmd', nargs=argparse.REMAINDER, help='With --sign-job: -- run SHA MACHINE MODE TESTS')
     return ap
 
@@ -2640,9 +3015,9 @@ def main(argv=None):
     sp = _load_proto()
     try:
         args = build_parser().parse_args(argv)
-        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin, args.status))
+        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin, args.status, args.check_results))
         if modes > 1:
-            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin, --status')
+            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin, --status, --check-results')
         if args.probe:
             return cmd_probe(args)
         if args.setup:
@@ -2658,6 +3033,8 @@ def main(argv=None):
             return cmd_sign_admin(args)
         if args.status:
             return cmd_status(args)
+        if args.check_results:
+            return cmd_check_results(args)
         return run_worker(args)
     except (Refused, sp.ProtoError) as e:
         sys.stderr.write('lock.py join: %s\n' % e)

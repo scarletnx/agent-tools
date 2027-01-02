@@ -27,12 +27,14 @@ check() {
     fi
 }
 has() { grep -qF -- "$1" <<<"$2"; }
+# Root makes the real cgroup (test-swarm-limits.sh): here a folder that looks like it
+export SWARM_TEST_CAGE="$T/cage"
+mkdir -p "$T/cage/task"; echo 4000000000 > "$T/cage/task/memory.max"; : > "$T/cage/task/cgroup.procs"
 
 # Prepare a read-only copy of agent-tools for worker happy-path runs (mirrors root-owned RO deploy)
 RO_TOOLS="$T/ro-tools"
 mkdir -p "$RO_TOOLS"
-cp "$TOOLS/lock.py" "$TOOLS/lock_join.py" "$TOOLS/swarm_proto.py" "$TOOLS/shared-test.py" "$RO_TOOLS/"
-chmod 0444 "$RO_TOOLS/lock.py" "$RO_TOOLS/lock_join.py" "$RO_TOOLS/swarm_proto.py" "$RO_TOOLS/shared-test.py"
+for f in lock.py lock_join.py swarm_proto.py swarm_wall.py swarm_deps.py shared-test.py; do install -m 0444 "$TOOLS/$f" "$RO_TOOLS/"; done
 chmod 0555 "$RO_TOOLS"
 
 # ---------------------------------------------------------------- 1. swarm_proto, ZFS ARC, Peak RSS, Disk LRU, Sanitizer
@@ -74,7 +76,7 @@ open(signers_file, 'w').write(
     'w1 ' + sp.normalize_pubkey(pub_worker) + '\n'
 )
 
-# All 6 envelopes roundtrip & msg_id = sha256(payload)
+# All 7 envelopes roundtrip & msg_id = sha256(payload)
 j_txt, j_mid = sp.build_signed_join({
     'worker': 'lizbox', 'pubkey': pub_worker, 'os': 'freebsd', 'os_ver': '15.1', 'arch': 'x86_64',
     'cpu': 'Intel i5-9600K', 'isa': ['avx2', 'fma'], 'cores': 6, 'ram_gb': 24.0,
@@ -87,7 +89,7 @@ ok('proto: JOIN self-signed verifies & carries msg_id', vj['msg_id'] == j_mid an
 # Refusal: JOIN signed by evil key claiming worker's pubkey
 try:
     bad_j, _ = sp.format_envelope('JOIN', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
         ('worker', 'lizbox'), ('pubkey', sp.normalize_pubkey(pub_worker)),
         ('os', 'freebsd'), ('os_ver', '15.1'), ('arch', 'x86_64'),
         ('cpu', 'Intel i5'), ('isa', 'avx2'), ('cores', '6'),
@@ -104,9 +106,9 @@ a_txt, _ = sp.build_signed_admin('approve', k_owner, target_pubkey=pub_worker, p
 va = sp.parse_and_verify(a_txt, 'ADMIN', allowed_signers=signers_file)
 ok('proto: ADMIN approve binds owner & roles', va['parsed']['owner'] == 'liz' and va['parsed']['roles'] == ['run'])
 
-# JOB + wrong namespace + tampered payload + untrusted signer + seq rejected + clock skew + >3d exp + bad regex
+# JOB + wrong namespace + tampered payload + untrusted signer + seq rejected + clock skew + >3d exp + bad pattern
 sha = 'a' * 40
-job_txt, job_mid = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, requires='no-avx512,freebsd')
+job_txt, job_mid = sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_req, requires='no-avx512,freebsd')
 vjob = sp.parse_and_verify(job_txt, 'JOB', allowed_signers=signers_file, job_mode='submit')
 ok('proto: JOB verifies & has no seq', vjob['msg_id'] == job_mid and 'seq' not in vjob['fields'])
 
@@ -119,7 +121,7 @@ except sp.ProtoError:
     ok('proto: tampered JOB payload refused', True)
 
 # Untrusted signer refused
-evil_job, _ = sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_evil)
+evil_job, _ = sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_evil)
 try:
     sp.parse_and_verify(evil_job, 'JOB', allowed_signers=signers_file)
     ok('proto: untrusted signer JOB refused', False)
@@ -128,10 +130,9 @@ except sp.ProtoError:
 
 # Cross-namespace replay refused (RESULT sig stuffed into JOB envelope)
 r_txt, _ = sp.build_signed_result({
-    'lease_id': 'lease_12345678', 'job_id': 1, 'sha': sha, 'status': 'pass',
+    'lease_id': 'lease_12345678', 'job_id': 1, 'job_msg': 'e' * 64, 'sha': sha, 'status': 'pass',
     'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
     'elapsed_s': 1.5, 'peak_rss_mb': 200, 'log_sha256': 'c' * 64,
-    'cpu': 'Intel i5', 'isa': ['avx2'],
 }, {'rec_ppcflags': ('pass', 1.5)}, [], k_worker)
 sig_only = r_txt.split(sp.SIG_BEGIN, 1)[1]
 ns_swap = job_txt.split(sp.SIG_BEGIN, 1)[0] + sp.SIG_BEGIN + sig_only
@@ -151,25 +152,49 @@ except sp.ClockSkewError as ce:
 
 # >3-day expiry refused
 try:
-    sp.build_signed_job(sha, 'ps3', 'hle', 'regex', '^rec_ppc', k_req, ttl_sec=4 * 86400)
+    sp.build_signed_job(sha, 'ps3', 'hle', 'glob', 'rec_ppc*', k_req, ttl_sec=4 * 86400)
     ok('proto: exp > 3 days refused', False)
 except sp.ProtoError as pe:
     ok('proto: exp > 3 days refused', pe.code == 'invalid_exp')
 
-# Bad regexes refused (leading -, shell metachars, ReDoS, >128 chars)
-for label, bad_rx in (
-    ('leading-dash', '-R'),
-    ('shell-semi', 'a;id'),
-    ('backtick', 'a`id`'),
-    ('cmdsubst', '$(id)'),
-    ('redos', '(a+)+b'),
-    ('too-long', 'a' * 129),
-):
+# Patterns are names with * and ?, and no expression is taken: matching costs next to nothing, whatever they are
+def refusal(what, *args):
     try:
-        sp.validate_regex(bad_rx)
-        ok('proto: bad regex refused (%s)' % label, False)
-    except sp.ProtoError:
-        ok('proto: bad regex refused (%s)' % label, True)
+        what(*args)
+    except sp.ProtoError as pe:
+        return pe
+    return None
+
+
+for label, pattern in (
+    ('leading-dash', '-R'), ('shell-semi', 'a;id'), ('backtick', 'a`id`'), ('cmdsubst', '$(id)'), ('expression', '(a|a)*$'),
+    ('class', 'a[bc]*'), ('empty', 'a*,,b*'), ('too-long', 'a' * 129), ('too-many', ','.join('a%d*' % i for i in range(17))),
+):
+    pe = refusal(sp.build_signed_job, sha, 'ps3', 'hle', 'glob', pattern, k_req)
+    ok('proto: bad pattern refused (%s)' % label, pe is not None and pe.code == 'invalid_tests', pe)
+pe = refusal(sp.build_signed_job, sha, 'ps3', 'hle', 'regex', '^a$', k_req)
+ok('proto: an expression is no kind of tests any more', pe is not None and pe.code == 'invalid_tests_kind', pe)
+there = ('rec_a', 'rec_b', 'ab_rec', 'x1', 'x12')
+got = sp.pick_tests('glob', ['rec_*', 'x?'], there)
+ok('proto: patterns pick what they say', got == (['rec_a', 'rec_b', 'x1'], []), got)
+got = sp.pick_tests('names', ['x1', 'rec_*'], there)
+ok('proto: names are names, also with a * in them', got == (['x1'], ['rec_*']), got)
+worst = time.process_time()
+sp.pick_tests('glob', ['*a' * 63 + '*b', '?*' * 63 + 'b'], ['a' * 100 + str(i) for i in range(1000)])
+worst = time.process_time() - worst
+ok('proto: the worst patterns take no time for 1000 tests', worst < 2, worst)
+
+# An older version is refused, and the answer says what to run
+new = sp.PROTO_VERSION
+sp.PROTO_VERSION = '1'
+v1_txt = sp.build_signed_ping('none', 0, 0, 0.1, 10.0, 50.0, 30, k_worker)[0]
+sp.PROTO_VERSION = new
+pe = refusal(lambda: sp.parse_and_verify(v1_txt, 'PING', pubkeys=[('lizbox', pub_worker)]))
+ok('proto: v=1 is refused, with what to run', pe is not None and pe.code == 'unsupported_version' and 'git pull' in pe.detail
+   and 'swarm-join.sh --name' in pe.detail, pe)
+pe = refusal(sp.parse_isa_csv, 'avx2,fast9')
+ok('proto: an extension that no machine looks for is refused', pe is not None and pe.code == 'invalid_isa', pe)
+ok('proto: those that they look for are not', sp.parse_isa_csv('avx2,avx') == ['avx', 'avx2'])
 
 # Sanitizer: @everyone, @here, backticks, local paths, IPs, URLs
 dirty = 'fail: @everyone @here <@123456> ```break``` /home/alice/xspe https://evil.example/a 10.0.0.5'
@@ -274,11 +299,10 @@ ok('trust walk: accepts all root-owned non-writable ancestors up to /', True)
 # False green rejected in swarm_proto, truncated_count + partial accepted, repo test name exempted from leak check
 try:
     sp.validate_result_fields({
-        'v': '1', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
-        'job_id': '1', 'sha': 'a'*40, 'status': 'pass', 'total': '2', 'passed': '1',
+        'v': '2', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
+        'job_id': '1', 'job_msg': 'e'*64, 'sha': 'a'*40, 'status': 'pass', 'total': '2', 'passed': '1',
         'failed': '0', 'skipped': '0', 'notrun': '1', 'truncated_count': '0',
         'elapsed_s': '1.0', 'peak_rss_mb': '100', 'log_sha256': 'b'*64,
-        'cpu': 'Intel i5', 'isa': 'avx2',
         't_1': 'cpu_pass pass 0.500', 't_2': 'gpu_vk_test notrun 0.000 needs_gpu',
     }, check_ts=False)
     ok('no false greens: status=pass with notrun>0 refused', False)
@@ -286,11 +310,11 @@ except sp.ProtoError as pe:
     ok('no false greens: status=pass with notrun>0 refused', pe.code == 'false_green')
 try:
     sp.validate_result_fields({
-        'v': '1', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
-        'job_id': '1', 'sha': 'a'*40, 'status': 'pass', 'total': '260', 'passed': '260',
+        'v': '2', 'ts': '1700000000', 'nonce': 'a'*32, 'lease_id': 'lease_12345678',
+        'job_id': '1', 'job_msg': 'e'*64, 'sha': 'a'*40, 'status': 'pass', 'total': '260', 'passed': '260',
         'failed': '0', 'skipped': '0', 'notrun': '0', 'truncated_count': '10',
         'elapsed_s': '1.0', 'peak_rss_mb': '100', 'log_sha256': 'b'*64,
-        'cpu': 'Intel i5', 'isa': 'avx2', 't_1': 'cpu_pass pass 0.500',
+        't_1': 'cpu_pass pass 0.500',
     }, check_ts=False)
     ok('no false greens: status=pass with truncated_count>0 refused', False)
 except sp.ProtoError as pe:
@@ -324,13 +348,17 @@ rc_o, _rss_o, _ab_o = lj.run_monitored_cmd(
      f'open({orphan_pid_file!r}, "w").write(str(p.pid))'],
     tmp, os.path.join(tmp, 'orphan.log'), tmp, {'ram_abort_gb': 4.0}, time.monotonic() + 10, [False],
 )
-time.sleep(0.2)
 opid = int(open(orphan_pid_file).read().strip())
-try:
-    os.kill(opid, 0)
-    ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', False)
-except ProcessLookupError:
-    ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', True)
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+end_o = time.monotonic() + 20
+while not _gone(opid) and time.monotonic() < end_o:
+    time.sleep(0.05)
+ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', _gone(opid))
 
 ok('abort status mapping: task_timeout->timeout (allowed), stopped_now->None',
    lj.map_abort_status('task_timeout') == 'timeout'
@@ -372,25 +400,29 @@ ok('ram defaults: 3.7 GB with swap scales proportionally', 0.5 <= r_small <= 1.2
 
 # Disk LRU oldest-first eviction + floor refusal
 wd = os.path.join(tmp, 'lru-work')
-os.makedirs(os.path.join(wd, 'caches', 'xspe-search'), exist_ok=True)
-os.makedirs(os.path.join(wd, 'builds', 'old-build'), exist_ok=True)
-os.makedirs(os.path.join(wd, 'builds', 'active-build'), exist_ok=True)
-old_c = os.path.join(wd, 'caches', 'xspe-search', 'old.bin')
-new_c = os.path.join(wd, 'caches', 'xspe-search', 'new.bin')
-open(old_c, 'wb').write(b'x' * (2 * 1024 * 1024))
-open(new_c, 'wb').write(b'y' * (2 * 1024 * 1024))
+os.makedirs(os.path.join(wd, 'zone', 'caches', 'xspe-search'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'zone', 'builds', 'old-build'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'zone', 'builds', 'active-build'), exist_ok=True)
+old_c = os.path.join(wd, 'zone', 'caches', 'xspe-search', 'old.bin')
+new_c = os.path.join(wd, 'zone', 'caches', 'xspe-search', 'new.bin')
+open(old_c, 'wb').write(os.urandom(2 * 1024 * 1024))
+open(new_c, 'wb').write(os.urandom(2 * 1024 * 1024))
 os.utime(old_c, (1000, 1000))
 os.utime(new_c, (2000, 2000))
-open(os.path.join(wd, 'builds', 'old-build', 'a.o'), 'wb').write(b'z' * (2 * 1024 * 1024))
-open(os.path.join(wd, 'builds', 'active-build', 'b.o'), 'wb').write(b'w' * (1024 * 1024))
+open(os.path.join(wd, 'zone', 'builds', 'old-build', 'a.o'), 'wb').write(os.urandom(2 * 1024 * 1024))
+open(os.path.join(wd, 'zone', 'builds', 'active-build', 'b.o'), 'wb').write(os.urandom(1024 * 1024))
+# ZFS says what a file takes on the disk some seconds after it was written
+end_d = time.monotonic() + 60
+while lj.dir_size_bytes(wd) < 7 << 20 and time.monotonic() < end_d:
+    time.sleep(0.2)
 os.environ['LOCK_JOIN_TEST'] = '1'
 os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '50.0'
 ev = lj.enforce_disk_budget(wd, {
     'disk_cap_gb': 0.0035, 'disk_floor_gb': 5.0,
     'search_cache_cap_gb': 0.003, 'ctil_cache_cap_gb': 1.0, 'ccache_cap_gb': 1.0,
-}, active_build=os.path.join(wd, 'builds', 'active-build'))
+}, active_build=os.path.join(wd, 'zone', 'builds', 'active-build'))
 ok('disk LRU: oldest cache & inactive build evicted while active build kept',
-   not os.path.exists(old_c) and os.path.exists(os.path.join(wd, 'builds', 'active-build', 'b.o')))
+   not os.path.exists(old_c) and os.path.exists(os.path.join(wd, 'zone', 'builds', 'active-build', 'b.o')))
 
 os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '1.0'
 try:
@@ -434,8 +466,9 @@ check "--probe skips speed benchmark when load1 > threads/2" '[ "$rc" -eq 0 ] &&
 CFG_RO="$T/cfg-ro"
 mkdir -p "$CFG_RO"
 printf 'req1 %s\n' "$(awk '{print $1, $2}' "$ST1/worker_ed25519.pub")" > "$CFG_RO/allowed_signers"
-printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1"}\n' > "$CFG_RO/config.json"
-chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/config.json"
+printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1", "disk_cap_gb": 1e6}\n' > "$CFG_RO/config.json"
+cp "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers"
+chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers" "$CFG_RO/config.json"
 chmod 0555 "$CFG_RO"
 
 # Refusal: worker refuses even 0444 agent-tools/allowed_signers when owned by current user (WITHOUT test bypass!)
@@ -492,7 +525,8 @@ CFG_BAD="$T/cfg-bad"
 mkdir -p "$CFG_BAD"
 printf '{"bogus_key": 1}\n' > "$CFG_BAD/config.json"
 cp "$CFG_RO/allowed_signers" "$CFG_BAD/allowed_signers"
-chmod 0444 "$CFG_BAD/config.json" "$CFG_BAD/allowed_signers"
+cp "$CFG_RO/allowed_signers" "$CFG_BAD/owner_signers"
+chmod 0444 "$CFG_BAD/config.json" "$CFG_BAD/allowed_signers" "$CFG_BAD/owner_signers"
 chmod 0555 "$CFG_BAD"
 out=$(LOCK_JOIN_TEST=1 SWARM_TEST_ALLOW_OWNER_PATHS=1 python3 "$RO_TOOLS/lock.py" join --once --config-dir "$CFG_BAD" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
 rc=$?
@@ -613,13 +647,13 @@ open(os.path.join(bdir, 'cmake_args.json'), 'w').write(json.dumps({
     'env_gpu_backends': os.environ.get('XSPE_CTIL_GPU_BACKENDS', ''),
     'env_vk_driver_files': os.environ.get('VK_DRIVER_FILES', ''),
     'env_vk_icd_filenames': os.environ.get('VK_ICD_FILENAMES', ''),
-    'run_as_mark': os.environ.get('FAKE_RUN_AS_MARK', ''),
+    'home': os.environ.get('HOME', ''),
 }))
 sys.exit(0)
 EOF
 cat > "$FAKE_BIN/run-as-wrapper" <<'EOF'
 #!/bin/sh
-export FAKE_RUN_AS_MARK=wrapped
+echo "$HOME" >> "$(dirname "$0")/../run-as.log"
 exec "$@"
 EOF
 chmod +x "$FAKE_BIN/run-as-wrapper"
@@ -643,7 +677,17 @@ EOF
 chmod +x "$FAKE_BIN/cmake" "$FAKE_BIN/ctest"
 
 out=$(PATH="$FAKE_BIN:$PATH" LOCK_JOIN_TEST=1 python3 - "$TOOLS" "$RO_TOOLS" "$T" "$UPSTREAM" "$OFFICIAL_SHA" <<'PY' 2>&1
-import json, os, subprocess, sys, time, urllib.error, urllib.request
+import json, os, signal, subprocess, sys, time, urllib.error, urllib.request
+
+
+def late(*_):
+    raise TimeoutError('the cases did not end in %d minutes: the line above is where they wait' % (LIMIT // 60))
+
+
+LIMIT = int(os.environ.get('SWARM_TEST_LIMIT', 900))
+signal.signal(signal.SIGALRM, late)
+signal.alarm(LIMIT)
+
 tools_dir, ro_tools, tmp, upstream, ok_sha = sys.argv[1:6]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools_dir)
@@ -680,7 +724,7 @@ open(owners_ro_tmp, 'w').write('owner1 ' + pub_own + '\n')
 os.chmod(owners_ro_tmp, 0o444)
 r_own_ref = subprocess.run(
     [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-     '--db', os.path.join(tmp, 'ref_own.db'), '--owners-signers', owners_ro_tmp, '--port', '0'],
+     '--db', os.path.join(tmp, 'ref_own.db'), '--owners-signers', owners_ro_tmp, '--port', '0', '--no-proxy'],
     capture_output=True, text=True, env=dict(os.environ, SWARM_BOARD_SKIP_OWNER_CHECK='1'), timeout=10,
 )
 ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for-test (ignores ambient env)', r_own_ref.returncode == 2, r_own_ref.stderr)
@@ -688,7 +732,7 @@ ok('board: refuses user-owned 0444 owners_signers without --skip-owner-check-for
 # Board MUST still refuse 0644 writable owners_signers even WITH --skip-owner-check-for-test
 r_ref = subprocess.run(
     [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-     '--db', os.path.join(tmp, 'ref.db'), '--owners-signers', owners_rw, '--port', '0',
+     '--db', os.path.join(tmp, 'ref.db'), '--owners-signers', owners_rw, '--port', '0', '--no-proxy',
      '--skip-owner-check-for-test'],
     capture_output=True, text=True, timeout=10,
 )
@@ -701,7 +745,10 @@ allowed_ro = os.path.join(ro_cfg_dir, 'allowed_signers')
 cfg_run_as = os.path.join(ro_cfg_dir, 'config.json')
 open(owners_ro, 'w').write('owner1 ' + pub_own + '\n')
 open(allowed_ro, 'w').write('req1 ' + pub_req + '\n')
-open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')]}) + '\n')
+open(os.path.join(ro_cfg_dir, 'owner_signers'), 'w').write('owner1 ' + pub_own + '\n')
+os.chmod(os.path.join(ro_cfg_dir, 'owner_signers'), 0o444)
+open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')],
+                                       'wall_ro': [os.path.join(tmp, 'fake-bin')], 'disk_cap_gb': 1e6}) + '\n')
 os.chmod(owners_ro, 0o444)
 os.chmod(allowed_ro, 0o444)
 os.chmod(cfg_run_as, 0o444)
@@ -712,16 +759,18 @@ def start_board(name, extra_args=()):
     pf = os.path.join(tmp, f'board_{name}.port')
     proc = subprocess.Popen(
         [sys.executable, os.path.join(tools_dir, 'swarm_board.py'),
-         '--db', db, '--owners-signers', owners_ro, '--port', '0', '--port-file', pf,
+         '--db', db, '--owners-signers', owners_ro, '--port', '0', '--no-proxy', '--port-file', pf,
          '--skip-owner-check-for-test',
          '--max-joins-per-ip-day', '50', '--max-jobs-per-key-hour', '100'] + list(extra_args),
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
-    for _ in range(80):
+    end = time.monotonic() + 60            # a busy machine takes more than the 4 s of before
+    while proc.poll() is None and time.monotonic() < end:
         if os.path.isfile(pf) and os.path.getsize(pf) > 0:
             port = int(open(pf).read().strip())
             return proc, f'http://127.0.0.1:{port}', db
         time.sleep(0.05)
+    proc.kill()                            # its stderr has no end while it lives
     raise RuntimeError(f'board {name} failed to start: {proc.stderr.read()}')
 
 def req_json(url, method='GET', body=None):
@@ -730,10 +779,14 @@ def req_json(url, method='GET', body=None):
     r = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(r, timeout=15) as resp:
-            return resp.status, json.loads(resp.read().decode('utf-8'))
+            code, got = resp.status, json.loads(resp.read().decode('utf-8'))
     except urllib.error.HTTPError as e:
         return e.code, json.loads(e.read().decode('utf-8', errors='replace'))
+    if url.endswith('/api/v1/jobs') and code == 201:
+        posted[got['job_id']] = sp.extract_envelope(body, 'JOB')[3]
+    return code, got
 
+posted = {}         # job_id: msg_id of the signed job, by which a result names it
 procs = []
 try:
     # --- Board A: full single-machine worker cycle (join -> approve -> job -> claim -> ping -> result)
@@ -765,7 +818,7 @@ try:
 
     # Server-side sanitization: board rejects signed JOIN containing @everyone or URL
     evil_join, _ = sp.format_envelope('JOIN', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
         ('worker', 'badw'), ('pubkey', pub_w2),
         ('os', 'linux'), ('os_ver', '6.18'), ('arch', 'x86_64'),
         ('cpu', 'Intel @everyone https://evil.example/x'), ('isa', 'avx2'),
@@ -777,11 +830,11 @@ try:
        c_ej == 400 and r_ej.get('error') == 'leak_detected', str((c_ej, r_ej)))
 
     evil_res, _ = sp.format_envelope('RESULT', [
-        ('v', '1'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
-        ('lease_id', 'lease_deadbeef12'), ('job_id', '1'), ('sha', ok_sha), ('status', 'fail'),
+        ('v', '2'), ('ts', int(time.time())), ('nonce', sp.new_nonce()),
+        ('lease_id', 'lease_deadbeef12'), ('job_id', '1'), ('job_msg', 'e' * 64), ('sha', ok_sha), ('status', 'fail'),
         ('total', '1'), ('passed', '0'), ('failed', '1'), ('skipped', '0'), ('notrun', '0'),
         ('elapsed_s', '1.0'), ('peak_rss_mb', '100'), ('log_sha256', 'a' * 64),
-        ('cpu', 'Intel i5'), ('isa', 'avx2'), ('fail_1', '@everyone https://evil.example/leak'),
+        ('fail_1', '@everyone https://evil.example/leak'),
     ], k_w1)
     c_er, r_er = req_json(urlA + '/api/v1/results', 'POST', evil_res)
     ok('board: rejects signed RESULT with @everyone / URL (server-side check_clean_text)',
@@ -793,12 +846,12 @@ try:
         def __init__(self, xff):
             self.headers = {'X-Forwarded-For': xff}
             self.client_address = ('127.0.0.1', 12345)
-            self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For'})()
+            self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For', 'say_once': lambda *_: None})()
     ok('board: X-Forwarded-For picks rightmost proxy-appended IP (not spoofed leftmost)',
        _FakeH('1.2.3.4, 203.0.113.7')._client_ip() == '203.0.113.7')
 
     # Submit signed JOB matching both cpu_pass AND gpu_vk_test -> worker MUST exclude gpu_vk_test and enforce -DXSPE_CTIL_GPU_BACKENDS=none!
-    job_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^(cpu_pass|gpu_vk_test)$', k_req)
+    job_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass,gpu_vk_test', k_req)
     c1, resp1 = req_json(urlA + '/api/v1/jobs', 'POST', job_txt)
     ok('e2e: signed JOB accepted (201)', c1 == 201 and resp1.get('job_id') == 1, str(resp1))
 
@@ -807,7 +860,7 @@ try:
     ok('board: replayed JOB msg_id rejected (409)', c_dup == 409, str((c_dup, resp_dup)))
 
     # Clock-skew JOB -> 400 with BOTH board_ts= and msg_ts=
-    skew_job, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req, now=int(time.time()) - 900)
+    skew_job, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req, now=int(time.time()) - 900)
     c_sk, resp_sk = req_json(urlA + '/api/v1/jobs', 'POST', skew_job)
     ok('board: clock-skew rejected with board_ts & msg_ts',
        c_sk == 400 and 'board_ts=' in str(resp_sk) and 'msg_ts=' in str(resp_sk), str(resp_sk))
@@ -854,14 +907,14 @@ try:
     ok('e2e: lock.py join --once completes job cleanly', r_run.returncode == 0, r_run.stderr)
 
     # Verify -DXSPE_CTIL_GPU_BACKENDS=none, VK sentinel env, run_as wrapper, AND gpu_vk_test excluded -> status=partial!
-    cm_rec = json.load(open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'cmake_args.json')))
-    ran_tests = open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'ran.txt')).read().splitlines()
+    cm_rec = json.load(open(os.path.join(wd_w1, 'zone', 'builds', 'ps3-hle', 'cmake_args.json')))
+    ran_tests = open(os.path.join(wd_w1, 'zone', 'builds', 'ps3-hle', 'ran.txt')).read().splitlines()
     ok('e2e GPU safety + run_as: -DXSPE_CTIL_GPU_BACKENDS=none, VK_DRIVER_FILES/VK_ICD_FILENAMES sentinel, run_as wrapper, gpu_vk_test excluded',
        '-DXSPE_CTIL_GPU_BACKENDS=none' in cm_rec['argv']
        and cm_rec['env_gpu_backends'] == 'none'
        and '.no-vk-icd-sentinel.json' in cm_rec['env_vk_driver_files']
        and cm_rec['env_vk_icd_filenames'] == cm_rec['env_vk_driver_files']
-       and cm_rec['run_as_mark'] == 'wrapped'
+       and cm_rec['home'] == '/tmp/home' and open(os.path.join(tmp, 'run-as.log')).read().split() == [os.environ['HOME']] * 2
        and ran_tests == ['cpu_pass'],
        f'argv={cm_rec} ran={ran_tests}')
 
@@ -872,10 +925,10 @@ try:
     ok('e2e no false greens: job #1 with excluded GPU test recorded status=partial & notrun=1',
        j1.get('state') == 'done' and r1_rec.get('status') == 'partial' and r1_rec.get('notrun') == 1, str(j1))
 
-    # Public /api/v1/status privacy: machines entries expose ONLY {name, state, speed, busy}!
+    # Public /api/v1/status privacy: machines entries expose ONLY {name, state, speed}!
     m_pub = stA.get('machines', [{}])[0]
-    ok('board privacy: public GET /api/v1/status exposes ONLY {name, state, speed, busy}',
-       set(m_pub.keys()) == {'name', 'state', 'speed', 'busy'}, str(m_pub))
+    ok('board privacy: public GET /api/v1/status exposes ONLY {name, state, speed}',
+       set(m_pub.keys()) == {'name', 'state', 'speed'}, str(m_pub))
 
     # lock.py join --status --board URL + local swarm_board.py --db --status
     r_st_cli = subprocess.run(
@@ -901,13 +954,13 @@ try:
     import lock_join as lj_mod
     pend_st = os.path.join(tmp, 'pend-retry-st')
     os.makedirs(pend_st, exist_ok=True)
-    j_pend_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req)
+    j_pend_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req)
     _, rj_p = req_json(urlA + '/api/v1/jobs', 'POST', j_pend_txt)
     _, cl_p = req_json(urlA + '/api/v1/claim', 'POST', sp.build_signed_claim(rj_p['job_id'], 5.0, 12.0, 40.0, 2, k_w1)[0])
     res_p_txt, res_p_mid = sp.build_signed_result({
-        'lease_id': cl_p['lease_id'], 'job_id': rj_p['job_id'], 'sha': ok_sha, 'status': 'pass',
+        'lease_id': cl_p['lease_id'], 'job_id': rj_p['job_id'], 'job_msg': posted[rj_p['job_id']], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'Intel i5', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'cpu_pass': ('pass', 0.5)}, [], k_w1)
     pfile = os.path.join(lj_mod._pending_results_dir(pend_st), 'retry.json')
     lj_mod.atomic_write_json(pfile, {'job_id': rj_p['job_id'], 'msg_id': res_p_mid, 'exp': int(time.time()) + 3600, 'status': 'pass', 'mark_seen': True, 'signed': res_p_txt})
@@ -920,7 +973,7 @@ try:
     ok('worker retry: failed result POST persists and succeeds on retry', kept_on_fail and sent_on_retry)
 
     # 0 matching tests / all-excluded GPU-only job -> runner_failed (NEVER false green!)
-    j_gpu_only, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^gpu_vk_test$', k_req)
+    j_gpu_only, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'gpu_vk_test', k_req)
     _, rj_go = req_json(urlA + '/api/v1/jobs', 'POST', j_gpu_only)
     r_run_go = subprocess.run(
         [sys.executable, os.path.join(ro_tools, 'lock.py'), 'join', '--once',
@@ -936,7 +989,7 @@ try:
        f'{j_go_rec} rc={r_run_go.returncode} stderr={r_run_go.stderr}')
 
     # Submit failing job to test end-to-end sanitization (@everyone, backticks, local path, IP)
-    job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_fail$', k_req)
+    job_fail_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_fail', k_req)
     c2, resp2 = req_json(urlA + '/api/v1/jobs', 'POST', job_fail_txt)
     ok('e2e: failing job submitted', c2 == 201 and resp2.get('job_id', 0) >= 2)
     r_run2 = subprocess.run(
@@ -954,13 +1007,13 @@ try:
        stA2_txt[:300])
 
     # RAM-deferred claim (mark_seen=False) does NOT poison seen-msgs.json (submitted last on urlA so it doesn't sit ahead of --once!)
-    j_def_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^cpu_pass$', k_req)
+    j_def_txt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'cpu_pass', k_req)
     _, rj_d = req_json(urlA + '/api/v1/jobs', 'POST', j_def_txt)
     _, cl_d = req_json(urlA + '/api/v1/claim', 'POST', sp.build_signed_claim(rj_d['job_id'], 5.0, 12.0, 40.0, 2, k_w1)[0])
     res_d_txt, res_d_mid = sp.build_signed_result({
-        'lease_id': cl_d['lease_id'], 'job_id': rj_d['job_id'], 'sha': ok_sha, 'status': 'aborted_low_ram',
+        'lease_id': cl_d['lease_id'], 'job_id': rj_d['job_id'], 'job_msg': posted[rj_d['job_id']], 'sha': ok_sha, 'status': 'aborted_low_ram',
         'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.1, 'peak_rss_mb': 0, 'log_sha256': '0' * 64, 'cpu': 'Intel i5', 'isa': ['avx2'],
+        'elapsed_s': 0.1, 'peak_rss_mb': 0, 'log_sha256': '0' * 64,
     }, {}, ['low ram'], k_w1)
     pfile_d = os.path.join(lj_mod._pending_results_dir(pend_st), 'deferred.json')
     lj_mod.atomic_write_json(pfile_d, {'job_id': rj_d['job_id'], 'msg_id': res_d_mid, 'exp': int(time.time()) + 3600, 'status': 'aborted_low_ram', 'mark_seen': False, 'signed': res_d_txt})
@@ -979,6 +1032,13 @@ try:
         '--ping-min-sec', '1', '--ping-max-sec', '2',
     ])
     procs.append(pB)
+
+    def told(jid, db=dbB):
+        """What the operator sees of a task: the machines themselves hear only that their result came"""
+        out = subprocess.run([sys.executable, os.path.join(tools_dir, 'swarm_board.py'), '--db', db, '--status'],
+                             capture_output=True, text=True, timeout=10).stdout
+        j = next(j for j in json.loads(out)['jobs'] if j['job_id'] == jid)
+        return {'job_state': j['state'], 'trust_state': j['trust_state']}
 
     def join_and_approve(kp, pub, name, owner, roles, isa_list):
         if 'run' in roles:
@@ -999,7 +1059,7 @@ try:
     join_and_approve(k_w3, pub_w3, 'w3', 'fuddles', 'run', ['avx2'])
 
     # 1. Owner priority window (2s): liz blocked (409), dravee allowed!
-    jt1, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t1$', k_req)
+    jt1, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't1', k_req)
     _, rj1 = req_json(urlB + '/api/v1/jobs', 'POST', jt1)
     jid1 = rj1['job_id']
 
@@ -1017,73 +1077,79 @@ try:
     c_ok1, r_ok1 = req_json(urlB + '/api/v1/claim', 'POST', cl_w1)
     ok('board: requester owner claims immediately during priority window', c_ok1 == 200)
 
-    # 2. Cross-owner fallback (2s): w1b (same owner dravee) blocked before 2s, allowed after 2s -> verified_same_owner!
-    cl_w1b_early, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
-    c_same_early, _ = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b_early)
-    ok('board: same-owner slot 2 blocked before fallback window', c_same_early == 409)
-    time.sleep(2.2)
-    cl_w1b, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
-    c_same_ok, r_same_ok = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b)
-    ok('board: same-owner slot 2 allowed after fallback window', c_same_ok == 200, str(r_same_ok))
+    # 2. Cross-owner fallback (2s): w1b (same owner dravee) gets the second slot only after w1 answered and 2s more -> verified_same_owner!
+    def try_w1b():
+        return req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)[0])
 
-    # Both submit matching pass results -> verified_same_owner!
-    for kp, lid in ((k_w1, r_ok1['lease_id']), (k_w1b, r_same_ok['lease_id'])):
-        rt, _ = sp.build_signed_result({
-            'lease_id': lid, 'job_id': jid1, 'sha': ok_sha, 'status': 'pass',
+    def t1_pass(kp, lid):
+        return req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
+            'lease_id': lid, 'job_id': jid1, 'job_msg': posted[jid1], 'sha': ok_sha, 'status': 'pass',
             'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
             'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
-            'cpu': 'Test CPU', 'isa': ['avx2'],
-        }, {'t1': ('pass', 1.0)}, [], kp)
-        cr, rr = req_json(urlB + '/api/v1/results', 'POST', rt)
-    ok('board: same-owner dual-run tagged verified_same_owner', rr.get('trust_state') == 'verified_same_owner', str(rr))
+        }, {'t1': ('pass', 1.0)}, [], kp)[0])
+
+    time.sleep(2.2)
+    c_same_early, _ = try_w1b()
+    ok('board: an owner\'s second machine gets no slot before the first has answered, however long it waits', c_same_early == 409)
+    t1_pass(k_w1, r_ok1['lease_id'])
+    c_same_early, _ = try_w1b()
+    ok('board: ... nor right after', c_same_early == 409)
+    time.sleep(2.2)
+    c_same_ok, r_same_ok = try_w1b()
+    ok('board: same-owner slot 2 allowed after fallback window', c_same_ok == 200, str(r_same_ok))
+    _, rr = t1_pass(k_w1b, r_same_ok['lease_id'])
+    ok('board: a machine hears of its result only that it came', set(rr) == {'ok', 'result_id'}, str(rr))
+    ok('board: same-owner dual-run tagged verified_same_owner', told(jid1)['trust_state'] == 'verified_same_owner', str(told(jid1)))
 
     # 3. ISA divergence (avx2 vs avx2,avx512f): job marked isa_divergence, NEITHER worker suspended!
-    jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t2$', k_req)
+    jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't2', k_req)
     _, rj2 = req_json(urlB + '/api/v1/jobs', 'POST', jt2)
     jid2 = rj2['job_id']
     time.sleep(2.1)
     _, l_a = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, l_b = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid2, 5.0, 12.0, 40.0, 2, k_w2)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_a['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': l_a['lease_id'], 'job_id': jid2, 'job_msg': posted[jid2], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'AVX2 CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'t2': ('pass', 1.0)}, [], k_w1)[0])
     _, r_div = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_b['lease_id'], 'job_id': jid2, 'sha': ok_sha, 'status': 'fail',
+        'lease_id': l_b['lease_id'], 'job_id': jid2, 'job_msg': posted[jid2], 'sha': ok_sha, 'status': 'fail',
         'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'AVX512 CPU', 'isa': ['avx2', 'avx512f'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {'t2': ('fail', 1.0)}, ['t2: diff'], k_w2)[0])
     _, stB = req_json(urlB + '/api/v1/status')
     w2_rec = next(m for m in stB['machines'] if m['name'] == 'w2')
+    r_div = told(jid2)
     ok('board: differing ISA disagreement flagged isa_divergence & NOT suspended',
        r_div.get('job_state') == 'isa_divergence' and w2_rec.get('state') == 'approved', str((r_div, w2_rec)))
 
     # 3b. One-sided / notrun subset comparison (Linux vs FreeBSD different subsets, shared test agrees -> NO false dispute!)
-    jt_sub, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^sub_', k_req)
+    jt_sub, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'glob', 'sub_*', k_req)
     _, rj_sub = req_json(urlB + '/api/v1/jobs', 'POST', jt_sub)
     jid_sub = rj_sub['job_id']
     time.sleep(2.1)
     _, ls1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_sub, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, ls2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_sub, 5.0, 12.0, 40.0, 2, k_w3)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ls1['lease_id'], 'job_id': jid_sub, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ls1['lease_id'], 'job_id': jid_sub, 'job_msg': posted[jid_sub], 'sha': ok_sha, 'status': 'partial',
         'total': 3, 'passed': 2, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'Linux CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'sub_common': ('pass', 0.4), 'sub_linux': ('pass', 0.3), 'sub_fbsd': ('notrun', 0.0)}, [], k_w1,
        notrun_reasons={'sub_fbsd': 'unregistered'})[0])
     _, r_sub = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ls2['lease_id'], 'job_id': jid_sub, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ls2['lease_id'], 'job_id': jid_sub, 'job_msg': posted[jid_sub], 'sha': ok_sha, 'status': 'partial',
         'total': 3, 'passed': 2, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'FreeBSD CPU', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {'sub_common': ('pass', 0.5), 'sub_fbsd': ('pass', 0.3), 'sub_linux': ('notrun', 0.0)}, [], k_w3,
        notrun_reasons={'sub_linux': 'unregistered'})[0])
+    r_sub = told(jid_sub)
     ok('board: Linux/FreeBSD differing subsets agree on intersection without false dispute',
        r_sub.get('job_state') == 'done' and r_sub.get('trust_state') == 'verified', str(r_sub))
 
     # 3c. 0-overlap dual-run: pass vs partial(all notrun) AND disjoint fail vs pass MUST stay unverified (NEVER false verified!)
     def run_zero_overlap(name, t1_map, st1, t2_map, st2, nr2=None):
-        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^' + name, k_req)
+        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'glob', name + '*', k_req)
         _, rj = req_json(urlB + '/api/v1/jobs', 'POST', jt)
         jid = rj['job_id']
         time.sleep(2.1)
@@ -1093,19 +1159,19 @@ try:
         f1 = sum(1 for v in t1_map.values() if v[0] == 'fail')
         n1 = sum(1 for v in t1_map.values() if v[0] == 'notrun')
         req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l1['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st1,
+            'lease_id': l1['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': st1,
             'total': len(t1_map), 'passed': p1, 'failed': f1, 'skipped': 0, 'notrun': n1,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
         }, t1_map, [], k_w1)[0])
         p2 = sum(1 for v in t2_map.values() if v[0] == 'pass')
         f2 = sum(1 for v in t2_map.values() if v[0] == 'fail')
         n2 = sum(1 for v in t2_map.values() if v[0] == 'notrun')
         _, r2 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l2['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': st2,
+            'lease_id': l2['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': st2,
             'total': len(t2_map), 'passed': p2, 'failed': f2, 'skipped': 0, 'notrun': n2,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 2', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
         }, t2_map, [], k_w3, notrun_reasons=nr2)[0])
-        return r2
+        return told(jid)
 
     r_zo1 = run_zero_overlap(
         'zo1', {'zo1_a': ('pass', 0.4)}, 'pass',
@@ -1123,28 +1189,29 @@ try:
     # 3d. Tie-breaker submitting partial all-notrun (corroborated=False) on disputed pass vs runner_failed MUST NOT verify or strike!
     k_w5, pub_w5, _ = gen_key('w5')
     join_and_approve(k_w5, pub_w5, 'w5', 'owner5', 'run', ['avx2'])
-    jt_tb, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^ztb$', k_req)
+    jt_tb, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'ztb', k_req)
     _, rj_tb = req_json(urlB + '/api/v1/jobs', 'POST', jt_tb)
     jid_tb = rj_tb['job_id']
     time.sleep(2.1)
     _, ltb1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w1)[0])
     _, ltb2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w5)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb1['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': ltb1['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64, 'cpu': 'CPU 1', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
     }, {'ztb': ('pass', 0.5)}, [], k_w1)[0])
     req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb2['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'runner_failed',
+        'lease_id': ltb2['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'runner_failed',
         'total': 0, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 5', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64,
     }, {}, ['runner err'], k_w5)[0])
     _, ltb3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tb, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_tb3 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': ltb3['lease_id'], 'job_id': jid_tb, 'sha': ok_sha, 'status': 'partial',
+        'lease_id': ltb3['lease_id'], 'job_id': jid_tb, 'job_msg': posted[jid_tb], 'sha': ok_sha, 'status': 'partial',
         'total': 1, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 1,
-        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'CPU 3', 'isa': ['avx2'],
+        'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64,
     }, {'ztb': ('notrun', 0.0)}, [], k_w3, notrun_reasons={'ztb': 'needs_gpu'})[0])
+    r_tb3 = told(jid_tb)
     ok('board: all-notrun tie-breaker (corroborated=False) does not falsely verify or strike peer',
        r_tb3.get('job_state') == 'disputed' and r_tb3.get('trust_state') == 'disputed', str(r_tb3))
 
@@ -1153,23 +1220,23 @@ try:
     join_and_approve(k_w4, pub_w4, 'w4', 'owner4', 'run', ['avx2'])
 
     def run_same_isa_dispute(tname):
-        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^' + tname + '$', k_req)
+        jt, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', tname, k_req)
         _, rj = req_json(urlB + '/api/v1/jobs', 'POST', jt)
         jid = rj['job_id']
         time.sleep(2.1)
         _, l1 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w1)[0])
         _, l2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid, 5.0, 12.0, 40.0, 2, k_w4)[0])
         req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l1['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': 'pass',
+            'lease_id': l1['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': 'pass',
             'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'd' * 64, 'cpu': 'AVX2 A', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'd' * 64,
         }, {tname: ('pass', 1.0)}, [], k_w1)[0])
         _, r_d = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-            'lease_id': l2['lease_id'], 'job_id': jid, 'sha': ok_sha, 'status': 'fail',
+            'lease_id': l2['lease_id'], 'job_id': jid, 'job_msg': posted[jid], 'sha': ok_sha, 'status': 'fail',
             'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64, 'cpu': 'AVX2 B', 'isa': ['avx2'],
+            'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64,
         }, {tname: ('fail', 1.0)}, [tname + ': lie'], k_w4)[0])
-        return jid, r_d
+        return jid, told(jid)
 
     jid_tie1, r_disp1 = run_same_isa_dispute('ttie1')
     ok('board: same-ISA 2-way disagreement enters disputed state', r_disp1.get('job_state') == 'disputed', str(r_disp1))
@@ -1177,17 +1244,18 @@ try:
     # While disputed slot 3 is unfilled: GET /status MUST redact peer results AND different-ISA worker MUST be rejected from claiming slot 3!
     _, st_disp = req_json(urlB + '/api/v1/status')
     j_disp = next(j for j in st_disp['jobs'] if j['job_id'] == jid_tie1)
-    ok('board: GET /status hides peer results while disputed tie-breaker slot is open',
-       j_disp.get('results') == [], str(j_disp))
+    ok('board: GET /status hides peer results, and that there is a dispute, while disputed tie-breaker slot is open',
+       j_disp.get('results') == [] and j_disp.get('state') == 'open' and 'disputed' not in json.dumps(j_disp)
+       and jid_tie1 not in [d['job_id'] for d in st_disp['disputes']], str(j_disp))
     c_isa_cl, r_isa_cl = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie1, 5.0, 12.0, 40.0, 2, k_w2)[0])
     ok('board: different-ISA worker blocked from claiming disputed tie-breaker slot',
-       c_isa_cl == 409 and r_isa_cl.get('error') == 'tiebreaker_isa_mismatch', str((c_isa_cl, r_isa_cl)))
+       c_isa_cl == 409 and r_isa_cl.get('error') == 'not_available', str((c_isa_cl, r_isa_cl)))
 
     _, lt3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie1, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_res1 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': lt3['lease_id'], 'job_id': jid_tie1, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': lt3['lease_id'], 'job_id': jid_tie1, 'job_msg': posted[jid_tie1], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64, 'cpu': 'AVX2 C', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64,
     }, {'ttie1': ('pass', 1.0)}, [], k_w3)[0])
     _, stB_t1 = req_json(urlB + '/api/v1/status')
     w4_t1 = next(m for m in stB_t1['machines'] if m['name'] == 'w4')
@@ -1200,9 +1268,9 @@ try:
     jid_tie2, _ = run_same_isa_dispute('ttie2')
     _, lt3_2 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie2, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_res2 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': lt3_2['lease_id'], 'job_id': jid_tie2, 'sha': ok_sha, 'status': 'pass',
+        'lease_id': lt3_2['lease_id'], 'job_id': jid_tie2, 'job_msg': posted[jid_tie2], 'sha': ok_sha, 'status': 'pass',
         'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64, 'cpu': 'AVX2 C', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'f' * 64,
     }, {'ttie2': ('pass', 1.0)}, [], k_w3)[0])
     _, stB_t2 = req_json(urlB + '/api/v1/status')
     w4_t2 = next(m for m in stB_t2['machines'] if m['name'] == 'w4')
@@ -1212,7 +1280,7 @@ try:
        w4_t2.get('state') == 'suspended' and 'ttie2' in dbB_out, str((r_res2, w4_t2)))
 
     # 5. Canary mismatch immediately suspends cheating worker!
-    jt3, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t3$', k_req)
+    jt3, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 't3', k_req)
     _, rj3 = req_json(urlB + '/api/v1/jobs', 'POST', jt3)
     jid3 = rj3['job_id']
     can_txt, _ = sp.build_signed_admin('canary', k_own, job_id=jid3, expected='t3:pass')
@@ -1221,16 +1289,16 @@ try:
     time.sleep(2.1)
     _, l_cheat = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid3, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_cheat = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
-        'lease_id': l_cheat['lease_id'], 'job_id': jid3, 'sha': ok_sha, 'status': 'fail',
+        'lease_id': l_cheat['lease_id'], 'job_id': jid3, 'job_msg': posted[jid3], 'sha': ok_sha, 'status': 'fail',
         'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
-        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'Cheater', 'isa': ['avx2'],
+        'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64,
     }, {'t3': ('fail', 1.0)}, ['t3: fake'], k_w3)[0])
     _, stB2 = req_json(urlB + '/api/v1/status')
     w3_rec = next(m for m in stB2['machines'] if m['name'] == 'w3')
     ok('board: canary mismatch suspends cheating worker immediately', w3_rec.get('state') == 'suspended', str((r_cheat, w3_rec)))
 
     # 6. Requester revocation atomically cancels all their open/disputed jobs!
-    jt_rev, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^trev$', k_req)
+    jt_rev, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'trev', k_req)
     _, rj_rev = req_json(urlB + '/api/v1/jobs', 'POST', jt_rev)
     rev_txt, _ = sp.build_signed_admin('revoke', k_own, target_fp=fp_req, reason='compromised')
     c_rev, r_rev = req_json(urlB + '/api/v1/admin', 'POST', rev_txt)
@@ -1245,16 +1313,26 @@ try:
     procs.append(pC)
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_req, principal='req1', owner='dravee', roles='ask')[0])
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1, principal='w1', owner='dravee', roles='run')[0])
-    _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^tfl$', k_req)[0])
+    _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'names', 'tfl', k_req)[0])
     jfl = rj_fl['job_id']
-    c_cl1, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1b, principal='w1b', owner='dravee', roles='run')[0])
+
+    def claim_c(kp):
+        return req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, kp)[0])[0]
+
+    def state_c():
+        return next(j for j in req_json(urlC + '/api/v1/status')[1]['jobs'] if j['job_id'] == jfl)
+
+    c_cl1 = claim_c(k_w1)
     time.sleep(2.2)
-    c_cl2, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    jfl_rec = state_c()
+    ok('board: a machine that stops pinging gives the task back, and it stays open', c_cl1 == 200 and jfl_rec['state'] == 'open', str(jfl_rec))
+    ok('board: ... and is not given it again at once', claim_c(k_w1) == 409)
+    c_cl2 = claim_c(k_w1b)
     time.sleep(2.2)
-    _, stC = req_json(urlC + '/api/v1/status')
-    jfl_rec = next(j for j in stC['jobs'] if j['job_id'] == jfl)
-    ok('board: 2 missed-ping lease returns mark job flagged',
-       c_cl1 == 200 and c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) >= 2,
+    jfl_rec = state_c()
+    ok('board: missed-ping lease returns of 2 machines mark job flagged',
+       c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) == 2,
        str(jfl_rec))
 
     # Bad-signature per-IP rate limit -> 3rd bad sig gets 429, while verify_busy / verify_timeout MUST NOT count!
@@ -1264,9 +1342,12 @@ try:
         raise sb_busy.sp.ProtoError('verify_busy', 'busy')
     sb_busy.sp.parse_and_verify = _raise_busy
     busy_codes = []
+    busy_txt = sp.build_signed_join({
+        'worker': 'busy', 'pubkey': pub_w3, 'os': 'linux', 'os_ver': '6.18', 'arch': 'x86_64', 'cpu': 'Test CPU', 'isa': ['avx2'], 'cores': 4,
+        'ram_gb': 16.0, 'swap_gb': 0.0, 'disk_gb': 50.0, 'vulkan': False, 'quiet_utc': 'none'}, k_w3)[0]
     for _ in range(4):
         try:
-            sb_busy._verify_msg('x', 'JOB', pubkeys=[], client_ip='198.51.100.9')
+            sb_busy._verify_msg(busy_txt, 'JOIN', client_ip='198.51.100.9')
         except sb_mod.BoardError as be:
             busy_codes.append((be.status, be.code))
     sb_busy.sp.parse_and_verify = orig_pv
@@ -1294,13 +1375,13 @@ try:
        'trust_proxy_header=none (using peer IP)' in errC
        and errC.count('ignoring forwarding header') == 1, errC)
 
-    # Bad-signature per-IP rate limit -> 3rd bad sig gets 429! (on a fresh mini-board D)
+    # Bad-signature per-IP rate limit -> 3rd bad join gets 429! (on a fresh mini-board D)
     pD, urlD, _dbD = start_board('D', ['--max-bad-sigs-per-ip-hour', '2'])
     procs.append(pD)
-    bad_job_signed, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^x$', k_w3)
-    c_b1, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b2, _ = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
-    c_b3, r_b3 = req_json(urlD + '/api/v1/jobs', 'POST', bad_job_signed)
+    bad_join = busy_txt.replace('\ncpu=Test CPU', '\ncpu=Best CPU')
+    c_b1, _ = req_json(urlD + '/api/v1/join', 'POST', bad_join)
+    c_b2, _ = req_json(urlD + '/api/v1/join', 'POST', bad_join)
+    c_b3, r_b3 = req_json(urlD + '/api/v1/join', 'POST', bad_join)
     ok('board: bad-signature per-IP rate limit returns 429 after cap',
        c_b1 in (401, 403) and c_b2 in (401, 403) and c_b3 == 429, str((c_b1, c_b2, c_b3, r_b3)))
 
@@ -1361,66 +1442,15 @@ try:
     finally:
         sp.sys.platform = orig_plat
 
-    # (c) run_as double-isolation: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR,
-    #     while inner job command sees empty sandbox HOME/XDG_* and NEVER caller's HOME!
+    # (c) run_as: the prefix, outside, has its caller's HOME/USER/CLAUDE_LOCK_DIR; what the task has is seen in its own
+    #     environment, above ('home')
     import lock_join as lj_mod
-    sbox_dir = os.path.join(tmp, 'run-as-sandbox')
-    wrap_py = os.path.join(tmp, 'fake_run_as.py')
-    child_py = os.path.join(tmp, 'fake_child.py')
-    wrap_out = os.path.join(tmp, 'wrap_env.json')
-    child_out = os.path.join(tmp, 'child_env.json')
-    with open(wrap_py, 'w', encoding='utf-8') as f:
-        f.write(
-            'import json, os, sys\n'
-            'with open(sys.argv[1], "w") as fp:\n'
-            '    json.dump({k: os.environ.get(k) for k in ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_STATE_HOME")}, fp)\n'
-            'os.execvp(sys.argv[2], sys.argv[2:])\n'
-        )
-    with open(child_py, 'w', encoding='utf-8') as f:
-        f.write(
-            'import json, os, sys\n'
-            'keys = ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")\n'
-            'with open(sys.argv[1], "w") as fp:\n'
-            '    json.dump({k: os.environ.get(k) for k in keys}, fp)\n'
-        )
-    fake_caller = {
-        'HOME': '/fake/owner-home',
-        'USER': 'owneruser',
-        'CLAUDE_LOCK_DIR': '/fake/locks',
-        'XDG_STATE_HOME': '/fake/owner-state',
-    }
-    base_job_env = lj_mod.sandbox_home_env(sbox_dir)
-    wrapped_cmd, wrapped_env = lj_mod.wrap_with_run_as(
-        [sys.executable, child_py, child_out],
-        [sys.executable, wrap_py, wrap_out],
-        sbox_dir,
-        base_job_env,
-        host_env=fake_caller,
-    )
-    rr = subprocess.run(wrapped_cmd, env=sp.clean_env(wrapped_env), capture_output=True, text=True, timeout=15)
-    w_seen = json.loads(open(wrap_out, encoding='utf-8').read()) if os.path.exists(wrap_out) else {}
-    c_seen = json.loads(open(child_out, encoding='utf-8').read()) if os.path.exists(child_out) else {}
-    ok('run_as: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME',
-       rr.returncode == 0
-       and w_seen.get('HOME') == '/fake/owner-home'
-       and w_seen.get('USER') == 'owneruser'
-       and w_seen.get('CLAUDE_LOCK_DIR') == '/fake/locks'
-       and w_seen.get('XDG_STATE_HOME') == '/fake/owner-state',
-       str((rr.returncode, rr.stderr, w_seen)))
-    ok('run_as: inner job command re-sandboxed to empty sandbox HOME/XDG_* (owner HOME never leaks)',
-       rr.returncode == 0
-       and c_seen.get('HOME') == sbox_dir
-       and c_seen.get('XDG_CACHE_HOME') == os.path.join(sbox_dir, '.cache')
-       and c_seen.get('XDG_DATA_HOME') == os.path.join(sbox_dir, '.local', 'share')
-       and c_seen.get('XDG_CONFIG_HOME') == os.path.join(sbox_dir, '.config')
-       and c_seen.get('XDG_STATE_HOME') == os.path.join(sbox_dir, '.local', 'state')
-       and c_seen.get('USER') is None
-       and c_seen.get('CLAUDE_LOCK_DIR') is None,
-       str(c_seen))
-    plain_cmd, plain_env = lj_mod.wrap_with_run_as([sys.executable, child_py, child_out], [], sbox_dir, base_job_env, host_env=fake_caller)
-    ok('run_as: without run_as, job env directly uses sandbox HOME and never caller HOME',
-       plain_cmd == [sys.executable, child_py, child_out] and plain_env.get('HOME') == sbox_dir,
-       str((plain_cmd, plain_env)))
+    fake_caller = {'HOME': '/fake/owner-home', 'USER': 'owneruser', 'CLAUDE_LOCK_DIR': '/fake/locks', 'XDG_STATE_HOME': '/fake/owner-state',
+                   'SECRET': 'x'}
+    ok('run_as: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME, and nothing else of his',
+       lj_mod.wrap_with_run_as(['a'], ['lock.sh', 'build'], host_env=fake_caller)
+       == (['lock.sh', 'build', 'a'], {k: v for k, v in fake_caller.items() if k != 'SECRET'}))
+    ok('run_as: without it nothing of the caller is there', lj_mod.wrap_with_run_as(['a'], [], host_env=fake_caller) == (['a'], {}))
 finally:
     for p in procs:
         p.terminate()
