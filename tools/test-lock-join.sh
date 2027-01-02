@@ -31,8 +31,7 @@ has() { grep -qF -- "$1" <<<"$2"; }
 # Prepare a read-only copy of agent-tools for worker happy-path runs (mirrors root-owned RO deploy)
 RO_TOOLS="$T/ro-tools"
 mkdir -p "$RO_TOOLS"
-cp "$TOOLS/lock.py" "$TOOLS/lock_join.py" "$TOOLS/swarm_proto.py" "$TOOLS/shared-test.py" "$RO_TOOLS/"
-chmod 0444 "$RO_TOOLS/lock.py" "$RO_TOOLS/lock_join.py" "$RO_TOOLS/swarm_proto.py" "$RO_TOOLS/shared-test.py"
+for f in lock.py lock_join.py swarm_proto.py swarm_wall.py swarm_deps.py shared-test.py; do install -m 0444 "$TOOLS/$f" "$RO_TOOLS/"; done
 chmod 0555 "$RO_TOOLS"
 
 # ---------------------------------------------------------------- 1. swarm_proto, ZFS ARC, Peak RSS, Disk LRU, Sanitizer
@@ -324,13 +323,17 @@ rc_o, _rss_o, _ab_o = lj.run_monitored_cmd(
      f'open({orphan_pid_file!r}, "w").write(str(p.pid))'],
     tmp, os.path.join(tmp, 'orphan.log'), tmp, {'ram_abort_gb': 4.0}, time.monotonic() + 10, [False],
 )
-time.sleep(0.2)
 opid = int(open(orphan_pid_file).read().strip())
-try:
-    os.kill(opid, 0)
-    ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', False)
-except ProcessLookupError:
-    ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', True)
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+        return False
+    except ProcessLookupError:
+        return True
+end_o = time.monotonic() + 20
+while not _gone(opid) and time.monotonic() < end_o:
+    time.sleep(0.05)
+ok('process cleanup: run_monitored_cmd SIGKILLs orphan descendant in child pgid', _gone(opid))
 
 ok('abort status mapping: task_timeout->timeout (allowed), stopped_now->None',
    lj.map_abort_status('task_timeout') == 'timeout'
@@ -372,25 +375,29 @@ ok('ram defaults: 3.7 GB with swap scales proportionally', 0.5 <= r_small <= 1.2
 
 # Disk LRU oldest-first eviction + floor refusal
 wd = os.path.join(tmp, 'lru-work')
-os.makedirs(os.path.join(wd, 'caches', 'xspe-search'), exist_ok=True)
-os.makedirs(os.path.join(wd, 'builds', 'old-build'), exist_ok=True)
-os.makedirs(os.path.join(wd, 'builds', 'active-build'), exist_ok=True)
-old_c = os.path.join(wd, 'caches', 'xspe-search', 'old.bin')
-new_c = os.path.join(wd, 'caches', 'xspe-search', 'new.bin')
-open(old_c, 'wb').write(b'x' * (2 * 1024 * 1024))
-open(new_c, 'wb').write(b'y' * (2 * 1024 * 1024))
+os.makedirs(os.path.join(wd, 'zone', 'caches', 'xspe-search'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'zone', 'builds', 'old-build'), exist_ok=True)
+os.makedirs(os.path.join(wd, 'zone', 'builds', 'active-build'), exist_ok=True)
+old_c = os.path.join(wd, 'zone', 'caches', 'xspe-search', 'old.bin')
+new_c = os.path.join(wd, 'zone', 'caches', 'xspe-search', 'new.bin')
+open(old_c, 'wb').write(os.urandom(2 * 1024 * 1024))
+open(new_c, 'wb').write(os.urandom(2 * 1024 * 1024))
 os.utime(old_c, (1000, 1000))
 os.utime(new_c, (2000, 2000))
-open(os.path.join(wd, 'builds', 'old-build', 'a.o'), 'wb').write(b'z' * (2 * 1024 * 1024))
-open(os.path.join(wd, 'builds', 'active-build', 'b.o'), 'wb').write(b'w' * (1024 * 1024))
+open(os.path.join(wd, 'zone', 'builds', 'old-build', 'a.o'), 'wb').write(os.urandom(2 * 1024 * 1024))
+open(os.path.join(wd, 'zone', 'builds', 'active-build', 'b.o'), 'wb').write(os.urandom(1024 * 1024))
+# ZFS says what a file takes on the disk some seconds after it was written
+end_d = time.monotonic() + 60
+while lj.dir_size_bytes(wd) < 7 << 20 and time.monotonic() < end_d:
+    time.sleep(0.2)
 os.environ['LOCK_JOIN_TEST'] = '1'
 os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '50.0'
 ev = lj.enforce_disk_budget(wd, {
     'disk_cap_gb': 0.0035, 'disk_floor_gb': 5.0,
     'search_cache_cap_gb': 0.003, 'ctil_cache_cap_gb': 1.0, 'ccache_cap_gb': 1.0,
-}, active_build=os.path.join(wd, 'builds', 'active-build'))
+}, active_build=os.path.join(wd, 'zone', 'builds', 'active-build'))
 ok('disk LRU: oldest cache & inactive build evicted while active build kept',
-   not os.path.exists(old_c) and os.path.exists(os.path.join(wd, 'builds', 'active-build', 'b.o')))
+   not os.path.exists(old_c) and os.path.exists(os.path.join(wd, 'zone', 'builds', 'active-build', 'b.o')))
 
 os.environ['LOCK_JOIN_FAKE_DISK_FREE_GB'] = '1.0'
 try:
@@ -613,13 +620,13 @@ open(os.path.join(bdir, 'cmake_args.json'), 'w').write(json.dumps({
     'env_gpu_backends': os.environ.get('XSPE_CTIL_GPU_BACKENDS', ''),
     'env_vk_driver_files': os.environ.get('VK_DRIVER_FILES', ''),
     'env_vk_icd_filenames': os.environ.get('VK_ICD_FILENAMES', ''),
-    'run_as_mark': os.environ.get('FAKE_RUN_AS_MARK', ''),
+    'home': os.environ.get('HOME', ''),
 }))
 sys.exit(0)
 EOF
 cat > "$FAKE_BIN/run-as-wrapper" <<'EOF'
 #!/bin/sh
-export FAKE_RUN_AS_MARK=wrapped
+echo "$HOME" >> "$(dirname "$0")/../run-as.log"
 exec "$@"
 EOF
 chmod +x "$FAKE_BIN/run-as-wrapper"
@@ -701,7 +708,8 @@ allowed_ro = os.path.join(ro_cfg_dir, 'allowed_signers')
 cfg_run_as = os.path.join(ro_cfg_dir, 'config.json')
 open(owners_ro, 'w').write('owner1 ' + pub_own + '\n')
 open(allowed_ro, 'w').write('req1 ' + pub_req + '\n')
-open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')]}) + '\n')
+open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')],
+                                       'wall_ro': [os.path.join(tmp, 'fake-bin')]}) + '\n')
 os.chmod(owners_ro, 0o444)
 os.chmod(allowed_ro, 0o444)
 os.chmod(cfg_run_as, 0o444)
@@ -854,14 +862,14 @@ try:
     ok('e2e: lock.py join --once completes job cleanly', r_run.returncode == 0, r_run.stderr)
 
     # Verify -DXSPE_CTIL_GPU_BACKENDS=none, VK sentinel env, run_as wrapper, AND gpu_vk_test excluded -> status=partial!
-    cm_rec = json.load(open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'cmake_args.json')))
-    ran_tests = open(os.path.join(wd_w1, 'builds', 'ps3-hle', 'ran.txt')).read().splitlines()
+    cm_rec = json.load(open(os.path.join(wd_w1, 'zone', 'builds', 'ps3-hle', 'cmake_args.json')))
+    ran_tests = open(os.path.join(wd_w1, 'zone', 'builds', 'ps3-hle', 'ran.txt')).read().splitlines()
     ok('e2e GPU safety + run_as: -DXSPE_CTIL_GPU_BACKENDS=none, VK_DRIVER_FILES/VK_ICD_FILENAMES sentinel, run_as wrapper, gpu_vk_test excluded',
        '-DXSPE_CTIL_GPU_BACKENDS=none' in cm_rec['argv']
        and cm_rec['env_gpu_backends'] == 'none'
        and '.no-vk-icd-sentinel.json' in cm_rec['env_vk_driver_files']
        and cm_rec['env_vk_icd_filenames'] == cm_rec['env_vk_driver_files']
-       and cm_rec['run_as_mark'] == 'wrapped'
+       and cm_rec['home'] == '/tmp/home' and open(os.path.join(tmp, 'run-as.log')).read().split() == [os.environ['HOME']] * 2
        and ran_tests == ['cpu_pass'],
        f'argv={cm_rec} ran={ran_tests}')
 
@@ -1362,66 +1370,15 @@ try:
     finally:
         sp.sys.platform = orig_plat
 
-    # (c) run_as double-isolation: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR,
-    #     while inner job command sees empty sandbox HOME/XDG_* and NEVER caller's HOME!
+    # (c) run_as: the prefix, outside, has its caller's HOME/USER/CLAUDE_LOCK_DIR; what the task has is seen in its own
+    #     environment, above ('home')
     import lock_join as lj_mod
-    sbox_dir = os.path.join(tmp, 'run-as-sandbox')
-    wrap_py = os.path.join(tmp, 'fake_run_as.py')
-    child_py = os.path.join(tmp, 'fake_child.py')
-    wrap_out = os.path.join(tmp, 'wrap_env.json')
-    child_out = os.path.join(tmp, 'child_env.json')
-    with open(wrap_py, 'w', encoding='utf-8') as f:
-        f.write(
-            'import json, os, sys\n'
-            'with open(sys.argv[1], "w") as fp:\n'
-            '    json.dump({k: os.environ.get(k) for k in ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_STATE_HOME")}, fp)\n'
-            'os.execvp(sys.argv[2], sys.argv[2:])\n'
-        )
-    with open(child_py, 'w', encoding='utf-8') as f:
-        f.write(
-            'import json, os, sys\n'
-            'keys = ("HOME", "USER", "CLAUDE_LOCK_DIR", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME")\n'
-            'with open(sys.argv[1], "w") as fp:\n'
-            '    json.dump({k: os.environ.get(k) for k in keys}, fp)\n'
-        )
-    fake_caller = {
-        'HOME': '/fake/owner-home',
-        'USER': 'owneruser',
-        'CLAUDE_LOCK_DIR': '/fake/locks',
-        'XDG_STATE_HOME': '/fake/owner-state',
-    }
-    base_job_env = lj_mod.sandbox_home_env(sbox_dir)
-    wrapped_cmd, wrapped_env = lj_mod.wrap_with_run_as(
-        [sys.executable, child_py, child_out],
-        [sys.executable, wrap_py, wrap_out],
-        sbox_dir,
-        base_job_env,
-        host_env=fake_caller,
-    )
-    rr = subprocess.run(wrapped_cmd, env=sp.clean_env(wrapped_env), capture_output=True, text=True, timeout=15)
-    w_seen = json.loads(open(wrap_out, encoding='utf-8').read()) if os.path.exists(wrap_out) else {}
-    c_seen = json.loads(open(child_out, encoding='utf-8').read()) if os.path.exists(child_out) else {}
-    ok('run_as: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME',
-       rr.returncode == 0
-       and w_seen.get('HOME') == '/fake/owner-home'
-       and w_seen.get('USER') == 'owneruser'
-       and w_seen.get('CLAUDE_LOCK_DIR') == '/fake/locks'
-       and w_seen.get('XDG_STATE_HOME') == '/fake/owner-state',
-       str((rr.returncode, rr.stderr, w_seen)))
-    ok('run_as: inner job command re-sandboxed to empty sandbox HOME/XDG_* (owner HOME never leaks)',
-       rr.returncode == 0
-       and c_seen.get('HOME') == sbox_dir
-       and c_seen.get('XDG_CACHE_HOME') == os.path.join(sbox_dir, '.cache')
-       and c_seen.get('XDG_DATA_HOME') == os.path.join(sbox_dir, '.local', 'share')
-       and c_seen.get('XDG_CONFIG_HOME') == os.path.join(sbox_dir, '.config')
-       and c_seen.get('XDG_STATE_HOME') == os.path.join(sbox_dir, '.local', 'state')
-       and c_seen.get('USER') is None
-       and c_seen.get('CLAUDE_LOCK_DIR') is None,
-       str(c_seen))
-    plain_cmd, plain_env = lj_mod.wrap_with_run_as([sys.executable, child_py, child_out], [], sbox_dir, base_job_env, host_env=fake_caller)
-    ok('run_as: without run_as, job env directly uses sandbox HOME and never caller HOME',
-       plain_cmd == [sys.executable, child_py, child_out] and plain_env.get('HOME') == sbox_dir,
-       str((plain_cmd, plain_env)))
+    fake_caller = {'HOME': '/fake/owner-home', 'USER': 'owneruser', 'CLAUDE_LOCK_DIR': '/fake/locks', 'XDG_STATE_HOME': '/fake/owner-state',
+                   'SECRET': 'x'}
+    ok('run_as: outer wrapper sees caller HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME, and nothing else of his',
+       lj_mod.wrap_with_run_as(['a'], ['lock.sh', 'build'], host_env=fake_caller)
+       == (['lock.sh', 'build', 'a'], {k: v for k, v in fake_caller.items() if k != 'SECRET'}))
+    ok('run_as: without it nothing of the caller is there', lj_mod.wrap_with_run_as(['a'], [], host_env=fake_caller) == (['a'], {}))
 finally:
     for p in procs:
         p.terminate()

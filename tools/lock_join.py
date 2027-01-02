@@ -8,6 +8,14 @@ a job), verifies official-branch SHA reachability in a local bare clone, runs
 CPU-only tests via `shared-test.py` + `tools/ci/run-tests.py` at nice 20 under
 FreeBSD ZFS-ARC-aware RAM and disk/cache budgets, renews claims with randomized
 signed pings, and posts OpenSSH-signed sanitized results back to the board.
+
+All that a commit says to run, runs behind swarm_wall.py's wall: without network,
+home, key or another task's files. A machine without that wall takes no job.
+What is in the work directory, by who writes it:
+  official/   this program: the clone, the checkout, the files a configure downloads
+              (swarm_deps.py). A task reads it.
+  zone/       the tasks: builds and caches, of one branch at a time (swarm_wall.Zone)
+  parked/, logs/, zone.json    this program. A task does not see them.
 """
 import argparse
 import errno
@@ -18,26 +26,27 @@ import importlib.util
 import json
 import os
 import platform
+import pwd
 import random
 import re
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 SHARED_TEST_PY = os.path.join(HERE, 'shared-test.py')
 SWARM_PROTO_PY = os.path.join(HERE, 'swarm_proto.py')
+CODE = ('lock.py', 'lock_join.py', 'swarm_proto.py', 'swarm_wall.py', 'swarm_deps.py', 'shared-test.py')
 
 DEFAULT_DISK_CAP_GB = 60.0
 DEFAULT_DISK_FLOOR_GB = 5.0
@@ -52,6 +61,12 @@ DEFAULT_POLL_SEC = 15
 DEFAULT_TEST_TIMEOUT_SEC = 1800
 DEFAULT_TASK_TIMEOUT_SEC = 7200
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
+PING_LEAST_SEC, PING_MOST_SEC = 15, 120
+TASK_DISK_LEFT_GB = 1.0              # a task that leaves less free is stopped
+TASK_LOG_MOST = 1 << 30              # ... and one that prints more
+TASK_OUTPUT_MOST = 128 << 20         # what is read of ctest's list and of the results
+CONFIGURE_ROUNDS = 8                 # at most so often again, because files came that the last one had not
+MAIN_REF = 'refs/remotes/origin/main'
 LOOPBACK_HOSTS = frozenset(('127.0.0.1', 'localhost', '::1'))
 
 VENDOR_ICD_PATTERNS = {
@@ -72,7 +87,7 @@ CONFIG_KEYS = frozenset((
     'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
     'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
     'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
-    'run_as',
+    'run_as', 'wall_ro',
 ))
 
 INTERESTING_X86_ISA = (
@@ -88,6 +103,7 @@ GIT_SAFE_CONFIG = (
     '-c', 'filter.lfs.process=',
     '-c', 'filter.lfs.required=false',
     '-c', 'submodule.recurse=false',
+    '-c', 'core.symlinks=false',
 )
 
 
@@ -101,6 +117,8 @@ class DeferTask(Exception):
 
 _ST_MOD = None
 _SP_MOD = None
+_SW_MOD = None
+_SD_MOD = None
 
 
 def _load_mod(name, path):
@@ -125,6 +143,20 @@ def _load_proto():
     if _SP_MOD is None:
         _SP_MOD = _load_mod('swarm_proto_mod', SWARM_PROTO_PY)
     return _SP_MOD
+
+
+def _load_wall():
+    global _SW_MOD
+    if _SW_MOD is None:
+        _SW_MOD = _load_mod('swarm_wall', os.path.join(HERE, 'swarm_wall.py'))
+    return _SW_MOD
+
+
+def _load_deps():
+    global _SD_MOD
+    if _SD_MOD is None:
+        _SD_MOD = _load_mod('swarm_deps', os.path.join(HERE, 'swarm_deps.py'))
+    return _SD_MOD
 
 
 def _is_test_mode():
@@ -223,7 +255,7 @@ def check_readonly_path(path, label, check_parent=False, *, allow_owner_for_test
 def check_trust_and_code_readonly(allowed_signers, config_path=None):
     """Enforce read-only & non-worker-owned agent-tools, allowed_signers, config.json, and all ancestors to /."""
     check_readonly_path(HERE, 'agent-tools directory', check_parent=False)
-    for fname in ('lock.py', 'lock_join.py', 'swarm_proto.py', 'shared-test.py'):
+    for fname in CODE:
         fpath = os.path.join(HERE, fname)
         if os.path.exists(fpath):
             check_readonly_path(fpath, fname, check_parent=False)
@@ -726,15 +758,20 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     st = _load_shared_test()
     if not build_dir or not os.path.isdir(build_dir):
         return {}
-    bench_env = sp.clean_env(build_gpu_env_vars(allow_gpu, src_dir=src_dir))
-    ct = subprocess.run(
-        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=bench_env, timeout=60,
-    )
-    if ct.returncode != 0:
+    sw = _load_wall()
+    src_dir, build_dir = os.path.realpath(src_dir or build_dir), os.path.realpath(build_dir)
+    try:
+        wall = sw.wall_of([src_dir], [build_dir], [])
+        wall.prove()
+    except sw.NoWall as e:
+        _log('no speed tests, they run behind the wall too: %s' % e)
+        return {}
+    bench_env = task_env(build_gpu_env_vars(allow_gpu, src_dir=src_dir))
+    rc, out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], build_dir, bench_env, 60, TASK_OUTPUT_MOST)
+    if rc != 0:
         return {}
     try:
-        show_only = json.loads(ct.stdout)
+        show_only = json.loads(out)
     except ValueError:
         return {}
     props = st.props_of(show_only)
@@ -748,30 +785,14 @@ def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
     if not chosen:
         return {}
     rx = '^(%s)$' % '|'.join(re.escape(n) for n in chosen)
-    xml_path = None
+    rc, out = wall.output(
+        ['/bin/sh', '-c', 'mkdir /tmp/speed && ctest --test-dir "$0" -R "$1" -j 1 --timeout "$2" --output-junit /tmp/speed/a.xml >/dev/null; '
+         'exec "$3" -I -B "$4" junit /tmp/speed', build_dir, rx, str(int(timeout_sec)), sys.executable, sw.INSIDE + '/swarm_wall.py'],
+        build_dir, bench_env, timeout_sec * len(chosen) + 30, TASK_OUTPUT_MOST)
     try:
-        fd, xml_path = tempfile.mkstemp(prefix='xspe-probe-', suffix='.xml')
-        os.close(fd)
-        subprocess.run(
-            ['ctest', '--test-dir', build_dir, '-R', rx, '-j', '1',
-             '--timeout', str(int(timeout_sec)), '--output-junit', xml_path],
-            capture_output=True, env=bench_env, timeout=timeout_sec * len(chosen) + 30,
-            preexec_fn=_child_preexec,
-        )
-        timings = {}
-        if os.path.isfile(xml_path) and os.path.getsize(xml_path) > 0:
-            for name, status, secs, _out in st.parse_junit(open(xml_path, 'rb').read()):
-                if status == 'pass' and secs > 0:
-                    timings[name] = round(float(secs), 3)
-        return timings
-    except (OSError, ET.ParseError, subprocess.SubprocessError):
+        return {str(n): round(float(t), 3) for n, s, t, _o in json.loads(out) if s == 'pass' and t > 0} if rc == 0 else {}
+    except (ValueError, TypeError):
         return {}
-    finally:
-        if xml_path:
-            try:
-                os.unlink(xml_path)
-            except OSError:
-                pass
 
 
 def default_ram_thresholds(total_gb, swap_gb):
@@ -906,41 +927,30 @@ def record_peak_rss(state_dir, machine, has_kit, peak_rss_kb):
     atomic_write_json(path, hist, mode=0o600)
 
 
-def measure_pgid_rss_kb(pgid):
+def measure_task_rss_kb(pid):
+    """What PID and all that it started have in memory; on FreeBSD also this user's processes in the tasks' jail."""
     sp = _load_proto()
+    jails = sys.platform.startswith('freebsd')
     try:
-        r = subprocess.run(['ps', '-ax', '-o', 'pgid=,rss='], capture_output=True, text=True,
-                           env=sp.clean_env(), timeout=5)
-        if r.returncode != 0:
-            return 0
-        total = 0
-        for line in r.stdout.splitlines():
-            parts = line.split()
-            if len(parts) == 2:
-                try:
-                    if int(parts[0]) == pgid:
-                        total += int(parts[1])
-                except ValueError:
-                    pass
-        return total
-    except (OSError, subprocess.SubprocessError):
+        r = subprocess.run(['ps', '-ax', '-o', 'pid=,ppid=,uid=,rss=' + (',jid=' if jails else '')],
+                           capture_output=True, text=True, env=sp.clean_env(), timeout=5)
+        rows = [[int(x) for x in line.split()] for line in r.stdout.splitlines()]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return 0
+    kids = {}
+    for row in rows:
+        kids.setdefault(row[1], []).append(row[0])
+    tree, todo = set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p not in tree:
+            tree.add(p)
+            todo += kids.get(p, [])
+    return sum(row[3] for row in rows if row[0] in tree or (jails and row[4] and row[2] == os.getuid()))
 
 
 def dir_size_bytes(path):
-    total = 0
-    if not os.path.exists(path):
-        return 0
-    for root, _dirs, files in os.walk(path):
-        for fn in files:
-            p = os.path.join(root, fn)
-            try:
-                st = os.lstat(p)
-                if stat.S_ISREG(st.st_mode):
-                    total += st.st_size
-            except OSError:
-                pass
-    return total
+    return _load_wall().tree_bytes(path)
 
 
 def _entry_lru_ts(path):
@@ -966,7 +976,7 @@ def _evict_dir_lru(dir_path, cap_bytes):
         if cur <= cap_bytes:
             break
         try:
-            sz = os.lstat(p).st_size
+            sz = os.lstat(p).st_blocks * 512
             os.unlink(p)
             cur -= sz
             evicted.append(p)
@@ -987,9 +997,13 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
         ('xspe-ctil', float(cfg.get('ctil_cache_cap_gb', DEFAULT_CTIL_CACHE_CAP_GB))),
         ('ccache', float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB))),
     )
-    for sub, sub_gb in sub_caps:
-        if sub_gb > 0:
-            evicted += _evict_dir_lru(os.path.join(work_dir, 'caches', sub), int(sub_gb * gb))
+    # Tasks made what is in these: a link is no folder
+    sw = _load_wall()
+    tops = [t for t in (os.path.join(work_dir, 'zone'), os.path.join(work_dir, 'parked')) if os.path.isdir(t)]
+    for top in tops:
+        for sub, sub_gb in sub_caps:
+            if sub_gb > 0 and sw.is_folder(top, 'caches', sub):
+                evicted += _evict_dir_lru(os.path.join(top, 'caches', sub), int(sub_gb * gb))
 
     cap_bytes = int(float(cfg['disk_cap_gb']) * gb)
     floor_bytes = int(float(cfg['disk_floor_gb']) * gb)
@@ -1022,14 +1036,14 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
     # 2. Oldest cache files across all caches
     if _need():
         cfiles = []
-        for sub in ('xspe-ctil', 'xspe-search', 'ccache'):
-            cdir = os.path.join(work_dir, 'caches', sub)
-            if not os.path.isdir(cdir):
-                continue
-            for root, _dirs, files in os.walk(cdir):
-                for fn in files:
-                    p = os.path.join(root, fn)
-                    cfiles.append((_entry_lru_ts(p), p))
+        for top in tops:
+            for sub in ('xspe-ctil', 'xspe-search', 'ccache'):
+                if not sw.is_folder(top, 'caches', sub):
+                    continue
+                for root, _dirs, files in os.walk(os.path.join(top, 'caches', sub)):
+                    for fn in files:
+                        p = os.path.join(root, fn)
+                        cfiles.append((_entry_lru_ts(p), p))
         cfiles.sort(key=lambda x: x[0])
         for _ts, p in cfiles:
             if not _need():
@@ -1040,28 +1054,23 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
             except OSError:
                 pass
 
-    # 3. Oldest inactive build dirs
-    builds_dir = os.path.join(work_dir, 'builds')
-    if os.path.isdir(builds_dir) and _need():
-        active_real = os.path.realpath(active_build) if active_build else None
-        bdirs = []
-        for n in os.listdir(builds_dir):
-            p = os.path.join(builds_dir, n)
-            if active_real and os.path.realpath(p) == active_real:
-                continue
-            bdirs.append((_entry_lru_ts(p), p))
-        bdirs.sort(key=lambda x: x[0])
-        for _ts, p in bdirs:
-            if not _need():
-                break
-            try:
-                if os.path.isdir(p) and not os.path.islink(p):
-                    shutil.rmtree(p)
-                else:
-                    os.unlink(p)
-                evicted.append(p)
-            except OSError:
-                pass
+    # 3. Oldest inactive build dirs, and then downloads
+    bdirs = []
+    for top in tops:
+        if sw.is_folder(top, 'builds'):
+            bdirs += [os.path.join(top, 'builds', n) for n in os.listdir(os.path.join(top, 'builds'))]
+    for p in sorted(bdirs, key=_entry_lru_ts):
+        if not _need():
+            break
+        if p == active_build:
+            continue
+        try:
+            sw.remove(p)
+            evicted.append(p)
+        except OSError as e:
+            _log('disk: %s' % e)
+    if _need():
+        _load_deps().Deps(os.path.join(work_dir, 'official', 'downloads'), '', _log).prune(lambda: not _need())
 
     if dir_size_bytes(work_dir) > cap_bytes:
         raise DeferTask('disk cap exceeded after LRU eviction (used %.2f GB > %.2f GB)' % (
@@ -1089,15 +1098,18 @@ def _git(args, cwd=None, timeout=300, work_dir=None):
 
 def ensure_official_sha_and_checkout(work_dir, git_url, sha):
     """Fetch ONLY refs/heads/* from GIT_URL, verify SHA is reachable from an official branch via
-    merge-base --is-ancestor, and checkout detached worktree (no core.symlinks=false)."""
-    repo_git = os.path.join(work_dir, 'repo.git')
-    src_dir = os.path.join(work_dir, 'src')
-    os.makedirs(work_dir, mode=0o700, exist_ok=True)
+    merge-base --is-ancestor, and checkout detached worktree. A symlink of the commit becomes a plain
+    file with its target (core.symlinks=false): this program reads and deletes in the checkout, outside the wall."""
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+    src_dir = os.path.join(work_dir, 'official', 'src')
+    os.makedirs(os.path.dirname(repo_git), mode=0o700, exist_ok=True)
 
     if not os.path.isdir(repo_git):
         r = _git(['init', '--bare', repo_git], work_dir=work_dir)
         if r.returncode != 0:
             return None, None, 'git_init_failed'
+    # for the git that runs inside, too: to it, the plain file is what the commit has
+    _git(['--git-dir', repo_git, 'config', 'core.symlinks', 'false'], work_dir=work_dir)
 
     rf = _git(
         ['--git-dir', repo_git, 'fetch', '--prune', '--no-tags', '--',
@@ -1175,9 +1187,9 @@ def _child_preexec():
         pass
 
 
-def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event, extra_env=None):
+def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event, extra_env=None, pass_fds=()):
     """Run ARGV in its own session at nice 20 with 4 GB emergency RAM watchdog, peak RSS tracking,
-    and SIGTERM/SIGKILL cleanup."""
+    and SIGTERM/SIGKILL cleanup. It also ends when the disk or its output gets too full."""
     sp = _load_proto()
     ram_abort_gb = float(cfg['ram_abort_gb'])
     tick_sec = 0.2 if _is_test_mode() else 5.0
@@ -1191,7 +1203,7 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
         proc = subprocess.Popen(
             argv, cwd=cwd, stdout=logf, stderr=subprocess.STDOUT,
             stdin=subprocess.DEVNULL, env=sp.clean_env(extra_env),
-            preexec_fn=_child_preexec,
+            preexec_fn=_child_preexec, pass_fds=pass_fds,
         )
         pgid = proc.pid
         atomic_write_json(active_file, {'pid': proc.pid, 'pgid': pgid, 'started': int(time.time())})
@@ -1233,7 +1245,7 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
                     wstatus, rusage = ws, ru
                     break
 
-                rss_now = measure_pgid_rss_kb(pgid)
+                rss_now = measure_task_rss_kb(proc.pid)
                 if rss_now > peak_rss_kb:
                     peak_rss_kb = rss_now
 
@@ -1249,6 +1261,12 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
                 if ram['avail_gb'] < ram_abort_gb:
                     abort_reason = 'aborted_low_ram'
                     _log('emergency abort: available RAM %.2f GB < %.2f GB' % (ram['avail_gb'], ram_abort_gb))
+                    wstatus, rusage = _kill_group()
+                    break
+                free_gb = probe_disk_free_gb(log_path)
+                if free_gb < TASK_DISK_LEFT_GB or os.path.getsize(log_path) > TASK_LOG_MOST:
+                    abort_reason = 'aborted_disk'
+                    _log('abort: %.2f GB of disk free, and %d MB of output' % (free_gb, os.path.getsize(log_path) >> 20))
                     wstatus, rusage = _kill_group()
                     break
                 time.sleep(tick_sec)
@@ -1305,8 +1323,9 @@ def _sha256_files(paths):
 
 def _first_error_line(log_path):
     try:
-        with open(log_path, 'r', encoding='utf-8', errors='replace') as f:
-            lines = [l.strip() for l in f if l.strip()]
+        with open(log_path, 'rb') as f:
+            f.seek(max(0, os.path.getsize(log_path) - 65536))
+            lines = [l.strip() for l in f.read(65536).decode('utf-8', 'replace').splitlines() if l.strip()]
         for l in reversed(lines[-40:]):
             if any(w in l.lower() for w in ('error', 'fatal', 'failed', 'cmake error')):
                 return l
@@ -1363,6 +1382,20 @@ def board_post_signed(board_url, path, signed_text):
         return e.code, body
     except (urllib.error.URLError, OSError, ValueError) as e:
         return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
+
+
+def ping_range(answer):
+    """(least, most) seconds between pings, as the board's ANSWER to a claim says, within what it may say: neither a
+    flood nor silence until the lease is over"""
+    sp = _load_proto()
+    try:
+        got = [int(answer.get('ping_min_s', sp.PING_MIN_SEC)), int(answer.get('ping_max_s', sp.PING_MAX_SEC))]
+    except (ValueError, TypeError, OverflowError):
+        got = [sp.PING_MIN_SEC, sp.PING_MAX_SEC]
+    used = [min(max(s, PING_LEAST_SEC), PING_MOST_SEC) for s in got]
+    if used != got:
+        _log('the board asks for a ping each %d to %d s, it gets one each %d to %d' % (*got, *used))
+    return used[0], max(used)
 
 
 class LeasePinger:
@@ -1525,7 +1558,8 @@ def build_cmake_configure_args(src_dir, build_dir, caches_dir, machine, mode, la
     forcing -DXSPE_CTIL_GPU_BACKENDS=none whenever allow_gpu is empty OR the checked-out commit
     does not yet support XSPE_CTIL_GPU_DEVICES."""
     st = _load_shared_test()
-    cmake_argv = ['cmake', '-S', src_dir, '-B', build_dir]
+    # DEBUG: then CPMUtil says what it downloads, which swarm_deps.py reads
+    cmake_argv = ['cmake', '--log-level=DEBUG', '-S', src_dir, '-B', build_dir]
     cmake_argv += st.cmake_args_for(machine)
     cmake_argv += [
         '-DXSPE_MODE=' + mode,
@@ -1556,59 +1590,153 @@ def map_abort_status(abort_why):
         return 'timeout'
     if abort_why == 'aborted_low_ram':
         return 'aborted_low_ram'
+    # 'aborted_disk' too: the board has no word of its own for it
     return 'runner_failed'
 
 
-def sandbox_home_env(sandbox_home):
-    """Ensure an isolated empty sandbox HOME + XDG_* tree exists and return its env mapping."""
-    xdg_cache = os.path.join(sandbox_home, '.cache')
-    xdg_data = os.path.join(sandbox_home, '.local', 'share')
-    xdg_config = os.path.join(sandbox_home, '.config')
-    xdg_state = os.path.join(sandbox_home, '.local', 'state')
-    for d in (sandbox_home, xdg_cache, xdg_data, xdg_config, xdg_state):
-        os.makedirs(d, mode=0o700, exist_ok=True)
-    return {
-        'HOME': sandbox_home,
-        'XDG_CACHE_HOME': xdg_cache,
-        'XDG_DATA_HOME': xdg_data,
-        'XDG_CONFIG_HOME': xdg_config,
-        'XDG_STATE_HOME': xdg_state,
-    }
+TASK_HOME = '/tmp/home'               # inside, and new for each step
+TASK_DIRS = {
+    'HOME': TASK_HOME,
+    'XDG_CACHE_HOME': TASK_HOME + '/.cache',
+    'XDG_DATA_HOME': TASK_HOME + '/.local/share',
+    'XDG_CONFIG_HOME': TASK_HOME + '/.config',
+    'XDG_STATE_HOME': TASK_HOME + '/.local/state',
+}
 
 
-def wrap_with_run_as(cmd, run_as, sandbox_home, job_env, host_env=None):
-    """Wrap cmd with optional run_as prefix while isolating the inner job from caller HOME/XDG.
-    - Without run_as: returns (list(cmd), dict(job_env)) where job_env already points HOME/XDG_* at sandbox_home.
-    - With run_as: the outer wrapper (e.g. lock.sh) receives caller's HOME/USER/CLAUDE_LOCK_DIR/XDG_STATE_HOME,
-      while the inner job command is immediately re-sandboxed via `env -u ... HOME=<sandbox_home> XDG_*=...`
-      so cmake/ninja/ctest/ctil NEVER see the owner's real HOME or caches."""
+def task_env(extra):
+    """The environment inside the wall, whole: nothing of this program's comes in beside it."""
+    env = _load_proto().clean_env(TASK_DIRS)
+    env.update(TMPDIR='/tmp', GIT_OPTIONAL_LOCKS='0', PYTHONDONTWRITEBYTECODE='1')
+    env.update(extra)
+    return env
+
+
+def wrap_with_run_as(cmd, run_as, host_env=None):
+    """(argv, environment) to start CMD, which begins with the wall, behind the optional run_as prefix (e.g. lock.sh), which
+    stays outside and needs its caller's HOME. CMD's inside has its own environment either way."""
     if not run_as:
-        return list(cmd), dict(job_env)
+        return list(cmd), {}
     src_env = os.environ if host_env is None else host_env
-    wrapper_env = dict(job_env)
-    for rk in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER'):
-        if rk in src_env:
-            wrapper_env[rk] = src_env[rk]
-    sb = sandbox_home_env(sandbox_home)
-    env_bin = shutil.which('env') or '/usr/bin/env'
-    inner_reset = [env_bin, '-u', 'CLAUDE_LOCK_DIR', '-u', 'USER']
-    for k in sorted(sb):
-        inner_reset.append('%s=%s' % (k, sb[k]))
-    return list(run_as) + inner_reset + list(cmd), wrapper_env
+    return list(run_as) + list(cmd), {k: src_env[k] for k in ('HOME', 'CLAUDE_LOCK_DIR', 'XDG_STATE_HOME', 'USER') if k in src_env}
+
+
+def render_nodes(allow_gpu):
+    """The device files of the allowed cards. On FreeBSD swarm-join.sh gave this user the one that it let through."""
+    allowed = parse_allow_gpu_list(allow_gpu)
+    nodes = []
+    for node in sorted(glob.glob('/dev/dri/renderD*')) if allowed else ():
+        if sys.platform.startswith('freebsd'):
+            if os.stat(node).st_uid == os.getuid():
+                nodes.append(node)
+            continue
+        try:
+            dev = '/sys/class/drm/%s/device/' % os.path.basename(node)
+            ids = ':'.join(open(dev + f).read().strip()[2:].lower() for f in ('vendor', 'device'))
+        except OSError:
+            continue
+        if ids in allowed:
+            nodes.append(node)
+    return nodes
+
+
+def wall_for(cfg):
+    """The wall for this worker's tasks, looked at from inside. Raises swarm_wall.NoWall: then no task may run."""
+    work, home = cfg['work_dir'], pwd.getpwuid(os.getuid()).pw_dir
+    ro, write = [os.path.join(work, 'official')] + cfg['wall_ro'], [os.path.join(work, 'zone')]
+    for d in (ro[0], write[0]):
+        os.makedirs(d, mode=0o700, exist_ok=True)
+    sw = _load_wall()
+    hide = [cfg['key'], cfg['state_dir'], os.path.join(work, 'logs'), os.path.join(work, 'parked')]
+    for n in sorted(os.listdir(home)) if home != '/' and os.path.isdir(home) else ():
+        p = os.path.join(home, n)
+        if not any(sw.is_under(m, p) for m in ro + write):
+            hide.append(p)
+    wall = sw.wall_of(ro, write, hide, render_nodes(cfg['allow_gpu']))
+    wall.prove()
+    return wall
+
+
+def drop_old_layout(work_dir):
+    """Up to 2027-01 tasks wrote in all of the work directory, the clone too: nothing of then is used or kept."""
+    for n in ('repo.git', 'src', 'builds', 'caches', 'sandbox-home'):
+        p = os.path.join(work_dir, n)
+        if os.path.lexists(p):
+            _log('deleting %s: tasks of before the wall could write there' % p)
+            _load_wall().remove(p)
 
 
 def job_build_dir(work_dir, job):
-    return os.path.join(work_dir, 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+    return os.path.join(work_dir, 'zone', 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+
+
+def enter_zone(work_dir, sha, cfg):
+    """Make the folder that tasks write in ready for SHA: main's, or its branch's alone (swarm_wall.Zone)."""
+    sw = _load_wall()
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+
+    def is_ancestor(a, b):
+        return _git(['--git-dir', repo_git, 'merge-base', '--is-ancestor', a, b], work_dir=work_dir).returncode == 0
+
+    def room():
+        free = probe_disk_free_gb(work_dir) - float(cfg['disk_floor_gb'])
+        return int(min(free, float(cfg['disk_cap_gb']) - dir_size_bytes(work_dir) / 1024.0 ** 3) * 1024 ** 3)
+
+    try:
+        sw.Zone(work_dir).enter(sha, is_ancestor(sha, MAIN_REF), is_ancestor, room, _log)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise DeferTask('the folder for the task: %s' % e)
+
+
+def deps_for(work_dir, state_dir, src_dir, sha, stop_event):
+    """The files that the commit's configure downloads (swarm_deps.py), with the checkout's cpmfile.json pointing at them.
+    None when the commit pins none."""
+    sd = _load_deps()
+    repo_git = os.path.join(work_dir, 'official', 'repo.git')
+    r = _git(['--git-dir', repo_git, 'show', sha + ':cpmfile.json'], work_dir=work_dir)
+    if r.returncode != 0:
+        return None
+    deps = sd.Deps(os.path.join(work_dir, 'official', 'downloads'), os.path.join(state_dir, 'deps-used.json'), _log,
+                   stop=lambda: stop_event[0])
+    text = deps.take_pins(r.stdout)
+    path = os.path.join(src_dir, 'cpmfile.json')
+    with open(path, encoding='utf-8') as f:
+        same = f.read() == text
+    if not same:
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(text)
+    # to git the checkout is the commit still: xspe asks it what of its own work a tree has
+    _git(['update-index', '--assume-unchanged', 'cpmfile.json'], cwd=src_dir, work_dir=work_dir)
+    deps.fetch_known()
+    return deps
+
+
+def read_results(wall, junit_dir, env):
+    """{test: (status, seconds, output)} from run-tests.py's JUnit files, which a program inside reads"""
+    st, sw = _load_shared_test(), _load_wall()
+    rc, out = wall.output([sys.executable, '-I', '-B', sw.INSIDE + '/swarm_wall.py', 'junit', junit_dir], '/', env, 300, TASK_OUTPUT_MOST)
+    got = {}
+    try:
+        for name, status, secs, text in json.loads(out) if rc == 0 else ():
+            if name in got:
+                status = st.worst(status, got[name][0])
+            got[str(name)] = (str(status), float(secs), str(text))
+    except (ValueError, TypeError):
+        return {}
+    return got
 
 
 def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbidden,
-                dry_run=False, stop_event=None):
-    """Execute one locally-verified JOB using shared-test.py helpers.
+                dry_run=False, stop_event=None, wall=None):
+    """Execute one locally-verified JOB using shared-test.py helpers. All that the commit brings runs behind WALL.
     Returns (result_dict, tests_map, fail_lines, refusal_reason_or_empty)."""
     if stop_event is None:
         stop_event = [False]
     sp = _load_proto()
     st = _load_shared_test()
+    sw = _load_wall()
+    if wall is None and not dry_run:
+        raise sw.NoWall('no wall was given')
     t0 = time.monotonic()
 
     ram = probe_ram()
@@ -1629,25 +1757,18 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if job['machine'] not in valid_machines:
         return None, {}, {}, [], 'unknown_machine_in_commit'
 
-    caches_dir = os.path.join(work_dir, 'caches')
-    for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache'):
-        os.makedirs(os.path.join(caches_dir, sub), mode=0o700, exist_ok=True)
-    os.makedirs(build_dir, mode=0o700, exist_ok=True)
-
-    sandbox_home = os.path.join(work_dir, 'sandbox-home')
-    shutil.rmtree(sandbox_home, ignore_errors=True)
-    job_env = sandbox_home_env(sandbox_home)
-    job_env.update({
+    caches_dir = os.path.join(work_dir, 'zone', 'caches')
+    task_dirs = [build_dir] + [os.path.join(caches_dir, sub) for sub in ('xspe-search', 'xspe-ctil', 'xspe-deps', 'cpm', 'ccache')]
+    job_env = task_env({
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
+        **build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir),
     })
-    job_env.update(build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir))
+    task_dirs += [TASK_DIRS[k] for k in TASK_DIRS]
 
     raw_cmake_argv = build_cmake_configure_args(
         src_dir, build_dir, caches_dir, job['machine'], job['mode'], pre_lanes, cfg,
     )
-    cmake_argv, cmake_env = wrap_with_run_as(raw_cmake_argv, cfg.get('run_as'), sandbox_home, job_env)
-
     deadline = t0 + float(cfg['task_timeout_sec'])
     logs_dir = os.path.join(work_dir, 'logs')
     os.makedirs(logs_dir, mode=0o700, exist_ok=True)
@@ -1665,10 +1786,36 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
         }, {}, {}, [], ''
 
-    rc, cfg_rss, abort_why = run_monitored_cmd(
-        cmake_argv, src_dir, cfg_log, state_dir, cfg, deadline, stop_event, extra_env=cmake_env,
-    )
-    peak_rss_kb = cfg_rss
+    def run_step(argv, log_path):
+        """One step of the task, inside: (exit code, peak KB, why it was stopped or '')"""
+        cmd, outer_env = wrap_with_run_as(wall.command(argv, src_dir, job_env, make=task_dirs), cfg.get('run_as'))
+        rc, rss, why = run_monitored_cmd(cmd, '/', log_path, state_dir, cfg, deadline, stop_event,
+                                         extra_env=outer_env, pass_fds=wall.fds)
+        if rc == sw.WALL_GONE and not why:
+            wall.prove()            # raises when it is gone indeed, and the task did not just end with that number
+        return rc, rss, why
+
+    enter_zone(work_dir, job['sha'], cfg)
+    try:
+        deps = deps_for(work_dir, state_dir, src_dir, job['sha'], stop_event)
+    except (ValueError, RecursionError) as e:
+        _log('job #%d: its cpmfile.json: %s' % (job_id, e))
+        return None, {}, {}, [], 'bad_cpmfile_in_commit'
+    if deps:
+        raw_cmake_argv.append('-DXSPE_PLAN_SET_URL=' + deps.plan_url())
+    peak_rss_kb = 0
+    for n in range(CONFIGURE_ROUNDS):
+        if os.path.exists(cfg_log):
+            os.unlink(cfg_log)
+        if deps:
+            with _load_deps().Watch(deps, cfg_log) as watch:
+                rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
+        else:
+            rc, rss, abort_why = run_step(raw_cmake_argv, cfg_log)
+        peak_rss_kb = max(peak_rss_kb, rss)
+        if abort_why or not deps or not watch.came:
+            break
+        _log('%d file(s) came while it configured: once more' % watch.came)
     if abort_why:
         mapped = map_abort_status(abort_why)
         if mapped is None:
@@ -1679,15 +1826,12 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['configure: ' + (err or 'exit %d' % rc)], '')
 
-    ct = subprocess.run(
-        ['ctest', '--test-dir', build_dir, '--show-only=json-v1'],
-        capture_output=True, text=True, env=sp.clean_env(job_env), timeout=120,
-    )
-    if ct.returncode != 0:
+    ct_rc, ct_out = wall.output(['ctest', '--test-dir', build_dir, '--show-only=json-v1'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
+    if ct_rc != 0:
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: failed to list tests'], '')
     try:
-        show_only = json.loads(ct.stdout)
+        show_only = json.loads(ct_out)
     except ValueError:
         return (_mk_result(job, lease_id, job_id, profile, 'configure_failed', {}, t0, peak_rss_kb, (cfg_log,)),
                 {}, {}, ['ctest: invalid JSON'], '')
@@ -1712,13 +1856,10 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     units = st.group_units(props, matched, gate=('xspe_ctest_scope',)) if matched else []
 
     kits = set()
-    if units and os.path.isfile(os.path.join(build_dir, 'build.ninja')):
-        nq = subprocess.run(
-            ['ninja', '-C', build_dir, '-f', os.path.join(build_dir, 'build.ninja'), '-t', 'query', 'kit'],
-            capture_output=True, text=True, env=sp.clean_env(job_env), timeout=60,
-        )
-        if nq.returncode == 0:
-            kits = st.kit_tests(show_only.get('tests', []), nq.stdout)
+    if units:
+        nq_rc, nq_out = wall.output(['ninja', '-C', build_dir, '-t', 'query', 'kit'], src_dir, job_env, 300, TASK_OUTPUT_MOST)
+        if nq_rc == 0:
+            kits = st.kit_tests(show_only.get('tests', []), nq_out.decode('utf-8', 'replace'))
 
     kit_mem_cfg = float((cfg.get('kit_mem_gb') or {}).get(job['machine'], cfg['kit_default_gb']))
     for u in units:
@@ -1780,18 +1921,14 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         return None, {}, {}, [], 'missing_run_tests_py'
 
     junit_dir = os.path.join(build_dir, 'Testing', 'run-tests')
-    shutil.rmtree(junit_dir, ignore_errors=True)
     raw_rt_argv = [
+        '/bin/sh', '-c', 'rm -rf "$0"; exec "$@"', junit_dir,
         sys.executable, run_tests_py,
         '--build', build_dir,
         '--timeout', str(int(cfg['timeout_sec'])),
         '-j', str(lanes),
     ] + allowed_names
-    rt_argv, rt_env = wrap_with_run_as(raw_rt_argv, cfg.get('run_as'), sandbox_home, job_env)
-
-    rc, run_rss, abort_why = run_monitored_cmd(
-        rt_argv, src_dir, run_log, state_dir, cfg, deadline, stop_event, extra_env=rt_env,
-    )
+    rc, run_rss, abort_why = run_step(raw_rt_argv, run_log)
     peak_rss_kb = max(peak_rss_kb, run_rss)
     record_peak_rss(state_dir, job['machine'], has_kit, peak_rss_kb)
 
@@ -1801,15 +1938,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             return None, {}, {}, [], '__stopped_now__'
         return _mk_result(job, lease_id, job_id, profile, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [], ''
 
-    got = {}
-    for jf in sorted(glob.glob(os.path.join(junit_dir, '*.xml'))):
-        try:
-            for name, status, secs, out in st.parse_junit(open(jf, 'rb').read()):
-                if name in got:
-                    status = st.worst(status, got[name][0])
-                got[name] = (status, secs, out)
-        except (OSError, ET.ParseError):
-            pass
+    got = read_results(wall, junit_dir, job_env)
 
     if not got:
         # 0 tests actually ran -> NEVER report pass even if rc == 0!
@@ -2161,6 +2290,7 @@ def load_config(args):
         'quiet_utc': 'none',
         'cmake_args': [],
         'run_as': [],
+        'wall_ro': [],
     }
 
     has_config = os.path.exists(config_path)
@@ -2220,6 +2350,9 @@ def load_config(args):
     if not isinstance(cfg['run_as'], list) or any(
             not isinstance(x, str) or not x or '\x00' in x for x in cfg['run_as']):
         raise Refused('config.json run_as must be a list of non-empty strings')
+    if not isinstance(cfg['wall_ro'], list) or any(
+            not isinstance(x, str) or not os.path.isabs(x) or os.path.realpath(x) != x for x in cfg['wall_ro']):
+        raise Refused('config.json wall_ro must be a list of full paths without links: folders that tasks may read beside the system\'s')
 
     if cfg['ram_reserve_gb'] is None or cfg['ram_abort_gb'] is None:
         ram0 = probe_ram()
@@ -2294,6 +2427,13 @@ def run_worker(args):
     os.makedirs(work_dir, mode=0o700, exist_ok=True)
 
     lock_fd = acquire_worker_lock(state_dir)
+    wall = None
+    if not args.dry_run:
+        drop_old_layout(work_dir)
+        try:
+            wall = wall_for(cfg)
+        except _load_wall().NoWall as e:
+            raise Refused('no task runs on this machine without the wall around it. %s' % e)
     pid_path = os.path.join(state_dir, 'worker.pid')
     stop_path = os.path.join(state_dir, 'stop')
     stop_event = [False]
@@ -2388,7 +2528,6 @@ def run_worker(args):
                         continue
                     try:
                         job_id = int(item.get('job_id', 0))
-                        prio_until = int(item.get('owner_priority_until', 0))
                         est_weight = float(item.get('est_weight_s', 30.0))
                     except (ValueError, TypeError):
                         _log('skipping job with malformed numeric field from board: %r' % (item.get('job_id'),))
@@ -2418,11 +2557,6 @@ def run_worker(args):
                         continue
                     ok_req, req_why = worker_satisfies_requires(job['requires'], profile, allow_gpu=cfg['allow_gpu'])
                     if not ok_req:
-                        continue
-
-                    # Respect 60 s requester-owner priority window client-side too
-                    req_owner = str(item.get('requester_owner') or '')
-                    if prio_until > now and cfg['owner'] and req_owner and cfg['owner'] != req_owner:
                         continue
 
                     ram = probe_ram()
@@ -2473,14 +2607,8 @@ def run_worker(args):
                         continue
 
                     lease_id = cresp['lease_id']
-                    try:
-                        ping_min_s = int(cresp.get('ping_min_s', sp.PING_MIN_SEC))
-                        ping_max_s = int(cresp.get('ping_max_s', sp.PING_MAX_SEC))
-                    except (ValueError, TypeError):
-                        ping_min_s, ping_max_s = sp.PING_MIN_SEC, sp.PING_MAX_SEC
-                    if _is_test_mode():
-                        ping_min_s = min(ping_min_s, 1)
-                        ping_max_s = min(ping_max_s, 2)
+                    claimed_at = time.monotonic()
+                    ping_min_s, ping_max_s = (1, 2) if _is_test_mode() else ping_range(cresp)
 
                     pinger = LeasePinger(
                         cfg['board_url'], cfg['key'], work_dir, lease_id, job_id, ping_min_s, ping_max_s,
@@ -2491,8 +2619,12 @@ def run_worker(args):
                     try:
                         res_dict, tests_map, notrun_reasons, fail_lines, refusal = execute_job(
                             job, lease_id, job_id, cfg, profile, state_dir, work_dir,
-                            forbidden, dry_run=False, stop_event=stop_event,
+                            forbidden, dry_run=False, stop_event=stop_event, wall=wall,
                         )
+                    except _load_wall().NoWall as e:
+                        _log('the wall is gone, so this worker ends: %s' % e)
+                        wall = None
+                        res_dict, tests_map, notrun_reasons, fail_lines, refusal = None, {}, {}, [], 'no_wall'
                     except DeferTask as de:
                         _log('deferred job #%d after claim (not marking seen so it can retry): %s' % (job_id, de))
                         deferred_after_claim = True
@@ -2503,6 +2635,11 @@ def run_worker(args):
                             'log_sha256': '0' * 64, 'cpu': profile['cpu'], 'isa': profile['isa'],
                         }
                         tests_map, notrun_reasons, fail_lines, refusal = {}, {}, [str(de)], ''
+                    except Exception as e:
+                        # a list of tests or a result that is no such thing must not end the worker, nor come back at the next poll
+                        _log('job #%d: %s' % (job_id, traceback.format_exc()))
+                        res_dict = _mk_result(job, lease_id, job_id, profile, 'runner_failed', {}, claimed_at, 0, ())
+                        tests_map, notrun_reasons, fail_lines, refusal = {}, {}, ['worker: ' + type(e).__name__], ''
                     finally:
                         pinger.stop()
 
@@ -2522,20 +2659,33 @@ def run_worker(args):
 
                     # Persist signed result BEFORE POSTing so network/5xx failures retry cleanly!
                     mark_seen = not deferred_after_claim
+                    signed = None
                     try:
-                        res_txt, _rmid = sp.build_signed_result(
+                        signed = sp.build_signed_result(
                             res_dict, tests_map, fail_lines, cfg['key'],
                             notrun_reasons=notrun_reasons, forbidden=forbidden,
                         )
+                    except sp.ProtoError as le:
+                        # Without any result the board would give the same job out again, here too, for ever
+                        _log('job #%d: its result is not sent (%s), only that it failed' % (job_id, le.detail))
+                        res_dict = dict(res_dict, status='runner_failed', total=0, passed=0, failed=0, skipped=0, notrun=0, truncated_count=0)
+                        mark_seen = True
+                        try:
+                            signed = sp.build_signed_result(res_dict, {}, ['result_withheld'], cfg['key'], forbidden=forbidden)
+                        except sp.ProtoError as le2:
+                            _log('job #%d: nor that (%s)' % (job_id, le2.detail))
+                            seen_msgs[msg_id] = {'exp': int(job['exp']), 'status': 'withheld'}
+                            atomic_write_json(seen_path, seen_msgs)
+                    if signed:
                         pend_path = os.path.join(_pending_results_dir(state_dir), '%d-%s.json' % (job_id, msg_id[:12]))
                         atomic_write_json(pend_path, {
                             'job_id': job_id, 'msg_id': msg_id, 'exp': job['exp'],
                             'status': res_dict['status'], 'mark_seen': mark_seen,
-                            'signed': res_txt,
+                            'signed': signed[0],
                         })
                         flush_pending_results(state_dir, cfg['board_url'], seen_msgs, seen_path)
-                    except sp.LeakDetected as le:
-                        _log('ABORTED result POST (leak guard): %s' % le.detail)
+                    if wall is None:
+                        return 2
 
                     did_task = True
                     break
@@ -2629,7 +2779,7 @@ def build_parser():
     ap.add_argument('--tests-kind', choices=('regex', 'names'), default='regex')
     ap.add_argument('--requires', default='none', help='Comma-separated capability tags or none')
     ap.add_argument('--worker', default='any', help='Target worker ID or any')
-    ap.add_argument('--ttl-sec', type=int, default=86400, help='Job expiry TTL in seconds (max 259200)')
+    ap.add_argument('--ttl-sec', type=int, default=14400, help='Job expiry TTL in seconds (default 14400, max 259200)')
     ap.add_argument('job_cmd', nargs=argparse.REMAINDER, help='With --sign-job: -- run SHA MACHINE MODE TESTS')
     return ap
 
