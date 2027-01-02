@@ -19,7 +19,7 @@
     "bsdbox": {
       "ssh": "bsdbox",
       "repo": "/srv/xspe-work/xspe", "src": "/srv/xspe-work/st-src", "build": "{src}/build-{machine}",
-      "cap": 8, "nice": 5, "speed": 0.9,
+      "cap": 8, "nice": 5, "speed": 0.9, "asked": true,
       "configure": ["-DCMAKE_BUILD_TYPE=RelWithDebInfo", "-DCMAKE_C_COMPILER=/usr/bin/cc", "-DXSPE_CTIL_WORKERS=4",
                     "-DXSPE_CTIL_CACHE=/srv/xspe-work/cache/ctil", "-DXSPE_SEARCH_CACHE=/srv/xspe-work/cache/search",
                     "-DXSPE_DEPS_CACHE=/srv/xspe-work/cache/deps", "-DCPM_SOURCE_CACHE=/srv/xspe-work/cache/cpm"]

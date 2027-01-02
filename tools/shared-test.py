@@ -80,7 +80,8 @@ caller's tree (DIR, else the git tree of the current folder, which must be at SH
 its tree is already at SHA, and prints the units, weights and the expected assignment; it runs no test.
 
 The hosts file: --hosts-file, else SHARED_TEST_HOSTS, else $XDG_CONFIG_HOME/shared-test/hosts.json
-(tools/shared-test.hosts.example.json shows its keys). Each run writes ARCHIVE/<date>/<time>-<sha>/: plan.txt,
+(tools/shared-test.hosts.example.json shows its keys). A host with "asked": true there takes part only where --hosts
+names it; a run without --hosts says in its first line which it left out. Each run writes ARCHIVE/<date>/<time>-<sha>/: plan.txt,
 report.txt, report.tsv (test, status, host, seconds, batch), junit/<host>/b<N>/*.xml and logs/. got/<host>/ has
 what each test on a phone or on GitHub said that is not its golden (NAME.out.got, NAME.github). SIGTERM (timeout,
 kill) stops a run as Ctrl-C does, its children too.
@@ -1963,6 +1964,9 @@ def load_hosts(path):
         raise Refused('%s is no JSON: %s' % (path, e))
     if not isinstance(cfg.get('hosts'), dict) or not cfg['hosts']:
         raise Refused('%s has no "hosts" object' % path)
+    for x, h in cfg['hosts'].items():
+        if not isinstance(h.get('asked', False), bool):
+            raise Refused('%s: "asked" of %s is %r, not true or false' % (path, x, h['asked']))
     if not cfg.get('archive'):
         raise Refused('%s has no "archive" folder' % path)
     n = cfg.setdefault('slots', 3)
@@ -2200,7 +2204,7 @@ def main(argv):
     ap.add_argument('--tests-from-file', dest='file', help='a file of test names, one a line')
     ap.add_argument('-R', dest='regex', help="the tests whose name matches (ctest's -R)")
     ap.add_argument('--range', help='the tests a commit range reaches (affected-tests.py); it ends at SHA')
-    ap.add_argument('--hosts', help='the hosts to use, by name, comma separated (default: every one in the file)')
+    ap.add_argument('--hosts', help='the hosts to use, by name, comma separated (default: every one in the file but those with "asked": true)')
     ap.add_argument('--hosts-file', default=default_hosts_file())
     ap.add_argument('--machine', default='ps3', help="the trees' XSPE_MACHINE (default ps3)")
     ap.add_argument('--timeout', type=int, default=1800, help="each test's limit in seconds (run-tests.py's)")
@@ -2235,7 +2239,13 @@ def main(argv):
                 raise Refused('--hosts names %s, which %s has not (it has %s)' % (
                     ', '.join(unknown), a.hosts_file, ', '.join(allh)))
         else:
-            want = list(allh)
+            asked = [x for x in allh if allh[x].get('asked')]
+            want = [x for x in allh if x not in asked]
+            if asked:
+                say('left out: %s, which %s has as "asked": only a run that names it in --hosts goes there' % (
+                    ', '.join(asked), a.hosts_file))
+            if not want:
+                raise Refused('%s has every host as "asked": name one in --hosts' % a.hosts_file)
             for x in [x for x in want if allh[x].get('adb')]:  # a phone comes and goes: one named in --hosts must be there
                 why = phone_missing(allh[x]['adb'])
                 if why:

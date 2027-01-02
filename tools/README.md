@@ -218,7 +218,7 @@ Each tool's entry: its arguments, what it refuses, and its gate test. `--help` o
   `--machine`; with `{src}`, as in `{src}/build-{machine}`, it lies in the slot's checkout, where ccache gives it what another
   slot's tree compiled; xspe's `.gitignore` has `build-*/`, and another name there would be cleared away), `build_kept` (where
   build trees lay before: one that a slot has there stays in use), `configure` (cmake `-D` arguments: compiler, `XSPE_CTIL_WORKERS`, the shared caches), `cap`,
-  `speed`, `nice`, `pin`, `gpu`, `mem_gb` and `lock`; `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
+  `speed`, `nice`, `pin`, `gpu`, `mem_gb`, `lock` and `asked` (`true`: only a run that names the host in `--hosts` goes there, and one without `--hosts` says in its first line that it left it out); `kit_mem_gb` says for a `--machine` what one compile of its kit takes,
   and neither a test whose command names the kit nor `build --target kit` goes to a machine with less than twice that; `tools/shared-test.hosts.example.json` shows them. Exit 0 all passed or
   skipped, 1 one did not, 2 refused, 3 all passed but a host failed, 4 not one of the selected tests ran anywhere. The report's
   second line and the last line printed say what the run proves: `GREEN`, `RED`, `NOT PROVED` (tests did not run: how many) or `NOTHING RAN`; the report's
