@@ -524,6 +524,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_keys_approved_principal
 CREATE INDEX IF NOT EXISTS idx_leases_job_state ON leases(job_id, state);
 CREATE INDEX IF NOT EXISTS idx_leases_active_exp ON leases(state, expires_at);
 CREATE INDEX IF NOT EXISTS idx_results_job ON results(job_id);
+CREATE INDEX IF NOT EXISTS idx_jobs_sha ON jobs(sha);
 CREATE INDEX IF NOT EXISTS idx_results_worker ON results(worker_fp, received_at);
 CREATE INDEX IF NOT EXISTS idx_timings_worker_test_rec
     ON test_timings(worker_fp, test_name, recorded_at DESC, id DESC);
@@ -1939,13 +1940,14 @@ class SwarmBoard:
 
     # ---- Endpoint 10: GET /api/v1/status (privacy-minimized public view) ----
 
-    def _query_jobs_and_disputes_locked(self, *, local_operator=False):
+    def _query_jobs_and_disputes_locked(self, *, local_operator=False, sha=''):
+        """The newest jobs; with SHA those of that commit, each with what its asker and its machines signed"""
         jrows = self.conn.execute(
-            """SELECT job_id, created_at, exp, requester_principal, requester_owner,
+            """SELECT raw_signed, job_id, created_at, exp, requester_principal, requester_owner,
                       sha, machine, mode, tests_kind, tests_raw, requires_json,
                       target_worker, slots_needed, is_audit, is_canary, returns,
                       state, trust_state, comparison_json
-               FROM jobs ORDER BY job_id DESC LIMIT 200""",
+               FROM jobs WHERE ? IN ('', sha) ORDER BY job_id DESC LIMIT ?""", (sha, 50 if sha else 200),
         ).fetchall()
 
         results_by_job = {}
@@ -1954,8 +1956,9 @@ class SwarmBoard:
                 """SELECT result_id, job_id, worker_principal, worker_owner, received_at,
                           status, total, passed, failed, skipped, notrun, truncated_count,
                           elapsed_s, peak_rss_mb, log_sha256, cpu, isa_json,
-                          tests_json, fails_json, trust_state
-                   FROM results ORDER BY result_id ASC""",
+                          tests_json, fails_json, trust_state, raw_signed
+                   FROM results WHERE job_id IN (%s) ORDER BY result_id ASC""" % ','.join('?' * len(jrows)),
+                [jr['job_id'] for jr in jrows],
             ).fetchall()
             for rr in rrows:
                 res_obj = {
@@ -1975,6 +1978,8 @@ class SwarmBoard:
                     'fails': json.loads(rr['fails_json'] or '[]'),
                     'trust_state': rr['trust_state'],
                 }
+                if sha:
+                    res_obj['signed'] = rr['raw_signed']
                 if local_operator:
                     res_obj.update(peak_rss_mb=int(rr['peak_rss_mb']), worker_owner=rr['worker_owner'], cpu=rr['cpu'],
                                    isa=json.loads(rr['isa_json'] or '[]'))
@@ -2010,6 +2015,8 @@ class SwarmBoard:
                 'comparison': {} if hide_results else comp,
                 'results': jresults,
             }
+            if sha:
+                jobj['signed'] = jr['raw_signed']
             if not hide_results:
                 jobj['returns'] = int(jr['returns'])
             if local_operator:
@@ -2041,11 +2048,16 @@ class SwarmBoard:
                 })
         return jobs_out, disputes_out
 
-    def handle_get_status(self):
+    def handle_get_status(self, sha=''):
         """Public status endpoint: per-worker exposes ONLY name, state and speed, of the machines that the operator approved
         (not of who only asks, waits, or was revoked). Strips owners, processors and what they can do, quiet_utc, load, RAM,
         disk, schedule, and host telemetry, gives no time finer than the hour, and does not say who is at work: two machines
-        busy and one task open tells both that they check each other."""
+        busy and one task open tells both that they check each other.
+
+        With SHA: the tasks of that commit alone, with the signed texts (and so with the second in which each was signed), for
+        `lock.py join --check-results`: who decides something by a result reads what the machines signed, not this board's word."""
+        if sha and not self.sp.SHA_RE.match(sha):
+            raise BoardError(400, 'invalid_sha', 'sha must be 40 lowercase hex characters')
         now = self.now()
         with self._lock:
             self._begin_immediate()
@@ -2069,7 +2081,7 @@ class SwarmBoard:
                 }
                 for r in krows
             ]
-            jobs_out, disputes_out = self._query_jobs_and_disputes_locked(local_operator=False)
+            jobs_out, disputes_out = self._query_jobs_and_disputes_locked(sha=sha)
 
         return 200, {
             'now': now,
@@ -2347,7 +2359,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
             elif path == '/api/v1/weights':
                 code, resp = board.handle_get_weights()
             elif path == '/api/v1/status':
-                code, resp = board.handle_get_status()
+                code, resp = board.handle_get_status((qs.get('sha') or [''])[0])
             elif path == '/api/v1/revoked':
                 code, resp = board.handle_get_revoked()
             else:

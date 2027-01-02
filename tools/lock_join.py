@@ -1334,20 +1334,20 @@ def _first_error_line(log_path):
 
 # ---------------------------------------------------------------- Board HTTP client & randomized lease pinger
 
-def _read_bounded_response(resp):
-    raw = resp.read(MAX_HTTP_RESPONSE_BYTES + 1)
-    if len(raw) > MAX_HTTP_RESPONSE_BYTES:
+def _read_bounded_response(resp, most=MAX_HTTP_RESPONSE_BYTES):
+    raw = resp.read(most + 1)
+    if len(raw) > most:
         raise ValueError('response_too_large')
     return json.loads(raw.decode('utf-8'))
 
 
-def board_get_json(board_url, path):
+def board_get_json(board_url, path, most=MAX_HTTP_RESPONSE_BYTES):
     validate_board_url(board_url)
     url = board_url.rstrip('/') + path
     req = urllib.request.Request(url, headers={'User-Agent': 'xspe-lock-join/1'}, method='GET')
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
-            return resp.status, _read_bounded_response(resp)
+            return resp.status, _read_bounded_response(resp, most)
     except urllib.error.HTTPError as e:
         try:
             raw = e.read(MAX_HTTP_RESPONSE_BYTES)
@@ -2237,6 +2237,9 @@ def cmd_sign_admin(args):
         if args.action == 'revoke' or (good and args.action == 'approve'):
             lcode, said['list'] = change_revoked(args.board, args.key, fp, args.action == 'revoke')
             good = lcode == 200 and (good or resp.get('error') == 'unknown_key')
+        if args.workers and good and args.action == 'approve' and 'run' in args.roles.split(','):
+            note_worker(args.workers, args.principal, args.owner, pub)
+            said['noted_in'] = args.workers
         print(json.dumps(said, indent=2, sort_keys=True))
         return 0 if good else 1
     sys.stdout.write(armored)
@@ -2317,6 +2320,104 @@ def cmd_status(args):
             d.get('job_id', '?'), d.get('state', '?'), len(d.get('results') or ()),
         ))
     return 0
+
+
+# ---------------------------------------------------------------- What a result is worth
+
+def read_workers(path):
+    """{fingerprint: (name, owner, key)} of PATH: a line NAME OWNER ssh-ed25519 KEY for each machine that was approved"""
+    sp = _load_proto()
+    out = {}
+    with open(path, encoding='utf-8') as f:
+        for n, line in enumerate(f, 1):
+            part = line.split()
+            if not part or part[0].startswith('#'):
+                continue
+            if len(part) < 4 or not (sp.ID_RE.match(part[0]) and sp.ID_RE.match(part[1])):
+                raise Refused('%s:%d: not NAME OWNER ssh-ed25519 KEY' % (path, n))
+            pub = sp.normalize_pubkey(' '.join(part[2:4]))
+            out[sp.pubkey_fingerprint(pub)] = (part[0], part[1], pub)
+    return out
+
+
+def note_worker(path, name, owner, pub):
+    """Put an approved machine in PATH, for --check-results"""
+    sp = _load_proto()
+    new = sp.pubkey_fingerprint(sp.normalize_pubkey(pub))
+    have = read_workers(path) if os.path.exists(path) else {}
+    have[new] = (name, owner, sp.normalize_pubkey(pub))
+    with open(path + '.new', 'w', encoding='utf-8') as f:
+        f.write('# The machines that were approved: NAME OWNER KEY. lock.py join --check-results reads it\n'
+                + ''.join('%s %s %s\n' % k for k in sorted(have.values())))
+    os.replace(path + '.new', path)
+
+
+def check_results(job, sha, workers, revoked):
+    """What the signed texts of JOB (one of the board's status of SHA) prove, whatever the board says of them: (the status
+    that machines of two owners agree on, or '' when it is a notice and no more; what it was; lines that say why)."""
+    sp = _load_proto()
+    _payload, f, _sig, job_msg, _raw = sp.extract_envelope(str(job.get('signed', '')), 'JOB')
+    what = ascii('%s %s %s' % (f.get('machine'), f.get('mode'), f.get('tests')))[1:-1]
+    if f.get('sha') != sha:
+        return '', what, ['the task is of another commit']
+    said, lines = {}, []
+    for res in job.get('results') or ():
+        try:
+            got = sp.parse_and_verify(str(res.get('signed', '')), 'RESULT', pubkeys=[(name, pub) for name, _o, pub in workers.values()],
+                                      check_ts=False)
+        except sp.ProtoError as e:
+            lines.append('a result that counts for nothing: %s' % ('its key is not in the list' if e.code == 'untrusted_signer' else e.code))
+            continue
+        name, owner, _pub = workers[got['fp']]
+        p = got['parsed']
+        if got['fp'] in revoked:
+            lines.append('%s: its key is revoked' % name)
+        elif p['job_msg'] != job_msg or p['sha'] != sha:
+            lines.append('%s: a result of another task' % name)
+        else:
+            lines.append('%s, of %s: %s, %d of %d pass, %d fail, %d skipped, %d not run' % (
+                name, owner, p['status'], p['passed'], p['total'], p['failed'], p['skipped'], p['notrun'] + p['truncated_count']))
+            tests = tuple(sorted((n, t[0]) for n, t in p['tests'].items()))
+            said.setdefault((p['status'], p['total'], p['passed'], p['failed'], p['skipped'], p['notrun'], p['truncated_count'], tests), set()).add(owner)
+    if len(said) > 1:
+        lines.append('they do not say the same')
+    elif not said or len(next(iter(said.values()))) < 2:
+        lines.append('no machines of two owners')
+    else:
+        return next(iter(said))[0], what, lines
+    return '', what, lines
+
+
+def cmd_check_results(args):
+    """0 when each task that the board has of the commit was passed by machines of two owners; the signatures say so"""
+    sp = _load_proto()
+    if not (args.board and args.workers):
+        raise Refused('--check-results SHA requires --board URL and --workers FILE (a line NAME OWNER ssh-ed25519 KEY for each approved machine)')
+    workers = read_workers(args.workers)
+    owner = args.owner_signers or os.path.join(HERE, 'swarm-owner')
+    code, data = board_get_json(args.board, '/api/v1/revoked')
+    if code != 200 or not data.get('raw_signed'):
+        raise Refused('the board gives no signed list of revoked keys (%d %s): nothing it has can count' % (code, data.get('error', '')))
+    gone = sp.parse_and_verify(data['raw_signed'], 'REVOKED', allowed_signers=owner, check_ts=False)['parsed']
+    code, data = board_get_json(args.board, '/api/v1/status?sha=' + args.check_results, 32 << 20)
+    if code != 200:
+        raise Refused('the board does not answer: %d %s' % (code, data.get('error', '')))
+    print('%s, with the keys of %s and the list of revoked ones of %s:' % (
+        args.check_results, args.workers, time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(gone['ts']))))
+    jobs = data.get('jobs') or []
+    good = bool(jobs)
+    for job in jobs:
+        try:
+            status, what, lines = check_results(job, args.check_results, workers, set(gone['revoked']))
+        except sp.ProtoError as e:
+            status, what, lines = '', 'a task', ['its signed text cannot be read: %s' % e.code]
+        good = good and status == 'pass'
+        print('%s  %s' % ('CHECKED ' + status if status else 'NOTICE ', what))
+        for line in lines:
+            print('    ' + line)
+    print('Each of these passed on machines of two owners.' if good else 'This does not say that the commit is good%s.' % (
+        '' if jobs else ': the board has no task of it'))
+    return 0 if good else 1
 
 
 # ---------------------------------------------------------------- Config & main worker loop
@@ -2811,6 +2912,10 @@ def build_parser():
     ap.add_argument('--sign-job', action='store_true', help='Sign a JOB block (and optionally POST to --board)')
     ap.add_argument('--sign-admin', action='store_true', help='Sign an ADMIN block (approve/revoke/canary)')
     ap.add_argument('--status', action='store_true', help='Fetch and print board status from --board')
+    ap.add_argument('--check-results', metavar='SHA', help='Check the signatures of the results that --board has of a commit: '
+                                                         'which of them machines of two owners agree on. Needs --workers')
+    ap.add_argument('--workers', metavar='FILE', help='The approved machines, a line NAME OWNER ssh-ed25519 KEY each; '
+                                                      '--sign-admin --action approve adds the machine that it approves')
 
     ap.add_argument('--json', action='store_true', help='With --probe: print JSON profile')
     ap.add_argument('--sign', action='store_true', help='With --probe: print signed JOIN envelope')
@@ -2873,9 +2978,9 @@ def main(argv=None):
     sp = _load_proto()
     try:
         args = build_parser().parse_args(argv)
-        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin, args.status))
+        modes = sum(bool(x) for x in (args.probe, args.setup, args.stop, args.sign_job, args.sign_admin, args.status, args.check_results))
         if modes > 1:
-            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin, --status')
+            raise Refused('specify at most one of --probe, --setup, --stop, --sign-job, --sign-admin, --status, --check-results')
         if args.probe:
             return cmd_probe(args)
         if args.setup:
@@ -2891,6 +2996,8 @@ def main(argv=None):
             return cmd_sign_admin(args)
         if args.status:
             return cmd_status(args)
+        if args.check_results:
+            return cmd_check_results(args)
         return run_worker(args)
     except (Refused, sp.ProtoError) as e:
         sys.stderr.write('lock.py join: %s\n' % e)

@@ -5,14 +5,15 @@
 # counts as one address; a join nobody approved goes after 72 hours and is in no public answer; no answer tells a machine
 # whether another one checks its task, and no machine alone ends one; a machine's processor is the one that was approved; one
 # machine's failure is never "verified"; a result is of the task that was signed and its sums add up; and the public answers
-# hold no owner, no processor and no time finer than the hour.
+# hold no owner, no processor and no time finer than the hour. What the machines signed is there for who asks, and
+# `lock.py join --check-results` takes nothing else for true.
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 python3 - "$TOOLS" "$T" <<'PY'
-import json, os, subprocess, sys
+import json, os, subprocess, sys, threading, time
 tools, tmp = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -408,6 +409,112 @@ code, r = call(b.handle_post_result, result(w1, lease, jid, P, job_msg='e' * 64)
 ok('a result of another signed task is refused', code == 400 and r['error'] == 'job_mismatch', r)
 code, r = call(b.handle_post_result, result(w1, lease, jid, P, 'partial', total=3, passed=3, truncated_count=1))
 ok('a result that says what it left out is taken', code == 200, r)
+
+# ---------------------------------------------------------------- what a result is worth to who decides by it
+b = board('worth', audit_rate=1.0, cross_owner_fallback_sec=0)
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+for k, pub, n, who in ((w1, w1_pub, 'one', 'annika'), (w2, w2_pub, 'two', 'bobby'), (w3, w3_pub, 'three', 'annika')):
+    join(b, k, pub, n)
+    approve(b, pub, n, who, 'run')
+httpd = sb.SwarmHTTPServer(('127.0.0.1', 0), b)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+url = 'http://127.0.0.1:%d' % httpd.server_port
+listed = tmp + '/workers'
+with open(tmp + '/owner_signers', 'w') as f:
+    f.write('dravee namespaces="xspe-swarm-revoked" ' + owner_pub + '\n')
+
+
+def check(sha='a' * 40, workers=listed):
+    p = subprocess.run([sys.executable, '-B', tools + '/lock.py', 'join', '--check-results', sha, '--board', url, '--workers', workers,
+                        '--owner-signers', tmp + '/owner_signers'], capture_output=True, text=True)
+    return p.returncode, p.stdout + p.stderr
+
+
+def listing(*who):
+    with open(listed, 'w') as f:
+        f.write('# machines\n' + ''.join('%s %s %s\n' % w for w in who))
+
+
+def answers(jid, *said):
+    for k, tests, status in said:
+        r = call(b.handle_post_result, result(k, claim(b, k, jid), jid, tests, status))
+        assert r[0] == 200, r
+
+
+ALL = ('one', 'annika', w1_pub), ('two', 'bobby', w2_pub), ('three', 'annika', w3_pub)
+listing(*ALL)
+jid = call(b.handle_post_job, job(asker))[1]['job_id']
+answers(jid, (w1, P, 'pass'))
+seen_now = b.handle_get_status('a' * 40)[1]['jobs'][0]
+ok('the signed texts do not say that one machine has answered', seen_now['results'] == [] and 'signed' in seen_now, seen_now)
+answers(jid, (w2, P, 'pass'))
+rc, out = check()
+ok('without a signed list of revoked keys nothing counts', rc == 2 and 'no signed list' in out, out)
+post_revoked = lambda fps: call(b.handle_post_revoked, sp.build_signed_revoked(fps, owner, now=clock[0])[0])
+clock[0] += 1
+post_revoked([sp.pubkey_fingerprint(asker_pub)])
+rc, out = check()
+ok('two machines of two owners, whose signatures are right: it counts', rc == 0 and 'CHECKED pass  ps3 hle x' in out and 'one, of annika: pass, 2 of 2' in out, out)
+ok('the status says who signed only when a commit is asked for', 'signed' not in json.dumps(b.handle_get_status()[1]))
+code, r = call(b.handle_get_status, 'A' * 40)
+ok('... and only a whole one', code == 400 and r['error'] == 'invalid_sha', r)
+rc, out = check('b' * 40)
+ok('a commit that has no task is not good', rc == 1 and 'no task of it' in out, out)
+for name, who in (('a machine that is not in the list', ALL[:1]), ('two machines of one owner', (ALL[0], ('two', 'annika', w2_pub)))):
+    listing(*who)
+    rc, out = check()
+    ok(name + ': a notice', rc == 1 and 'NOTICE   ps3 hle x' in out and 'no machines of two owners' in out, out)
+listing(*ALL)
+saved = b.conn.execute('SELECT result_id, raw_signed FROM results ORDER BY result_id').fetchall()
+
+
+def lying(name, want, sql, *args):
+    """What the command says when the board's own table says something else"""
+    b.conn.execute(sql, args)
+    b.conn.commit()
+    rc, out = check()
+    ok('a board that lies: ' + name, rc == 1 and 'CHECKED' not in out and want in out, out)
+    for row in saved:
+        b.conn.execute('UPDATE results SET raw_signed = ? WHERE result_id = ?', (row[1], row[0]))
+    b.conn.commit()
+
+
+ids = [row[0] for row in saved]
+lease = 'f' * 32
+lying('two times the same machine', 'no machines of two owners', 'UPDATE results SET raw_signed = ?', saved[0][1])
+lying('a fail that it calls a pass', 'they do not say the same', 'UPDATE results SET raw_signed = ? WHERE result_id = ?',
+      result(w2, lease, jid, {'t1': 'pass', 't2': 'fail'}, 'fail'), ids[1])
+lying('a machine that passed other tests', 'they do not say the same', 'UPDATE results SET raw_signed = ? WHERE result_id = ?',
+      result(w2, lease, jid, {'t1': 'pass', 't9': 'pass'}), ids[1])
+lying('a result of another task', 'a result of another task', 'UPDATE results SET raw_signed = ? WHERE result_id = ?',
+      result(w2, lease, jid, P, job_msg='e' * 64), ids[1])
+lying('a key of its own', 'its key is not in the list', 'UPDATE results SET raw_signed = ? WHERE result_id = ?', result(asker, lease, jid, P), ids[1])
+lying('a letter of the text', 'counts for nothing', "UPDATE results SET raw_signed = replace(raw_signed, 'total=2', 'total=3') WHERE result_id = ?", ids[1])
+lying('no signature at all', 'counts for nothing', "UPDATE results SET raw_signed = '' WHERE result_id = ?", ids[1])
+job_was = b.conn.execute('SELECT raw_signed FROM jobs').fetchone()[0]
+lying('another task by the same number', 'a result of another task', 'UPDATE jobs SET raw_signed = ?', job(asker, 'other'))
+b.conn.execute('UPDATE jobs SET raw_signed = ?', (job_was,))
+b.conn.commit()
+ok('(and with its own words again it counts)', check()[0] == 0)
+clock[0] += 1
+post_revoked([sp.pubkey_fingerprint(asker_pub), sp.pubkey_fingerprint(w2_pub)])
+rc, out = check()
+ok('a key that was revoked since does not count', rc == 1 and 'two: its key is revoked' in out, out)
+httpd.shutdown()
+httpd.server_close()
+b, was, clock[0] = board('noting'), clock[0], int(time.time())
+httpd = sb.SwarmHTTPServer(('127.0.0.1', 0), b)
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+url = 'http://127.0.0.1:%d' % httpd.server_port
+os.unlink(listed)
+for n, who, pub in ALL:
+    p = subprocess.run([sys.executable, '-B', tools + '/lock.py', 'join', '--sign-admin', '--action', 'approve', '--key', owner, '--board', url, '--workers', listed,
+                        '--principal', n, '--owner', who, '--roles', 'run', '--target-pubkey', pub], capture_output=True, text=True)
+ok('who approves a machine has it noted in the list', p.returncode == 0 and sorted(x for x in open(listed).read().splitlines() if x[0] != '#') == sorted(' '.join(a) for a in ALL),
+   p.stdout + p.stderr)
+httpd.shutdown()
+httpd.server_close()
+clock[0] = was
 
 # ---------------------------------------------------------------- what everybody may read
 b, _, _ = both('public', P, P)
