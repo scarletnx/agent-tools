@@ -24,12 +24,15 @@ if [ -z "${SWARM_JOIN_ROOM:-}" ]; then
     check "... without a passphrase, as there is no terminal to ask for one, and says so" 'has "has no passphrase" "$out" && ssh-keygen -y -P "" -f "$T/.config/xspe-swarm/liz_ed25519" >/dev/null'
     # at_tty PASSPHRASE COMMAND...: the command at a terminal of its own, where somebody types the passphrase when asked
     at_tty() { out=$(env HOME="$T" XDG_CONFIG_HOME= python3 -B - "$@" <<'PY'
-import os, pty, select, sys
+import os, pty, select, signal, sys
 pid, fd = pty.fork()
 if pid == 0:
     os.execvp(sys.argv[2], sys.argv[2:])
 got, asked = b'', 0
-while select.select([fd], [], [], 30)[0]:
+while True:
+    if not select.select([fd], [], [], 30)[0]:
+        os.kill(pid, signal.SIGKILL)
+        break
     try:
         b = os.read(fd, 4096)
     except OSError:
@@ -37,7 +40,8 @@ while select.select([fd], [], [], 30)[0]:
     if not b:
         break
     got += b
-    while got.lower().count(b'passphrase for') + got.lower().count(b'same passphrase') > asked:
+    # OpenSSH before 10: "Enter passphrase (empty for no passphrase)", without the key's name
+    while got.lower().count(b'enter passphrase') + got.lower().count(b'enter same passphrase') > asked:
         asked += 1
         os.write(fd, sys.argv[1].encode() + b'\n')
 print(got.decode(), 'asked %d times' % asked)

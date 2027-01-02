@@ -13,8 +13,9 @@ if [ "$(id -u)" != 0 ]; then
 fi
 [ ! -e /sys/fs/cgroup/xspe-swarm ] || { echo "skip test-swarm-limits.sh: a worker of the swarm is set up here"; exit 0; }
 D=$(mktemp -d /var/tmp/swarm-limits.XXXXXX)
-chmod 755 "$D"; mkdir "$D/etc"; echo dir > "$D/etc/made"; echo '{"ram_reserve_gb": 1}' > "$D/etc/config.json"
-python3 -B - "$TOOLS" "$D" <<'PY'
+chmod 755 "$D"; mkdir "$D/etc" "$D/tools"; cp "$TOOLS"/*.py "$D/tools/"    # CI's home is no place for the user nobody
+ echo dir > "$D/etc/made"; echo '{"ram_reserve_gb": 1}' > "$D/etc/config.json"
+python3 -B - "$D/tools" "$D" <<'PY'
 import os, pwd, shutil, subprocess, sys, time
 tools, D = sys.argv[1:]
 sys.path.insert(0, tools)
@@ -168,7 +169,7 @@ finally:
     if not sw.FREEBSD:
         sw.cage_down(D)
     sw.disk_down(D)
-ok('nothing stays mounted, and no file', mounts() == was and sorted(os.listdir(D)) == ['etc', 'home'] and not os.listdir(home), (os.listdir(D), mounts()))
+ok('nothing stays mounted, and no file', mounts() == was and sorted(os.listdir(D)) == ['etc', 'home', 'tools'] and not os.listdir(home), (os.listdir(D), mounts()))
 shutil.rmtree(D)
 print('%d failed' % len(bad))
 sys.exit(bool(bad))
