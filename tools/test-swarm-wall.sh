@@ -51,6 +51,11 @@ os.symlink(home + '/gone', nowhere)
 sw.SYSTEM[SYS] += (nowhere,)
 ok('a link to nowhere among the system\'s folders is left out', nowhere not in sw.system_paths(SYS))
 if not sw.FREEBSD:
+    which, sw.shutil.which = sw.shutil.which, lambda t: '/usr/bin/' + t
+    ok('/usr/local is not shown', not [p for p in sw.system_paths(SYS) if p.startswith('/usr/local')] or sys.executable.startswith('/usr/local'))
+    sw.shutil.which = lambda t: '/usr/local/bin/' + t if t == 'cmake' else '/usr/bin/' + t
+    ok('... unless a tool that tasks need is there', '/usr/local/bin' in sw.system_paths(SYS) or not os.path.exists('/usr/local/bin'))
+    sw.shutil.which = which
     w = sw.wall_of([work + '/official'], [zone], HIDE)
     ok('... and the wall stands', w.output(['/bin/sh', '-c', 'exit 7'], src, ENV, 60, 99)[0] == 7)
 sw.SYSTEM[SYS] = sw.SYSTEM[SYS][:-1]
@@ -241,6 +246,14 @@ sys.platform, sw.FREEBSD = platform, platform.startswith('freebsd')
 names = set(sw.SYSTEM['freebsd']) | set(sw.SYSTEM['linux'])
 ok('neither list of what is shown has a whole /usr, /usr/local, /etc or /var, or a service\'s settings',
    not names & {'/', '/usr', '/usr/local', '/usr/local/etc', '/usr/home', '/etc', '/var', '/home', '/root', '/run', '/tmp', '/proc', '/sys', '/dev'})
+
+# ---------------------------------------------------------------- what would say which machine this is
+rc, out = go('cat /etc/localtime; ls /etc/localtime')
+ok('no time zone', rc != 0, out[:99])
+if not wall.fds:
+    for p in ('/proc/cmdline', '/proc/partitions', '/proc/diskstats', '/proc/swaps', '/proc/sys/kernel/random/boot_id'):
+        rc, out = go('cat "$1" 2>/dev/null', p)
+        ok('nothing in %s' % p, out == '' and (not os.path.exists(p) or open(p).read()), out[:99])
 
 # ---------------------------------------------------------------- the kernel's keys
 if not wall.fds:

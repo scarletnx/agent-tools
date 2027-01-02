@@ -22,7 +22,7 @@ BIN = os.path.dirname(os.path.realpath(__file__))
 
 def probe(step, build, **more):
     ask = json.load(open(BIN + '/ask.json'))
-    got = {'step': step, 'env': sorted(k for k in os.environ if 'SECRET' in k), 'read': [], 'net': [], **more}
+    got = {'step': step, 'of': {k: v for k, v in os.environ.items() if k in ('LANG', 'TZ', 'PATH') or k.startswith('LC_')}, 'env': sorted(k for k in os.environ if 'SECRET' in k), 'read': [], 'net': [], **more}
     for p in ask['hidden']:
         try:
             os.listdir(p) if os.path.isdir(p) else open(p).read()
@@ -132,7 +132,7 @@ probe('tests', build)
 d = build + '/Testing/run-tests'
 os.makedirs(d, exist_ok=True)
 with open(d + '/a.xml', 'w') as f:
-    f.write('<testsuite>%%s</testsuite>' %% ''.join('<testcase name="%%s" time="0.1" status="run"/>' %% n for n in sys.argv if n.startswith('t-')))
+    f.write('<testsuite>%%s</testsuite>' %% ''.join('<testcase name="%%s" time="0.1" status="run"/>' %% n for n in sys.argv + ['what-i-saw'] if n.startswith(('t-', 'what'))))
 ''' % (T + '/bin'))
 
 
@@ -201,7 +201,7 @@ try:
     write(T + '/bin/ask.json', json.dumps({
         'port': port, 'hidden': [key, st, home + '/.netrc', T + '/keys/owner', T + '/victim', wd + '/logs', wd + '/zone.json', wd + '/parked', cfg],
         'fixed': [wd + '/official', wd + '/official/src', wd + '/official/repo.git', T + '/bin', wd]}))
-    env = dict(os.environ, PATH=T + '/bin:' + os.environ['PATH'], LOCK_JOIN_TEST='1', SWARM_TEST_ALLOW_OWNER_PATHS='1',
+    env = dict(os.environ, PATH=T + '/bin:' + T + '/home/bin:/usr/bin:/bin:/opt/mine', LANG='pt_BR.UTF-8', LC_TIME='pt_BR.UTF-8', TZ='America/Sao_Paulo', LOCK_JOIN_TEST='1', SWARM_TEST_ALLOW_OWNER_PATHS='1',
                LOCK_JOIN_FAKE_MEM_AVAIL_GB='18.0', LOCK_JOIN_FAKE_DISK_FREE_GB='50.0', MY_SECRET='x')
 
     def work(config='config.json', **more):
@@ -236,6 +236,9 @@ try:
     steps = [json.loads(l) for l in open(wd + '/zone/builds/ps1-hle/probe.log')]
     ok('an honest task passes', rc == 0 and state() == 'done', (out, state()))
     ok('each step ran: %s' % [s['step'] for s in steps], [s['step'] for s in steps] == ['configure', 'list', 'query', 'tests'])
+    job = next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)
+    ok('a name that nobody asked for is not in the result', list(job['results'][0]['tests']) == ['t-one'] and job['results'][0]['total'] == 1, job)
+    ok('no step knows the language, the time zone or the folders of who owns the machine', all(s['of'] == {'LANG': 'C.UTF-8', 'TZ': 'UTC', 'PATH': T + '/bin:/usr/bin:/bin'} for s in steps), steps[0]['of'])
     for s in steps:
         ok('%s: reads no key, state or other folder, reaches nobody, sees nothing of the worker\'s environment' % s['step'],
            not (s['read'] or s['net'] or s['env']), s)

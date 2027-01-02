@@ -37,14 +37,19 @@ FREEBSD = sys.platform.startswith('freebsd')
 # server's other jails with it. A * is for what has the system's or a version's name.
 SYSTEM = {
     'linux': ('/bin', '/sbin', '/lib', '/lib32', '/lib64', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib32', '/usr/lib64',
-              '/usr/libexec', '/usr/include', '/usr/share', '/usr/*-linux-*', '/usr/local/bin', '/usr/local/sbin',
-              '/usr/local/lib', '/usr/local/lib64', '/usr/local/libexec', '/usr/local/include', '/usr/local/share',
+              '/usr/libexec', '/usr/include', '/usr/share', '/usr/*-linux-*',
               '/etc/ld.so.cache', '/etc/ld.so.conf', '/etc/ld.so.conf.d', '/etc/alternatives', '/etc/clang', '/etc/fonts',
-              '/etc/vulkan', '/etc/localtime', '/sys/devices/system/cpu', '/sys/devices/system/node'),
+              '/etc/vulkan', '/sys/devices/system/cpu', '/sys/devices/system/node'),
     'freebsd': ('/bin', '/sbin', '/lib', '/libexec', '/usr/bin', '/usr/sbin', '/usr/lib', '/usr/lib32', '/usr/libexec',
                 '/usr/include', '/usr/libdata', '/usr/share', '/usr/local/bin', '/usr/local/sbin', '/usr/local/lib',
                 '/usr/local/libexec', '/usr/local/include', '/usr/local/share', '/usr/local/llvm*'),
 }
+# On Linux what somebody put in /usr/local is his own, and no task's business, unless one of these is there.
+LOCAL = ('/usr/local/bin', '/usr/local/sbin', '/usr/local/lib', '/usr/local/lib64', '/usr/local/libexec', '/usr/local/include',
+         '/usr/local/share')
+TOOLS = ('python3', 'git', 'cmake', 'ctest', 'ninja', 'cc', 'c++', 'ccache')
+# Of /proc: how this machine starts, what its disks are called, and which start of it this is. No build reads them.
+HIDDEN_PROC = ('/proc/cmdline', '/proc/partitions', '/proc/diskstats', '/proc/mdstat', '/proc/swaps', '/proc/sys/kernel/random/boot_id')
 INSIDE = '/wall'                 # where this file and shared-test.py are, inside
 OWN = ('swarm_wall.py', 'shared-test.py')
 TMP_SHARE = 4                    # /tmp, inside, is memory: at most this part of the machine's
@@ -59,7 +64,11 @@ class NoWall(Exception):
 
 def system_paths(kind):
     # exists, not lexists: a link to nowhere, which a system has after a package went, can be mounted by neither wall
-    return [p for pat in SYSTEM[kind] for p in (sorted(glob.glob(pat)) if '*' in pat else [pat]) if os.path.exists(p)]
+    have = SYSTEM[kind]
+    if kind == 'linux' and any(is_under(os.path.realpath(t), '/usr/local') or t.startswith('/usr/local/')
+                               for t in [sys.executable] + [shutil.which(t) or '' for t in TOOLS]):
+        have += LOCAL
+    return [p for pat in have for p in (sorted(glob.glob(pat)) if '*' in pat else [pat]) if os.path.exists(p)]
 
 
 def memory_bytes():
@@ -98,6 +107,9 @@ class Wall:
             for h in self.hide:
                 if is_under(h, p):
                     raise NoWall('%s would show %s to every task' % (p, h))
+
+    def shows(self, path):
+        return any(is_under(path, p) for p in system_paths('freebsd' if FREEBSD else 'linux') + self.ro)
 
     def command(self, argv, cwd, env, make=()):
         """What to start, outside, so that ARGV runs inside; MAKE: folders to make first. They are made inside, because
@@ -174,6 +186,8 @@ class Bubblewrap(Wall):
         for k, v in sorted(env.items()):
             a += ['--setenv', k, v]
         a += ['--proc', '/proc', '--dev', '/dev', '--size', str(memory_bytes() // TMP_SHARE), '--tmpfs', '/tmp']
+        for p in HIDDEN_PROC:
+            a += ['--ro-bind', '/dev/null', p] * os.path.exists(p)
         for p in system_paths('linux'):
             a += ['--symlink', os.readlink(p), p] if os.path.islink(p) and p.count('/') == 1 else ['--ro-bind', p, p]
         for name in OWN:
@@ -613,9 +627,8 @@ def up(folder, user, work, cards, extra):
     run('pwd_mkdb', '-p', '-d', root + '/etc', root + '/etc/master.passwd')
     with open(root + '/etc/group', 'w') as f:
         f.write('wheel:*:0:\n%s:*:%d:\n' % (user, who.pw_gid))
-    for a in ('/etc/localtime', '/var/run/ld-elf.so.hints'):
-        if os.path.exists(a):
-            shutil.copyfile(a, root + a)
+    if os.path.exists('/var/run/ld-elf.so.hints'):
+        shutil.copyfile('/var/run/ld-elf.so.hints', root + '/var/run/ld-elf.so.hints')
     for f in OWN:
         shutil.copyfile(os.path.join(HERE, f), root + INSIDE + '/' + f)
     for d in ('official', 'zone'):

@@ -1639,10 +1639,13 @@ TASK_DIRS = {
 }
 
 
-def task_env(extra):
-    """The environment inside the wall, whole: nothing of this program's comes in beside it."""
-    env = _load_proto().clean_env(TASK_DIRS)
-    env.update(TMPDIR='/tmp', GIT_OPTIONAL_LOCKS='0', PYTHONDONTWRITEBYTECODE='1')
+def task_env(extra, wall=None):
+    """The environment inside the wall, whole: nothing of this program's comes in beside it, nor what language and time zone
+    its owner has."""
+    env = {k: v for k, v in _load_proto().clean_env(TASK_DIRS).items() if not k.startswith('LC_')}
+    if wall:
+        env['PATH'] = os.pathsep.join(p for p in env['PATH'].split(os.pathsep) if wall.shows(p))
+    env.update(TMPDIR='/tmp', LANG='C.UTF-8', TZ='UTC', GIT_OPTIONAL_LOCKS='0', PYTHONDONTWRITEBYTECODE='1')
     env.update(extra)
     return env
 
@@ -1805,7 +1808,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
         'CCACHE_DIR': os.path.join(caches_dir, 'ccache'),
         'CCACHE_MAXSIZE': '%gG' % float(cfg.get('ccache_cap_gb', DEFAULT_CCACHE_CAP_GB)),
         **build_gpu_env_vars(cfg.get('allow_gpu'), src_dir=src_dir, work_dir=work_dir),
-    })
+    }, wall)
     task_dirs += [TASK_DIRS[k] for k in TASK_DIRS]
 
     raw_cmake_argv = build_cmake_configure_args(
@@ -1970,7 +1973,12 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             return None, {}, {}, [], '__stopped_now__'
         return _mk_result(job, lease_id, job_id, mapped, {}, t0, peak_rss_kb, (cfg_log, run_log)), {}, {}, [abort_why], ''
 
+    # Only what was asked for: the name of any other would be a text of the task's own in the public answer
     got = read_results(wall, junit_dir, job_env)
+    asked = {n for u in allowed_units for n in u.selected}
+    if set(got) - asked:
+        _log('job #%d: %d test(s) that nobody asked for are not in the result' % (job_id, len(set(got) - asked)))
+    got = {n: v for n, v in got.items() if n in asked}
 
     if not got:
         # 0 tests actually ran -> NEVER report pass even if rc == 0!
