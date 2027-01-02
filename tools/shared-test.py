@@ -70,7 +70,7 @@ shared-test's own: what is not its commit's there (a stopped run's checkout, a g
 run prepares it, each file named in HOST-prepare.log with the blob that keeps it; a tree on a branch is refused. A host
 that failed is on the report's first line. A host's cap is shared by the slots: the lanes each run's batches hold on it
 are kept in ARCHIVE/.slot-K.json, and a host's room is its CPUs less the busy ones or the lanes the other runs hold
-there, whichever is more.
+there, whichever is more. On GitHub a batch gives back the lanes of each machine as that one is done.
 
 --accept (or --accept-into DIR) runs on this machine only and passes --accept to run-tests.py, which writes the
 selected tests' goldens in the slot's checkout and checks them; the files a batch changed there are copied into the
@@ -112,7 +112,7 @@ SYNC_EXCLUDES = (
 )
 DEFAULT_POCO_SERIAL = 'cf8a5797'
 DEFAULT_MIN_FREE_MB = 2048
-POLL = 20          # seconds between two looks at a host with no room or nothing to take
+POLL = float(os.environ.get('SHARED_TEST_POLL', 20))  # seconds between two looks at a host with no room or nothing to take; the variable: the gate test's
 SLOT_FD = 213     # the fd of this run's slot lock, which its local batches inherit
 MAX_TRIES = 3      # a unit sent back this many times is reported not run
 HOST_STRIKES = 2   # a host whose batches fail this many times is dropped
@@ -1151,6 +1151,15 @@ def host_room(h, probe, line, held=0, by=()):
     return lanes, kinds, why
 
 
+def lanes_left(log, lanes):
+    """LANES, or fewer: the last "@@LANES N" in the file LOG is what github-tests.py's machines that still work take"""
+    try:
+        said = re.findall(r'^@@LANES (\d+)$', open(log, errors='replace').read(), re.M)
+    except OSError:
+        said = []
+    return min(lanes, int(said[-1])) if said else lanes
+
+
 def run_script(h, names, lanes, serial, label, timeout, accept=False):
     q = shlex.quote
     if h.adb:
@@ -1623,10 +1632,31 @@ class Run:
                     h.name, sum(len(u.names) for u in batch), line))
             self.stalled = None
             try:
-                with self.tree_here if not h.ssh and not h.guest else contextlib.nullcontext():
+                with self.tree_here if not h.ssh and not h.guest else \
+                        self.giving_back(h, n, lanes) if h.github else contextlib.nullcontext():
                     self.run_batch(h, n, batch, lanes)
             finally:
                 self.slots.hold(h.name, 0)
+
+    @contextlib.contextmanager
+    def giving_back(self, h, n, lanes):
+        """while batch N runs on GitHub: the lanes of its machines that are done are for the other runs at once"""
+        over = threading.Event()
+
+        def look():
+            held = lanes
+            while held and not over.wait(POLL):
+                left = lanes_left(os.path.join(self.logdir, '%s-b%d.log' % (h.name, n)), held)
+                if left < held:
+                    self.slots.hold(h.name, left)
+                    held = left
+        t = threading.Thread(target=look, daemon=True)
+        t.start()
+        try:
+            yield
+        finally:
+            over.set()
+            t.join()
 
     def views(self):
         """with the lock held: the live hosts' views, each with the seconds its running batch of this run still needs"""

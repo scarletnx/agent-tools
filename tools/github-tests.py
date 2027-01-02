@@ -629,6 +629,7 @@ def cmd_run(a):
                                                                                if s == 'completed' and c not in ('success', 'skipped')]))
         if line != last[0]:
             print('%4.0f s  %s' % (time.time() - began, line), flush=True)
+            print('@@LANES %d' % (CPUS * (len(parts) + len(in_trees) - len(done))), flush=True)
             last[0] = line
         return 'every part is done' if len(done) == len(parts) + len(in_trees) else ''
     # Smart initial wait scaled by LOOK (default 30s -> 60s kept / 120s ctil-build / 180s tree)
