@@ -1597,6 +1597,10 @@ def wrap_with_run_as(cmd, run_as, sandbox_home, job_env, host_env=None):
     return list(run_as) + inner_reset + list(cmd), wrapper_env
 
 
+def job_build_dir(work_dir, job):
+    return os.path.join(work_dir, 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+
+
 def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbidden,
                 dry_run=False, stop_event=None):
     """Execute one locally-verified JOB using shared-test.py helpers.
@@ -1614,7 +1618,7 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
     if pre_lanes == 0:
         raise DeferTask(pre_why)
 
-    build_dir = os.path.join(work_dir, 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
+    build_dir = job_build_dir(work_dir, job)
     enforce_disk_budget(work_dir, cfg, active_build=build_dir)
 
     src_dir, branch_ref, git_err = ensure_official_sha_and_checkout(work_dir, cfg['git_url'], job['sha'])
@@ -2427,6 +2431,13 @@ def run_worker(args):
                         ram['avail_gb'], job['machine'], has_kit=False, rss_history=rss_hist, cfg=cfg)
                     if lanes == 0:
                         _log('deferring job #%d: %s' % (job_id, ram_why))
+                        continue
+
+                    # Disk too: a claim that execute_job() then defers would take the job again at every poll
+                    try:
+                        enforce_disk_budget(work_dir, cfg, active_build=job_build_dir(work_dir, job))
+                    except DeferTask as de:
+                        _log('deferring job #%d: %s' % (job_id, de))
                         continue
 
                     est_s = max(1.0, est_weight / max(0.1, my_speed * max(1, lanes)))
