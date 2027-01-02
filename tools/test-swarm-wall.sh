@@ -44,6 +44,21 @@ write(work + '/logs/other.log', 'PRIVATE')
 write(src + '/a.c', 'int main(void) { return 0; }\n')
 os.makedirs(zone, exist_ok=True)
 HIDE = [key, state, home + '/.netrc', work + '/logs']
+if not sw.FREEBSD:       # root makes the real one, and test-swarm-limits.sh tests it: here a folder that looks like it
+    os.environ['SWARM_TEST_CAGE'] = base + '/cage'
+    try:
+        sw.wall_of([], [zone], [])
+        ok('without a limit for the memory there is no wall', False)
+    except sw.NoWall as e:
+        ok('without a limit for the memory there is no wall, and it says what to do', 'all the memory' in str(e) and '--start' in str(e), e)
+    write(base + '/cage/task/memory.max', 'max\n')
+    try:
+        sw.wall_of([], [zone], [])
+        ok('... nor with a cgroup that limits nothing', False)
+    except sw.NoWall:
+        ok('... nor with a cgroup that limits nothing', True)
+    write(base + '/cage/task/memory.max', '4000000000\n')
+    write(base + '/cage/task/cgroup.procs', '')
 ENV = {'PATH': '/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': '/tmp/home', 'TMPDIR': '/tmp'}
 SYS = 'freebsd' if sw.FREEBSD else 'linux'
 nowhere = home + '/link-to-nowhere'
@@ -60,6 +75,16 @@ if not sw.FREEBSD:
     ok('... and the wall stands', w.output(['/bin/sh', '-c', 'exit 7'], src, ENV, 60, 99)[0] == 7)
 sw.SYSTEM[SYS] = sw.SYSTEM[SYS][:-1]
 wall = sw.wall_of([work + '/official'], [zone], HIDE)
+if not sw.FREEBSD:
+    wall.output(['/bin/sh', '-c', ':'], src, ENV, 60, 99)
+    ok('a command goes into the cgroup before it starts', open(base + '/cage/task/cgroup.procs').read() == '0\n')
+    procs = base + '/cage/task/cgroup.procs'
+    os.chmod(procs, 0o444)
+    rc, out = wall.output(['/bin/sh', '-c', 'echo ran'], src, ENV, 60, 99)
+    ok('... and does not start when it cannot', rc != 0 and b'ran' not in out or os.getuid() == 0, (rc, out))
+    os.chmod(procs, 0o644)
+    write(base + '/cage/task/memory.events', 'low 0\noom 1\noom_kill 2\noom_group_kill 1\n')
+    ok('a kill for memory is known, once', wall.ran_out(0) and not wall.ran_out(0))
 wall.prove()
 
 
@@ -254,6 +279,14 @@ if not wall.fds:
     for p in ('/proc/cmdline', '/proc/partitions', '/proc/diskstats', '/proc/swaps', '/proc/sys/kernel/random/boot_id'):
         rc, out = go('cat "$1" 2>/dev/null', p)
         ok('nothing in %s' % p, out == '' and (not os.path.exists(p) or open(p).read()), out[:99])
+
+# ---------------------------------------------------------------- the jail's memory (Linux: test-swarm-limits.sh)
+if sw.FREEBSD:
+    hog = 'import os, time\nfor _ in range(2): os.fork()\na = bytearray(%d)\nfor i in range(0, len(a), 4096): a[i] = 1\ntime.sleep(3)\nprint("had it", flush=True)'
+    for what, size, over in (('a task with little memory ends well', 20 << 20, False), ('one that wants more than its part is stopped', wall.most // 3, True)):
+        rc, out = wall.output([sys.executable, '-c', hog % size], '/', ENV, 120, 9999)
+        peak = wall.peak_kb()
+        ok(what, (out.count(b'had it') < 4) == over and wall.ran_out(peak) == over and peak << 10 < wall.most * 1.3, (rc, out, peak, wall.most))
 
 # ---------------------------------------------------------------- the kernel's keys
 if not wall.fds:

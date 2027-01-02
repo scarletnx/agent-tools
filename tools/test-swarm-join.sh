@@ -2,7 +2,9 @@
 # Gate test of tools/swarm-join.sh, offline. Linux only. The script runs whole and as root, in a user namespace with a
 # root folder of its own (in memory: /etc, /var, /dev, the cards of /sys; the machine's /usr and so on are only looked
 # at), so its users, owners and folders are real ones and none is the machine's. The board is swarm_board.py on
-# 127.0.0.1. It needs bubblewrap. Not tested here: FreeBSD's branches (pw, pciconf, hw.dri, the jail).
+# 127.0.0.1. It needs bubblewrap. A user namespace mounts no image and makes no cgroup: fake/limits.py below stands in for
+# the kernel there, and test-swarm-limits.sh tests those for real. Not tested here: FreeBSD's branches (pw, pciconf, hw.dri,
+# the jail).
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -80,13 +82,38 @@ fi
 # ------------------------------------------------- root, in a namespace: build the room
 if [ "$SWARM_JOIN_ROOM" != / ]; then
     R=$SWARM_JOIN_ROOM/room
-    mkdir "$R" && mount -t tmpfs -o mode=755 none "$R" && cd "$R" || exit 1
-    mkdir -p etc/default proc dev/dri tmp run root repo fake var/lib var/tmp var/log var/mail var/spool srv sys/bus/pci/devices sys/devices
+    mkdir "$R" && mount -t tmpfs -o mode=755,size=20g none "$R" && cd "$R" || exit 1
+    mkdir -p etc/default proc dev/dri tmp run root repo fake/images sys/fs/cgroup var/lib var/tmp var/log var/mail var/spool srv sys/bus/pci/devices sys/devices
     chmod 1777 tmp var/tmp
     for d in usr opt bin sbin lib lib32 lib64 nix; do
         if [ -L "/$d" ]; then cp -P "/$d" .; elif [ -d "/$d" ]; then mkdir "$d" && mount --rbind "/$d" "$d"; fi
     done
-    mount --rbind "$TOOLS" repo
+    cp "$TOOLS"/*.py "$TOOLS"/*.sh "$TOOLS"/swarm-askers "$TOOLS"/swarm-owner repo/
+    echo 'cpuset cpu io memory pids' > sys/fs/cgroup/cgroup.controllers
+    cat > fake/limits.py <<'PY'
+# An image's filesystem is one in memory of the image's size, which stays while it is mounted nowhere
+def mount_image(image, where, new=False):
+    at = '/fake/images/%d' % os.stat(image).st_ino
+    if new:
+        os.mkdir(at)
+        run('mount', '-t', 'tmpfs', '-o', 'size=%d' % os.stat(image).st_size, 'tmpfs', at)
+    run('mount', '--bind', at, where)
+# A cgroup's folder comes with its files, and goes with them
+_makedirs, _rmdir = os.makedirs, os.rmdir
+def makedirs(path, *more, **kw):
+    _makedirs(path, *more, **kw)
+    if path.startswith('/sys/fs/cgroup'):
+        open(path + '/cgroup.procs', 'a').close()
+def rmdir(path):
+    for n in os.listdir(path) if path.startswith('/sys/fs/cgroup') and os.path.isdir(path) else ():
+        if not os.path.isdir(path + '/' + n):
+            os.unlink(path + '/' + n)
+    _rmdir(path)
+if __name__ == '__main__':
+    os.makedirs, os.rmdir = makedirs, rmdir
+PY
+    sed -i '/^def main(args):/e cat fake/limits.py; echo' repo/swarm_wall.py
+    grep -q '^def rmdir' repo/swarm_wall.py || { echo "FAIL the stand-in for the kernel's limits is not in place"; exit 1; }
     mount -t proc none proc && mount --rbind /sys/devices sys/devices
     for d in null zero full urandom random tty; do : > dev/$d; mount --bind /dev/$d dev/$d; done
     ln -s /proc/self/fd dev/fd
@@ -138,7 +165,7 @@ python3 /repo/swarm_board.py --db /root/board.db --owners-signers /etc/owners_si
 for _ in $(seq 100); do [ -s /root/port ] && break; sleep 0.1; done
 B=http://127.0.0.1:$(cat /root/port)
 admin() { python3 /repo/lock.py join --sign-admin --key /root/admin --board "$B" --action approve "$@" >/dev/null; }
-LIZ="--name lizbox --owner liz --board $B --board-owner /root/admin.pub --asker /root/liz_ed25519.pub --allow-gpu 8086"
+LIZ="--name lizbox --owner liz --board $B --board-owner /root/admin.pub --asker /root/liz_ed25519.pub --allow-gpu 8086 --disk-gb 6 --ram-reserve-gb 0.5"
 
 join $LIZ --dry-run
 check "--dry-run says it all and does nothing" '[ $rc = 0 ] && has "signed by aogo, geshina, liz" "$out" &&
@@ -150,8 +177,8 @@ sed 's|^PATH=.*|PATH=/few|' /repo/swarm-join.sh > /root/clone/swarm-join.sh
 for t in uname dirname sed tr id find grep awk sh cat python3 ssh-keygen; do ln -s "$(command -v $t)" /few/$t; done
 printf '#!/bin/sh\n' > /few/apt-get; chmod 755 /few/apt-get
 out=$(sh /root/clone/swarm-join.sh $LIZ 2>&1); rc=$?
-check "what is missing is listed with the system's command, and nothing is done" '[ $rc = 1 ] && has "missing: git cmake ninja cc bwrap vulkaninfo" "$out" &&
-    has "apt-get install git cmake ninja-build clang bubblewrap vulkan-tools" "$out" && [ ! -e $D ]'
+check "what is missing is listed with the system's command, and nothing is done" '[ $rc = 1 ] && has "missing: git cmake ninja cc bwrap mkfs.ext4 vulkaninfo" "$out" &&
+    has "apt-get install git cmake ninja-build clang bubblewrap e2fsprogs vulkan-tools" "$out" && [ ! -e $D ]'
 
 join $LIZ --allow-gpu 10de
 check "a card that is not there is refused, with those that are" '[ $rc = 1 ] && has "no such card" "$out" && has "1002:73df" "$out"'
@@ -197,6 +224,10 @@ check "the worker has its own card, and not the other" '[ "$(cards)" = "/dev/dri
 out=$(python3 /repo/swarm_board.py --db /root/board.db --status)
 check "the board has its key, and waits for an approval" 'has "$fp" "$out" && has pending "$out"'
 
+check "its home is a filesystem of the size that was said" 'mountpoint -q $D/home && [ "$(df -Pk $D/home | awk "NR == 2 {print \$2}")" = $((6 << 20)) ] && [ "$(own $D/home.img)" = "root 600" ]'
+join $LIZ --disk-gb 9999
+check "more than the disk has is refused" '[ $rc != 0 ] && has "say less with --disk-gb" "$out" && mountpoint -q $D/home && [ -s $D/home/state/worker_ed25519 ]'
+
 # Settings of the owner's own, which a second run must leave alone
 python3 - $D/etc/config.json <<'PY'
 import json, sys
@@ -228,6 +259,13 @@ out=$(sh $J --stop 2>&1)
 check "--stop with no worker" 'has "No worker runs" "$out" && ! at_work'
 out=$(sh $J --start 2>&1); rc=$?; pid=$(cat $D/home/state/worker.pid)
 check "--start, as the user and not as root" '[ $rc = 0 ] && has "The worker runs" "$out" && [ "$(stat -c %U /proc/$pid)" = xspejoin ]'
+cg=/sys/fs/cgroup/xspe-swarm; ram=$(awk '/^MemTotal/ {print $2 * 1024}' /proc/meminfo)
+check "the worker is in its cgroup, and that of the tasks has limits that only root changes" '[ "$(cat $cg/worker/cgroup.procs)" = 0 ] &&
+    [ "$(cat $cg/task/memory.max)" -lt "$ram" ] && [ "$(cat $cg/task/memory.max)" -ge $((ram / 2 - 4096)) ] && [ "$(own $cg/task/memory.max) $(own $cg/task/cgroup.procs)" = "root 644 xspejoin 644" ] && [ -s $cg/task/pids.max ]'
+join $LIZ --disk-gb 7
+check "another disk limit while it runs is refused" '[ $rc != 0 ] && has "--stop the worker first" "$out" && at_work'
+join $LIZ
+check "... but not the same one" '[ $rc = 0 ] && at_work'
 check "--start gives the card again" '[ "$(stat -c %U /dev/dri/renderD128)" = xspejoin ]'
 out=$(sh $J --start 2>&1); rc=$?
 check "--start twice is refused" '[ $rc = 1 ] && has "it runs already" "$out"'
@@ -246,8 +284,17 @@ check "the worker hears of a revoked key" 'has "1 key(s) are revoked" "$out" && 
 out=$(sh $J --stop 2>&1); rc=$?
 for _ in $(seq 20); do at_work || break; sleep 1; done
 check "--stop" '[ $rc = 0 ] && ! at_work'
+out=$(sh $J --stop 2>&1)
+check "... and once it ended, takes the cgroup away" '[ ! -e $cg ]'
+touch $D/home/work/mark; join $LIZ --disk-gb 7
+check "another disk limit: the key stays, and the rest is built again" '[ $rc = 0 ] && has "already approved:  $fp" "$out" && [ ! -e $D/home/work/mark ] && [ "$(df -Pk $D/home | awk "NR == 2 {print \$2}")" = $((7 << 20)) ] && [ "$(own $D/home/state/worker_ed25519)" = "xspejoin 600" ]'
+# As an earlier version left it: a plain folder
+cp -a $D/home /root/plain; umount $D/home; cp -a /root/plain/. $D/home/; chown xspejoin:xspejoin $D/home; chmod 700 $D/home; rm -r $D/home.img /root/plain; sed -i '/^image/d' $D/etc/made; mkdir -p $D/home/work/mark
+join $LIZ
+check "a set-up from before the limit gets one, with its key" '[ $rc = 0 ] && has "already approved:  $fp" "$out" && mountpoint -q $D/home && [ ! -e $D/home/work/mark ]'
+umount $D/home           # as after a reboot
 out=$(sh $J --start 2>&1); pid=$(cat $D/home/state/worker.pid)
-check "--start after --stop" 'has "The worker runs" "$out"'
+check "--start after --stop, and after a reboot" 'has "The worker runs" "$out" && mountpoint -q $D/home'
 
 # Undone: all that it made, and nothing else. A container that took the worker's number later is not the worker.
 touch $D/mine
@@ -264,6 +311,13 @@ mkdir /srv/swarm
 join $LIZ --dir /srv/swarm --allow-gpu none; rc1=$rc
 out=$(sh /srv/swarm/tools/swarm-join.sh --remove 2>&1); rc=$?
 check "--remove leaves a --dir that was there before" '[ $rc1 = 0 ] && [ $rc = 0 ] && has "Done." "$out" && [ -d /srv/swarm ] && [ -z "$(ls -A /srv/swarm)" ] && [ "$(users)" = "$users0" ]'
+mkdir /srv/swarm/home; mount -t tmpfs -o size=2g none /srv/swarm/home
+join $LIZ --dir /srv/swarm --disk-gb 1; rc1=$rc out1=$out
+join $LIZ --dir /srv/swarm --disk-gb 2; rc2=$rc out2=$out
+out=$(sh /srv/swarm/tools/swarm-join.sh --remove 2>&1); rc=$?
+check "a filesystem that the owner mounted is used, when it is not larger" '[ $rc1 != 0 ] && has "give it a quota of 1 GB" "$out1" && [ $rc2 = 0 ] && has "a filesystem of its own already" "$out2"'
+check "... and left, empty" '[ $rc = 0 ] && mountpoint -q /srv/swarm/home && [ -z "$(ls -A /srv/swarm/home)" ] && [ "$(ls -A /srv/swarm)" = home ] && [ "$(users)" = "$users0" ]'
+umount /srv/swarm/home; rmdir /srv/swarm/home
 join $LIZ --dir /srv/swarm/new; sh /repo/swarm-join.sh --dir /srv/swarm/new --remove >/dev/null 2>&1
 check "--remove takes the --dir that it made" '[ $rc = 0 ] && [ -z "$(ls -A /srv/swarm)" ]'
 rm $D/mine; rmdir $D; rm -r /srv/swarm /srv/open /srv/his; out=$(diff <(echo "$things0") <(things))

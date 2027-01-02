@@ -747,7 +747,11 @@ def probe_disk_free_gb(path):
         if parent == p:
             break
         p = parent
-    return shutil.disk_usage(p or '/').free / float(1024 ** 3)
+    free = shutil.disk_usage(p or '/').free
+    image = pwd.getpwuid(os.getuid()).pw_dir + '.img'       # swarm-join.sh's: it grows on the machine's own disk
+    if os.path.exists(image):
+        free = min(free, shutil.disk_usage(os.path.dirname(image)).free)
+    return free / float(1024 ** 3)
 
 
 def run_probe_benchmarks(src_dir, build_dir, timeout_sec=120, allow_gpu=()):
@@ -1191,7 +1195,7 @@ def run_monitored_cmd(argv, cwd, log_path, state_dir, cfg, deadline, stop_event,
     and SIGTERM/SIGKILL cleanup. It also ends when the disk or its output gets too full."""
     sp = _load_proto()
     ram_abort_gb = float(cfg['ram_abort_gb'])
-    tick_sec = 0.2 if _is_test_mode() else 5.0
+    tick_sec = 0.2 if _is_test_mode() else 1.0
     active_file = os.path.join(state_dir, 'active.json')
     os.makedirs(os.path.dirname(log_path), mode=0o700, exist_ok=True)
 
@@ -1685,6 +1689,10 @@ def wall_for(cfg):
     for d in (ro[0], write[0]):
         os.makedirs(d, mode=0o700, exist_ok=True)
     sw = _load_wall()
+    size = shutil.disk_usage(work).total / 1024.0 ** 3
+    if size > float(cfg['disk_cap_gb']) * 1.1:
+        raise sw.NoWall('Tasks could fill a filesystem of %.1f GB, the one of %s, and disk_cap_gb is %g: swarm-join.sh gives the '
+                        'worker one of that size' % (size, work, cfg['disk_cap_gb']))
     hide = [cfg['key'], cfg['state_dir'], os.path.join(work, 'logs'), os.path.join(work, 'parked')]
     for n in sorted(os.listdir(home)) if home != '/' and os.path.isdir(home) else ():
         p = os.path.join(home, n)
@@ -1833,7 +1841,11 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
                                          extra_env=outer_env, pass_fds=wall.fds)
         if rc == sw.WALL_GONE and not why:
             wall.prove()            # raises when it is gone indeed, and the task did not just end with that number
-        return rc, max(rss, wall.peak_kb()), why
+        peak = max(rss, wall.peak_kb())
+        if wall.ran_out(peak) and rc and not why:
+            _log('the kernel stopped the task: it wanted more than the %.1f GB of memory that it may have' % (wall.most / 2**30))
+            why = 'aborted_low_ram'
+        return rc, peak, why
 
     enter_zone(work_dir, job['sha'], cfg)
     try:

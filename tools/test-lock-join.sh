@@ -27,6 +27,9 @@ check() {
     fi
 }
 has() { grep -qF -- "$1" <<<"$2"; }
+# Root makes the real cgroup (test-swarm-limits.sh): here a folder that looks like it
+export SWARM_TEST_CAGE="$T/cage"
+mkdir -p "$T/cage/task"; echo 4000000000 > "$T/cage/task/memory.max"; : > "$T/cage/task/cgroup.procs"
 
 # Prepare a read-only copy of agent-tools for worker happy-path runs (mirrors root-owned RO deploy)
 RO_TOOLS="$T/ro-tools"
@@ -463,7 +466,7 @@ check "--probe skips speed benchmark when load1 > threads/2" '[ "$rc" -eq 0 ] &&
 CFG_RO="$T/cfg-ro"
 mkdir -p "$CFG_RO"
 printf 'req1 %s\n' "$(awk '{print $1, $2}' "$ST1/worker_ed25519.pub")" > "$CFG_RO/allowed_signers"
-printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1"}\n' > "$CFG_RO/config.json"
+printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1", "disk_cap_gb": 1e6}\n' > "$CFG_RO/config.json"
 cp "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers"
 chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers" "$CFG_RO/config.json"
 chmod 0555 "$CFG_RO"
@@ -735,7 +738,7 @@ open(allowed_ro, 'w').write('req1 ' + pub_req + '\n')
 open(os.path.join(ro_cfg_dir, 'owner_signers'), 'w').write('owner1 ' + pub_own + '\n')
 os.chmod(os.path.join(ro_cfg_dir, 'owner_signers'), 0o444)
 open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')],
-                                       'wall_ro': [os.path.join(tmp, 'fake-bin')]}) + '\n')
+                                       'wall_ro': [os.path.join(tmp, 'fake-bin')], 'disk_cap_gb': 1e6}) + '\n')
 os.chmod(owners_ro, 0o444)
 os.chmod(allowed_ro, 0o444)
 os.chmod(cfg_run_as, 0o444)

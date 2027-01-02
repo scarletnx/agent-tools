@@ -90,7 +90,7 @@ chmod +x "$T/bin/cmake" "$T/bin/ctest" "$T/bin/ninja"
 for f in git ssh-keygen python3 du ps uname env sh cat chmod rm cp; do ln -s "$(command -v $f)" "$T/few/$f"; done
 
 cat > "$T/run.py" <<'PY'
-import hashlib, http.server, json, os, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.request
+import hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.request
 tools, T = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -176,8 +176,12 @@ cfg = T + '/cfg'
 write(cfg + '/owners_signers', 'owner ' + pub('owner') + '\n')
 write(cfg + '/allowed_signers', 'asker namespaces="xspe-swarm-job" ' + pub('asker') + '\nlate namespaces="xspe-swarm-job" ' + pub('late') + '\n')
 write(cfg + '/owner_signers', 'owner namespaces="xspe-swarm-revoked" ' + pub('owner') + '\n')
-write(cfg + '/config.json', json.dumps({'wall_ro': [T + '/bin']}))
-write(cfg + '/open.json', json.dumps({'wall_ro': [T + '/bin', st]}))
+# This filesystem is the machine's own, so as large as it is here; and root makes the real cgroup (test-swarm-limits.sh)
+write(cfg + '/config.json', json.dumps({'wall_ro': [T + '/bin'], 'disk_cap_gb': 1e6}))
+write(cfg + '/small.json', json.dumps({'wall_ro': [T + '/bin'], 'disk_cap_gb': shutil.disk_usage(T).total / 2**30 / 2}))
+write(T + '/cage/task/memory.max', '4000000000')
+write(T + '/cage/task/cgroup.procs', '')
+write(cfg + '/open.json', json.dumps({'wall_ro': [T + '/bin', st], 'disk_cap_gb': 1e6}))
 for n in os.listdir(cfg):
     os.chmod(cfg + '/' + n, 0o444)
 os.chmod(cfg, 0o555)
@@ -202,7 +206,7 @@ try:
         'port': port, 'hidden': [key, st, home + '/.netrc', T + '/keys/owner', T + '/victim', wd + '/logs', wd + '/zone.json', wd + '/parked', cfg],
         'fixed': [wd + '/official', wd + '/official/src', wd + '/official/repo.git', T + '/bin', wd]}))
     env = dict(os.environ, PATH=T + '/bin:' + T + '/home/bin:/usr/bin:/bin:/opt/mine', LANG='pt_BR.UTF-8', LC_TIME='pt_BR.UTF-8', TZ='America/Sao_Paulo', LOCK_JOIN_TEST='1', SWARM_TEST_ALLOW_OWNER_PATHS='1',
-               LOCK_JOIN_FAKE_MEM_AVAIL_GB='18.0', LOCK_JOIN_FAKE_DISK_FREE_GB='50.0', MY_SECRET='x')
+               LOCK_JOIN_FAKE_MEM_AVAIL_GB='18.0', LOCK_JOIN_FAKE_DISK_FREE_GB='50.0', MY_SECRET='x', SWARM_TEST_CAGE=T + '/cage')
 
     def work(config='config.json', **more):
         r = subprocess.run([sys.executable, T + '/tools/lock.py', 'join', '--once', '--config', cfg + '/' + config, '--board', url, '--git-url', up,
@@ -228,6 +232,10 @@ try:
     state = lambda: next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)['state']
     rc, out = work(PATH=T + '/few')
     ok('without bwrap the worker ends, says so, and takes no task', rc == 2 and 'bubblewrap is missing' in out and state() == 'open', (rc, out, state()))
+    rc, out = work(SWARM_TEST_CAGE=T + '/none')
+    ok('... nor without a limit for the memory of a task', rc == 2 and 'all the memory' in out and state() == 'open', (rc, out, state()))
+    rc, out = work('small.json')
+    ok('... nor where a task could fill more of the disk than disk_cap_gb', rc == 2 and 'Tasks could fill' in out and state() == 'open', (rc, out, state()))
     rc, out = work('open.json')
     ok('with its key where tasks may read, too', rc == 2 and state() == 'open', (rc, out, state()))
 
@@ -239,6 +247,16 @@ try:
     job = next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)
     ok('a name that nobody asked for is not in the result', list(job['results'][0]['tests']) == ['t-one'] and job['results'][0]['total'] == 1, job)
     ok('no step knows the language, the time zone or the folders of who owns the machine', all(s['of'] == {'LANG': 'C.UTF-8', 'TZ': 'UTC', 'PATH': T + '/bin:/usr/bin:/bin'} for s in steps), steps[0]['of'])
+    # As the kernel would: the tests are killed, and the cgroup counts it
+    write(T + '/oom/bwrap', '#!/bin/sh\n"%s" "$@" || exit\ncase "$*" in *run-tests.py*) echo "oom_kill 1" > "%s/cage/task/memory.events"; exit 137 ;; esac\n' % (shutil.which('bwrap'), T))
+    os.chmod(T + '/oom/bwrap', 0o755)
+    n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'names', 't-one', T + '/keys/asker')[0])['job_id']
+    rc, out = work(PATH=T + '/oom:' + env['PATH'])
+    db = sqlite3.connect('file:%s/board.db?mode=ro' % T, uri=True)
+    got = db.execute('SELECT status FROM results WHERE job_id = ?', (n,)).fetchall()
+    db.close()
+    ok('a task that the kernel stopped for its memory did not fail: this machine could not run it, and another may', got == [('aborted_low_ram',)]
+       and 'more than the 3.7 GB of memory' in out and next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)['state'] == 'open', (got, out[-900:]))
     for s in steps:
         ok('%s: reads no key, state or other folder, reaches nobody, sees nothing of the worker\'s environment' % s['step'],
            not (s['read'] or s['net'] or s['env']), s)
@@ -289,10 +307,14 @@ try:
     def stay(key, seconds):
         p = subprocess.Popen([sys.executable, T + '/tools/lock.py', 'join', '--config', cfg + '/config.json', '--board', url, '--git-url', up, '--poll-sec', '1',
                               '--allowed-signers', cfg + '/allowed_signers', '--key', key, '--state-dir', st, '--work-dir', wd, '--worker-id', 'w1'],
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+                             stdout=open(T + '/stays', 'w'), stderr=subprocess.STDOUT, env=env)
+        end = time.monotonic() + 60
+        while 'started worker' not in open(T + '/stays').read() and time.monotonic() < end and p.poll() is None:
+            time.sleep(0.1)
         time.sleep(seconds)
         p.terminate()
-        return p.communicate(timeout=60)[0]
+        p.wait(60)
+        return open(T + '/stays').read()
 
     out = stay(key, 6)
     ok('a worker asks for it once, and not at each look', out.count('claim job #%d declined (409: not_available)' % n) == 1, out)

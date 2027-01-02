@@ -15,7 +15,7 @@
 #
 #   --dry-run                only say what would be done (also with --remove)
 #   --dir DIR                where everything goes (/var/db/xspe-swarm, on Linux /var/lib/xspe-swarm)
-#   --disk-gb N              the most that it fills there (60)
+#   --disk-gb N              the most that it takes there (60). Another number later keeps the key, and builds the rest anew
 #   --ram-reserve-gb N       memory that it leaves free (8; less by itself on a small machine with swap)
 #   --allow-gpu CARD|none    the one card that it may use, VENDOR:DEVICE, or VENDOR alone when one card has it (none)
 #   --asker FILE.pub         your own asking key, so that this machine does your tasks too
@@ -26,10 +26,14 @@
 # What it makes, and nothing else:
 #   the user xspejoin        no password, no login, no group but its own
 #   DIR/tools, DIR/etc       root's, read-only for the worker: these scripts, its settings, and whose tasks it takes
-#   DIR/home                 the worker's: its key, its clone of xspe, builds, caches, log
+#   DIR/home                 the worker's: its key, its clone of xspe, builds, caches, log. It is a filesystem of --disk-gb in
+#                            the file DIR/home.img, so that no task fills the machine's disk; or your own, when you mounted
+#                            one there before (a partition, or a dataset with a quota)
 #   DIR/wall, a jail         FreeBSD, from --start on: the jail without network where the tasks run, its mounts and its
-#                            devfs ruleset (names that were free, noted in DIR/etc/made). On Linux bubblewrap makes the
-#                            same for each task, without root
+#                            devfs ruleset (names that were free, noted in DIR/etc/made). The kernel must count memory:
+#                            kern.racct.enable=1 in /boot/loader.conf. On Linux bubblewrap makes the same for each task,
+#                            without root
+#   the cgroup xspe-swarm    Linux, from --start on: the kernel stops a task there that takes more memory than it may
 #   the card's render node   with --allow-gpu: xspejoin's until the next reboot (--start gives it again)
 #
 # The worker opens no port: it asks the board by https, runs only tasks signed by a key in DIR/etc/allowed_signers, and
@@ -49,16 +53,18 @@ OS=$(uname -s)
 say() { printf '%s\n' "$*"; }
 die() { printf 'swarm-join: %s\n' "$*" >&2; exit 1; }
 
-# One line of sh as the worker, with nothing of root's environment. Python, because su differs on the two systems.
+# One line of sh as the worker, with nothing of root's environment; $2: the cgroup that it goes into before. Python,
+# because su differs on the two systems.
 as_worker() {
     python3 -I -c '
 import os, pwd, sys
 p = pwd.getpwnam(sys.argv[1])
+if sys.argv[3]: open(sys.argv[3] + "/cgroup.procs", "w").write("0")
 os.initgroups(p.pw_name, p.pw_gid); os.setgid(p.pw_gid); os.setuid(p.pw_uid)
 os.chdir("/")
 os.execve("/bin/sh", ["sh", "-c", sys.argv[2]],
           {"HOME": p.pw_dir, "TMPDIR": p.pw_dir + "/tmp", "LANG": "C.UTF-8", "PATH": os.environ["PATH"]})
-' "$WHO" "$1"
+' "$WHO" "$1" "${2:-}"
 }
 
 # A value of config.json, empty when it has none
@@ -145,7 +151,7 @@ processes() {
 check_tools() {
     lack='' pkgs=''
     need="python3 git cmake ninja ssh-keygen cc"
-    [ "$OS" = FreeBSD ] || need="$need bwrap"
+    [ "$OS" = FreeBSD ] || need="$need bwrap mkfs.ext4"
     [ "$GPU" = none ] || need="$need vulkaninfo"
     for p in 'FreeBSD pkg install' 'apt-get apt-get install' 'dnf dnf install' 'pacman pacman -S' 'emerge emerge' ''; do
         sys=${p%% *}
@@ -162,6 +168,8 @@ check_tools() {
             FreeBSD:cc) k=llvm ;;
             *:cc) k=clang ;;
             *:bwrap) k=bubblewrap ;;
+            emerge:mkfs.ext4) k=sys-fs/e2fsprogs ;;
+            *:mkfs.ext4) k=e2fsprogs ;;
             *:vulkaninfo) k=vulkan-tools ;;
             *) k=$t ;;
         esac
@@ -191,9 +199,15 @@ check_dir() {
 ours() { [ -f "$DIR/etc/made" ]; }
 made() { ours && grep -qx "$1" "$DIR/etc/made"; }
 
-# The jail of a FreeBSD machine: swarm_wall.py makes it and takes it away, as root. Linux needs none.
+# What needs root of the wall, and of what a task may take: the jail of a FreeBSD machine, the cgroup of a Linux one, and the
+# filesystem of DIR/home. swarm_wall.py makes them and takes them away.
 wall() { python3 -I -B "$DIR/tools/swarm_wall.py" "$@"; }
-jail_down() { ! grep -q '^jail ' "$DIR/etc/made" || wall down "$DIR"; }
+jail_down() {
+    ! grep -q '^jail ' "$DIR/etc/made" || wall down "$DIR"
+    ! grep -q '^cgroup ' "$DIR/etc/made" || wall cage-down "$DIR"
+}
+# DIR/home is a filesystem that somebody mounted there himself
+his_disk() { ! grep -qs '^image ' "$DIR/etc/made" && python3 -I -c 'import os, sys; sys.exit(not os.path.ismount(sys.argv[1]))' "$DIR/home"; }
 
 # `KIND KEY` of a public key's file
 public_key() {
@@ -223,7 +237,8 @@ set_up() {
     check_number --disk-gb "$DISK"
     [ -z "$RAM" ] || check_number --ram-reserve-gb "$RAM"
     check_tools
-    ours || [ -z "$(ls -A "$DIR" 2>/dev/null)" ] || die "$DIR has files that are not this script's: choose another --dir"
+    ours || [ -z "$(ls -A "$DIR" 2>/dev/null | { if his_disk; then grep -vx home; else cat; fi; })" ] ||
+        die "$DIR has files that are not this script's: choose another --dir"
     made user || ! { id "$WHO" || getent group "$WHO"; } >/dev/null 2>&1 ||
         die "a user or group $WHO is here already, and not from this script (or from another --dir)"
     for f in $FILES; do [ -f "$SRC/$f" ] || die "$SRC/$f is missing: run this from a whole clone of agent-tools"; done
@@ -258,8 +273,10 @@ EOF
     say "  files   $DIR/tools and $DIR/etc, root's own and read-only for $WHO"
     say "  wall    each task runs without network and sees only its checkout, one folder to write in, and the system's programs$(
         [ "$OS" != FreeBSD ] || say ": in a jail that --start makes")"
-    say "  disk    at most $DISK GB in $DIR/home ($(df -Pk "$near" | awk 'NR == 2 {printf "%.1f", $4 / 1048576}') GB free now; it takes no task under 5)"
-    say "  memory  it leaves ${RAM:-8} GB free$([ -n "$RAM" ] || say ", or less on a small machine with swap")"
+    if his_disk; then say "  disk    $DIR/home, which is a filesystem of its own already"
+    else say "  disk    at most $DISK GB, in the file $DIR/home.img, mounted on $DIR/home ($(df -Pk "$near" | awk 'NR == 2 {printf "%.1f", $4 / 1048576}') GB free now)"
+    fi
+    say "  memory  it leaves ${RAM:-8} GB free$([ -n "$RAM" ] || say ", or less on a small machine with swap"); the kernel stops a task that wants more"
     say "  tasks   signed by $(say "$askers
 $own" | awk 'NF {printf "%s%s", s, $1; s = ", "}'), and only commits of xspe's own branches"
     say "  cards   ${line:-none}$([ -z "$line" ] || say ", and no other") (here: $(cards | tr '\n' ';' | sed 's/;$//; s/;/; /g'))"
@@ -288,10 +305,10 @@ $own" | awk 'NF {printf "%s%s", s, $1; s = ", "}'), and only commits of xspe's o
         fi
     fi
     install -d -o 0 -g 0 -m 755 "$DIR/tools"
-    install -d -o "$WHO" -g "$WHO" -m 700 "$DIR/home"
 
-    # Scripts and settings
+    # Scripts, where they write, and settings
     [ "$SRC" = "$DIR/tools" ] || for f in $FILES; do install -o 0 -g 0 -m 444 "$SRC/$f" "$DIR/tools/$f"; done
+    wall disk "$DIR" "$WHO" "$DISK" $([ -z "$(running)" ] || say --busy)
     say "$own" > "$DIR/etc/asker"
     say "$askers
 $own" > "$DIR/etc/allowed_signers"
@@ -338,6 +355,7 @@ start() {
     ours || die "not set up in $DIR"
     pid=$(running)
     [ -z "$pid" ] || die "it runs already (process $pid)"
+    wall disk "$DIR" "$WHO" "$(conf disk_cap_gb)"
     give_card
     # A stop that was asked for while nothing ran would end this one at once. What killed tests left in tmp goes too.
     as_worker "cd $DIR/home && rm -rf tmp && rm -f $STATE/stop && mkdir tmp && { [ ! -f worker.log ] || mv worker.log worker.log.old; }"
@@ -348,7 +366,8 @@ start() {
         wall up "$DIR" "$WHO" "$DIR/home/work" "$@"
         pid=$(wall launch "$DIR" "$WHO" "$DIR/home/worker.log" -- $JOIN --config "$DIR/etc/config.json")
     else
-        pid=$(as_worker "cd $DIR/home && { setsid nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }")
+        wall cage "$DIR" "$WHO"
+        pid=$(as_worker "cd $DIR/home && { setsid nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }" "$(sed -n 's/^cgroup //p' "$DIR/etc/made")/worker")
     fi
     n=0
     while [ $n -lt 30 ] && [ "$(running)" != "$pid" ] && kill -0 "$pid" 2>/dev/null; do n=$((n + 1)); sleep 1; done
@@ -374,7 +393,8 @@ remove() {
     say "swarm-join: this stops the worker, and takes away"
     made user && say "  the user $WHO and its group"
     say "  $DIR/tools, $DIR/etc and $DIR/home$(made dir && say ", and $DIR itself")"
-    sed -n "s|^jail \(.*\)|  the jail \1, and its mounts in $DIR/wall|p; s|^devfs |  the devfs ruleset |p" "$DIR/etc/made"
+    sed -n "s|^jail \(.*\)|  the jail \1, and its mounts in $DIR/wall|p; s|^devfs |  the devfs ruleset |p; s|^cgroup |  the cgroup |p
+            s|^image \(.*\)|  \1, the filesystem of $DIR/home|p" "$DIR/etc/made"
     say "Tell us to revoke its key: $(ssh-keygen -lf "$STATE/worker_ed25519.pub" 2>/dev/null | awk '{print $2}')"
     [ -z "$DRY" ] || exit 0
     if made user && id "$WHO" >/dev/null 2>&1; then
@@ -393,7 +413,8 @@ remove() {
     fi
     ! made user || drop_group
     whole=''; made dir && whole=1
-    rm -rf "${DIR:?}/tools" "${DIR:?}/home"
+    if his_disk; then find "${DIR:?}/home" -xdev -mindepth 1 -delete; whole=''; else ! grep -q '^image ' "$DIR/etc/made" || wall disk-down "$DIR"; rm -rf "${DIR:?}/home"; fi
+    rm -rf "${DIR:?}/tools"
     rm -rf "${DIR:?}/etc"
     [ -z "$whole" ] || rmdir "$DIR" || die "$DIR has files that are not this script's: left as they are"
     say "Done."

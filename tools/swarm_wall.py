@@ -6,10 +6,18 @@ worker's, no network, no card but the one allowed; and no process of it is left 
 
 Linux: bubblewrap, a new one for each step. FreeBSD: one jail. Root makes it (swarm-join.sh --start) and starts two
 programs, the worker outside and `serve` inside, with a socket between them that nobody else has; nothing of root's stays
-on the machine itself. A machine with neither has no wall, and its worker takes no task.
+on the machine itself. A machine with neither has no wall, and its worker takes no task. Nor does one where a task could
+take all the memory or fill the disk: the kernel keeps them to a part of each (a cgroup, or rctl for the jail; and a
+filesystem of the worker's own, of the size that the machine's owner gave).
 
 The worker (lock_join.py) uses wall_of(), Wall.command(), Wall.prove() and Zone. The commands here are for swarm-join.sh
-(up, down, launch, as root on FreeBSD) and for the wall itself (client; serve, in, junit and look run inside):
+(as root) and for the wall itself (client; serve, in, junit and look run inside):
+
+    swarm_wall.py disk DIR USER GB [--busy]                           DIR/home on a filesystem of GB (--busy: a worker runs)
+    swarm_wall.py disk-down DIR                                       and away with it
+    swarm_wall.py cage DIR USER                                       Linux: make the cgroup that tasks run in
+    swarm_wall.py cage-down DIR                                       and take it away
+  FreeBSD:
 
     swarm_wall.py up DIR USER WORK [--card NODE]... [--ro PATH]...    make the jail; DIR/etc/made gets what is made
     swarm_wall.py launch DIR USER LOG -- WORKER...                    start `serve` in it, and the worker with the socket
@@ -54,6 +62,8 @@ INSIDE = '/wall'                 # where this file and shared-test.py are, insid
 OWN = ('swarm_wall.py', 'shared-test.py')
 TMP_SHARE = 4                    # /tmp, inside, is memory: at most this part of the machine's
 PROCS_A_CPU = 256                # the most processes a task may have, for each processor
+CAGE = '/sys/fs/cgroup/xspe-swarm'
+NEAR = 0.9                       # a task in the jail that failed with this part of its memory in use ran out of it
 REQUEST_MAX = 1 << 20            # a request to `serve`: a command and a folder
 WALL_GONE = 97                   # what `client` ends with when nobody answers
 
@@ -164,6 +174,10 @@ class Wall:
         """The most memory that the last command's processes had at one time, where the worker cannot see them itself"""
         return 0
 
+    def ran_out(self, _peak_kb):
+        """Whether the kernel stopped something of the last command for its memory. Then it says nothing of the commit."""
+        return False
+
 
 class Bubblewrap(Wall):
     def __init__(self, *args, **kw):
@@ -171,6 +185,25 @@ class Bubblewrap(Wall):
         self.bwrap = shutil.which('bwrap')
         if not self.bwrap:
             raise NoWall('bubblewrap is missing (the package is called bubblewrap): a task runs behind it or not at all')
+        self.cage = os.environ.get('SWARM_TEST_CAGE', CAGE)
+        try:
+            with open(self.cage + '/task/memory.max', encoding='ascii') as f:
+                self.most = int(f.read())
+        except (OSError, ValueError):       # not there, or "max"
+            raise NoWall('nothing keeps a task from taking all the memory: start the worker with swarm-join.sh --start, which '
+                         'makes the cgroup %s for it' % self.cage) from None
+        self.kills = self._kills()
+
+    def _kills(self):
+        try:
+            with open(self.cage + '/task/memory.events', encoding='ascii') as f:
+                return sum(int(n) for k, n in (ln.split() for ln in f) if k == 'oom_kill')
+        except OSError:
+            return 0
+
+    def ran_out(self, _peak_kb):
+        was, self.kills = self.kills, self._kills()
+        return self.kills > was
 
     def why_not(self):
         on = '/proc/sys/kernel/apparmor_restrict_unprivileged_userns'
@@ -202,7 +235,9 @@ class Bubblewrap(Wall):
             a += ['--ro-bind', p, p]
         for p in self.write:
             a += ['--bind', p, p]
-        return a + ['--remount-ro', '/', '--chdir', cwd, '--'] + argv
+        # Into the cage first: what does not get there does not run
+        return (['/bin/sh', '-c', 'echo 0 > "$0" && exec "$@"', self.cage + '/task/cgroup.procs'] + a
+                + ['--remount-ro', '/', '--chdir', cwd, '--'] + argv)
 
 
 class Jail(Wall):
@@ -212,6 +247,7 @@ class Jail(Wall):
         if not fd.isdigit():
             raise NoWall('the jail for the tasks is not there: start the worker with swarm-join.sh --start')
         self.fds = (int(fd),)
+        self.most = int(os.environ['XSPE_WALL_MEMORY'])
 
     def _command(self, argv, cwd, env):
         return [sys.executable, '-I', '-B', os.path.join(HERE, 'swarm_wall.py'), 'client', str(self.fds[0]), cwd, '--',
@@ -227,6 +263,9 @@ class Jail(Wall):
                 return struct.unpack('>q', mine.recv(8, socket.MSG_WAITALL))[0]
             except (OSError, struct.error) as e:
                 raise NoWall('the jail does not say what the last command had in memory: %s' % e)
+
+    def ran_out(self, peak_kb):
+        return peak_kb * 1024 > self.most * NEAR        # rctl kills, and tells nobody
 
 
 def wall_of(ro, write, hide, cards=()):
@@ -542,7 +581,7 @@ def serve_one(step, out, uid, gid, roots):
         done, status, used = os.wait4(pid, os.WNOHANG)
         if not done:
             if time.monotonic() >= look:
-                peak, look = max(peak, jail_kb()), time.monotonic() + 1
+                peak, look = max(peak, jail_kb()), time.monotonic() + 0.3
             try:
                 step.recv(1)         # a byte, or the end: the worker wants no more of it
                 os.kill(pid, signal.SIGKILL)
@@ -569,15 +608,10 @@ def clean():
         subprocess.run(['posixshmcontrol', 'rm', path], capture_output=True)
 
 
-# ---------------------------------------------------------------- FreeBSD: the jail, as root
+# ---------------------------------------------------------------- as root: what a task may take of the disk and the memory
 
 def run(*argv, **kw):
     return subprocess.run(argv, check=True, stdout=subprocess.PIPE, text=True, **kw).stdout
-
-
-def mounts_under(top):
-    """The folders that something is mounted on at or under TOP, the last mounted first"""
-    return [f[1] for f in (ln.split() for ln in run('mount', '-p').splitlines()) if is_under(f[1], top)][::-1]
 
 
 def made(folder, kind):
@@ -586,8 +620,184 @@ def made(folder, kind):
 
 
 def note(folder, kind, value):
-    with open(folder + '/etc/made', 'a', encoding='ascii') as f:
-        f.write('%s %s\n' % (kind, value))
+    if value not in made(folder, kind):
+        with open(folder + '/etc/made', 'a', encoding='ascii') as f:
+            f.write('%s %s\n' % (kind, value))
+
+
+def unnote(folder, *kinds):
+    path = folder + '/etc/made'
+    with open(path, encoding='ascii') as f:
+        keep = [ln for ln in f if ln.split(' ')[0] not in kinds]
+    with open(path + '.new', 'w', encoding='ascii') as f:
+        f.writelines(keep)
+    os.replace(path + '.new', path)
+
+
+def task_memory(folder):
+    """The bytes that a task may have: all but what the machine's owner keeps free, and never less than half"""
+    sys.path.insert(0, HERE)
+    import lock_join
+    with open(folder + '/etc/config.json', encoding='utf-8') as f:
+        cfg = json.load(f)
+    ram = lock_join.probe_ram()
+    keep = cfg.get('ram_reserve_gb')
+    if keep is None:
+        keep = lock_join.default_ram_thresholds(ram['total_gb'], ram['swap_gb'])[0]
+    return int(max(ram['total_gb'] - keep, ram['total_gb'] / 2) * 2**30)
+
+
+def put(path, text):
+    try:
+        with open(path, 'w', encoding='ascii') as f:
+            f.write(text)
+    except OSError as e:
+        sys.exit('swarm_wall: no limit for what tasks take of the memory, so nothing starts: "%s" into %s: %s' % (text, path, e.strerror))
+
+
+def cage(folder, user, most=None):
+    """The cgroup CAGE/task, which the worker's commands go into and which the kernel keeps to MOST bytes, and CAGE/worker for
+    the worker. The user may move what is his into `task` and changes nothing else: the limits are root's."""
+    top, who = os.path.dirname(CAGE), pwd.getpwnam(user)
+    try:
+        with open(top + '/cgroup.controllers', encoding='ascii') as f:
+            lack = {'memory', 'pids'} - set(f.read().split())
+    except OSError:
+        sys.exit('swarm_wall: there are no cgroups of version 2 in %s (CONFIG_CGROUPS, and a mount of the type cgroup2): nothing '
+                 'would keep a task from taking all the memory, so nothing starts' % top)
+    if lack:
+        sys.exit('swarm_wall: the cgroups here do not count: %s (the kernel was built or started without). Nothing would keep a '
+                 'task from taking all of it, so nothing starts' % ' and '.join(sorted(lack)))
+    most = most or task_memory(folder)
+    note(folder, 'cgroup', CAGE)
+    for d in (top, CAGE):
+        os.makedirs(d, 0o755, exist_ok=True)
+        put(d + '/cgroup.subtree_control', '+memory +pids')
+    for d in ('worker', 'task'):
+        os.makedirs(CAGE + '/' + d, 0o755, exist_ok=True)
+    task = CAGE + '/task'
+    put(task + '/memory.max', str(most))
+    put(task + '/memory.oom.group', '1')
+    put(task + '/pids.max', str(PROCS_A_CPU * (os.cpu_count() or 1)))
+    if os.path.exists(task + '/memory.swap.max'):        # not with a kernel that counts no swap
+        put(task + '/memory.swap.max', '0')
+    for p in (CAGE, task):           # to move a process one must be able to write in both
+        os.chown(p + '/cgroup.procs', who.pw_uid, who.pw_gid)
+
+
+def cage_down(folder):
+    for top in made(folder, 'cgroup'):
+        for d in ('/task', '/worker', ''):
+            for _ in range(50):       # a process that just ended is there for a moment
+                try:
+                    os.rmdir(top + d)
+                except FileNotFoundError:
+                    break
+                except OSError:
+                    time.sleep(0.1)
+                    continue
+                break
+    unnote(folder, 'cgroup')
+
+
+def as_user(user, *argv):
+    who = pwd.getpwnam(user)
+    subprocess.run(argv, check=True, cwd='/', user=who.pw_uid, group=who.pw_gid, extra_groups=[], env={'PATH': os.environ['PATH']})
+
+
+def md_of(image):
+    """FreeBSD: the device that IMAGE is, in a list; empty, and mdconfig fails, when it is none"""
+    return subprocess.run(['mdconfig', '-l', '-f', image], capture_output=True, text=True).stdout.split()
+
+
+def mount_image(image, where, new=False):
+    if FREEBSD:
+        dev = '/dev/' + (md_of(image) or [run('mdconfig', '-a', '-t', 'vnode', '-f', image).strip()])[0]
+        if new:
+            run('newfs', '-U', '-t', dev)
+        run('mount', '-o', 'nosuid,noatime', dev, where)
+    else:
+        if new:
+            run('mkfs.ext4', '-q', '-F', '-m', '0', image)
+        run('mount', '-o', 'loop,nosuid,nodev,noatime,discard', image, where)
+
+
+def unmount_image(image, where):
+    if os.path.ismount(where):
+        run('umount', where)
+    for dev in md_of(image) if FREEBSD else ():
+        run('mdconfig', '-d', '-u', dev)
+
+
+def disk(folder, user, gb, busy=False):
+    """DIR/home, all that the worker and its tasks write, as a filesystem of GB in the file DIR/home.img. One that somebody
+    mounted there himself, a dataset with a quota say, is used as it is when it is not larger."""
+    home, image, want = folder + '/home', folder + '/home.img', int(float(gb) * 2**30)
+    who = pwd.getpwnam(user)
+    if os.path.ismount(home) and not made(folder, 'image'):
+        size = shutil.disk_usage(home).total
+        if size > want * 1.1:
+            sys.exit('swarm_wall: %s is a filesystem of %.1f GB, and tasks can fill all of it: give it a quota of %s GB, or say '
+                     '--disk-gb %d' % (home, size / 2**30, gb, size / 2**30 + 1))
+        os.chown(home, who.pw_uid, who.pw_gid)
+        os.chmod(home, 0o700)
+        return
+    have = os.stat(image).st_size if made(folder, 'image') and os.path.exists(image) else -1
+    if have == want:
+        if not os.path.ismount(home):
+            mount_image(image, home)
+        return
+    if busy:
+        sys.exit('swarm_wall: %s GB is another limit than the one of now: --stop the worker first' % gb)
+    left = shutil.disk_usage(folder).free + (os.stat(image).st_blocks * 512 if have >= 0 else 0)
+    if left < want:
+        sys.exit('swarm_wall: %s GB for the swarm, and %s has %.1f free: say less with --disk-gb' % (gb, folder, left / 2**30))
+    # New, or of another size, or from before there was a limit: the key and the settings go over, the rest is built again
+    new = image + '.new'
+    unmount_image(new, home + '.new')
+    remove(new)
+    note(folder, 'image', image)
+    with open(new, 'w') as f:
+        os.chmod(f.fileno(), 0o600)
+        f.truncate(want)
+    os.makedirs(home + '.new', 0o755, exist_ok=True)
+    try:
+        mount_image(new, home + '.new', new=True)
+    except (OSError, subprocess.CalledProcessError) as e:
+        unmount_image(new, home + '.new')
+        os.rmdir(home + '.new')
+        remove(new)
+        sys.exit('swarm_wall: no filesystem of %s GB can be made here (%s), so nothing would keep tasks from filling the disk. '
+                 'Mount one of your own on %s: a partition, or a dataset with a quota' % (gb, e, home))
+    os.chown(home + '.new', who.pw_uid, who.pw_gid)
+    os.chmod(home + '.new', 0o700)
+    if have >= 0 and not os.path.ismount(home):
+        mount_image(image, home)
+    if os.path.isdir(home + '/state'):
+        as_user(user, 'cp', '-pPR', home + '/state', home + '.new/')     # as he: root follows no name in a folder of his
+    unmount_image(image, home)
+    unmount_image(new, home + '.new')
+    os.rmdir(home + '.new')
+    os.replace(new, image)
+    remove(home)
+    os.mkdir(home, 0o755)
+    mount_image(image, home)
+
+
+def disk_down(folder):
+    for image in made(folder, 'image'):
+        for p, where in ((image + '.new', folder + '/home.new'), (image, folder + '/home')):
+            unmount_image(p, where)
+            remove(p)
+        remove(folder + '/home.new')
+    unnote(folder, 'image')
+
+
+# ---------------------------------------------------------------- FreeBSD: the jail, as root
+
+def mounts_under(top):
+    """The folders that something is mounted on at or under TOP, the last mounted first"""
+    return [f[1] for f in (ln.split() for ln in run('mount', '-p').splitlines()) if is_under(f[1], top)][::-1]
 
 
 def free_names():
@@ -601,12 +811,12 @@ def free_names():
             next(str(n) for n in range(5378, 65000) if str(n) not in used))
 
 
-def jail_plan(root, work, cards, extra):
+def jail_plan(root, work, cards, extra, tmp):
     """The jail's mounts: (kind, options, what, where)"""
     plan = [('nullfs', 'ro,nosuid', p, p) for p in system_paths('freebsd')]
     plan += [('nullfs', 'ro,nosuid', p, p) for p in extra]
     plan += [('nullfs', 'ro,nosuid', work + '/official', work + '/official'), ('nullfs', 'rw,nosuid', work + '/zone', work + '/zone'),
-             ('tmpfs', 'rw,nosuid,mode=1777,size=%d' % (memory_bytes() // TMP_SHARE), 'tmpfs', '/tmp')]
+             ('tmpfs', 'rw,nosuid,mode=1777,size=%d' % tmp, 'tmpfs', '/tmp')]
     return [(k, o, a, root + b) for k, o, a, b in plan]
 
 
@@ -614,6 +824,9 @@ def up(folder, user, work, cards, extra):
     who = pwd.getpwnam(user)
     root = folder + '/wall'
     down(folder)
+    if subprocess.run(['sysctl', '-n', 'kern.racct.enable'], capture_output=True, text=True).stdout.strip() != '1':
+        sys.exit('swarm_wall: the kernel counts no jail\'s memory, so nothing would keep a task from taking all of it, and nothing '
+                 'starts. Put kern.racct.enable=1 into /boot/loader.conf, and start the machine again')
     name, rules = free_names()
     note(folder, 'jail', name)
     note(folder, 'devfs', rules)
@@ -634,7 +847,9 @@ def up(folder, user, work, cards, extra):
     for d in ('official', 'zone'):
         # as the worker: root follows no name in a folder of his
         subprocess.run(['install', '-d', '-m', '700', work + '/' + d], check=True, user=who.pw_uid, group=who.pw_gid, extra_groups=[])
-    for kind, opts, what, where in jail_plan(root, work, cards, extra):
+    most = task_memory(folder)
+    # /tmp counts for nobody: it gets half of what the processes leave
+    for kind, opts, what, where in jail_plan(root, work, cards, extra, min(memory_bytes() // TMP_SHARE, (memory_bytes() - most) // 2)):
         os.makedirs(where, 0o755, exist_ok=True)
         run('mount', '-t', kind, '-o', opts, what, where)
     for rule in [['hide']] + [['path', p, 'unhide'] for p in ('null', 'zero', 'full', 'random', 'urandom', 'fd', 'fd/*', 'stdin',
@@ -646,7 +861,10 @@ def up(folder, user, work, cards, extra):
         'devfs_ruleset=' + rules, 'securelevel=3', 'sysvmsg=disable', 'sysvsem=disable', 'sysvshm=disable', 'allow.noset_hostname',
         'allow.nosysvipc', 'allow.noraw_sockets', 'allow.nochflags', 'allow.nomount', 'allow.noread_msgbuf')
     run('jexec', name, '/sbin/ifconfig', 'lo0', 'inet', '127.0.0.1/8', 'up')
-    limits(name)
+    # memoryuse:deny refuses nothing in FreeBSD 15 (1.2 GB used under a limit of 0.5), and swapuse counts what a program only
+    # reserves, which Lisp does by the GB. sigkill comes within a second.
+    for rule in ('memoryuse:sigkill=%d' % most, 'maxproc:deny=%d' % (PROCS_A_CPU * os.cpu_count())):
+        run('rctl', '-a', 'jail:%s:%s' % (name, rule))
 
 
 def card_rules(cards, uid):
@@ -657,15 +875,6 @@ def card_rules(cards, uid):
         for p in {os.path.relpath(node, '/dev'), os.path.relpath(os.path.realpath(node), '/dev')}:
             rules += [['path', os.path.dirname(p), 'unhide'], ['path', p, 'unhide', 'user', str(uid), 'mode', '600']]
     return rules
-
-
-def limits(name):
-    if subprocess.run(['sysctl', '-n', 'kern.racct.enable'], capture_output=True, text=True).stdout.strip() != '1':
-        print("  note: the kernel counts no jail's memory and processes (kern.racct.enable=1 in /boot/loader.conf, and a reboot, "
-              "turns that on): the worker alone watches over its tasks' memory")
-        return
-    for rule in ('memoryuse:deny=%d' % (memory_bytes() * 3 // 4), 'maxproc:deny=%d' % (PROCS_A_CPU * os.cpu_count())):
-        run('rctl', '-a', 'jail:%s:%s' % (name, rule))
 
 
 def down(folder):
@@ -688,11 +897,7 @@ def down(folder):
         for f in files if d in (root + '/etc', root + '/var/run', root + INSIDE) else ():
             os.unlink(d + '/' + f)
         os.rmdir(d)
-    path = folder + '/etc/made'
-    keep = [ln for ln in open(path, encoding='ascii') if not ln.startswith(('jail ', 'devfs '))]
-    with open(path + '.new', 'w', encoding='ascii') as f:
-        f.writelines(keep)
-    os.replace(path + '.new', path)
+    unnote(folder, 'jail', 'devfs')
 
 
 def launch(folder, user, log, worker):
@@ -724,7 +929,7 @@ def launch(folder, user, log, worker):
 
     p = subprocess.Popen(worker, stdin=null, preexec_fn=as_user, pass_fds=(ours.fileno(),), start_new_session=True, cwd='/',
                          env={'HOME': who.pw_dir, 'TMPDIR': who.pw_dir + '/tmp', 'LANG': 'C.UTF-8', 'PATH': os.environ['PATH'],
-                              'XSPE_WALL_FD': str(ours.fileno())})
+                              'XSPE_WALL_FD': str(ours.fileno()), 'XSPE_WALL_MEMORY': str(task_memory(folder))})
     print(p.pid)
 
 
@@ -747,6 +952,14 @@ def main(args):
         up(*args[:3], cards, extra)
     elif do == 'down':
         down(args[0])
+    elif do == 'disk':
+        disk(args[0], args[1], args[2], '--busy' in args[3:])
+    elif do == 'disk-down':
+        disk_down(args[0])
+    elif do == 'cage':
+        cage(args[0], args[1])
+    elif do == 'cage-down':
+        cage_down(args[0])
     else:
         sys.exit(__doc__)
     return 0
