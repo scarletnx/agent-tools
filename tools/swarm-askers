@@ -1,0 +1,5 @@
+# Who may ask the swarm's machines for work: `NAME KEY`, OpenSSH's allowed_signers format, public keys only.
+# tools/swarm-join.sh copies this file to a machine, and adds the machine owner's own key there (--asker).
+# A line taken out here counts on a machine once its owner runs swarm-join.sh again.
+aogo ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPgQ0vRzd+bM7wwOzc4DgtFtFZSienYHFYa+ru4YJTK4
+geshina ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIEw7RwlrTJKXPVL4IT07TklGwuKfY17nD9KFEn3xoHhr
