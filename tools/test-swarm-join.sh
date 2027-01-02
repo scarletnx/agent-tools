@@ -9,7 +9,7 @@ set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 fail=0
-check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; sed 's/^/     | /' <<<"${out:-}" | head -25; fail=1; fi; }
+check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; sed 's/^/     | /' <<<"${out:-}" | head -40; fail=1; fi; }
 has() { grep -qF -- "$1" <<<"$2"; }
 
 if [ -z "${SWARM_JOIN_ROOM:-}" ]; then
@@ -104,11 +104,11 @@ def makedirs(path, *more, **kw):
     _makedirs(path, *more, **kw)
     if path.startswith('/sys/fs/cgroup'):
         open(path + '/cgroup.procs', 'a').close()
-def rmdir(path):
+def rmdir(path, **kw):
     for n in os.listdir(path) if path.startswith('/sys/fs/cgroup') and os.path.isdir(path) else ():
         if not os.path.isdir(path + '/' + n):
             os.unlink(path + '/' + n)
-    _rmdir(path)
+    _rmdir(path, **kw)
 if __name__ == '__main__':
     os.makedirs, os.rmdir = makedirs, rmdir
 PY
@@ -258,7 +258,7 @@ chown 0 /dev/dri/renderD128; : > $D/home/state/stop   # as after a reboot before
 out=$(sh $J --stop 2>&1)
 check "--stop with no worker" 'has "No worker runs" "$out" && ! at_work'
 out=$(sh $J --start 2>&1); rc=$?; pid=$(cat $D/home/state/worker.pid)
-check "--start, as the user and not as root" '[ $rc = 0 ] && has "The worker runs" "$out" && has "see its address" "$out" && [ "$(stat -c %U /proc/$pid)" = xspejoin ]'
+check "--start, as the user and not as root" '[ $rc = 0 ] && has "The worker runs" "$out" && has "see its address" "$out" && has "(tmpfs) it is a whole one" "$out" && [ "$(stat -c %U /proc/$pid)" = xspejoin ]'
 cg=/sys/fs/cgroup/xspe-swarm; ram=$(awk '/^MemTotal/ {print $2 * 1024}' /proc/meminfo)
 check "the worker is in its cgroup, and that of the tasks has limits that only root changes" '[ "$(cat $cg/worker/cgroup.procs)" = 0 ] &&
     [ "$(cat $cg/task/memory.max)" -lt "$ram" ] && [ "$(cat $cg/task/memory.max)" -ge $((ram / 2 - 4096)) ] && [ "$(own $cg/task/memory.max) $(own $cg/task/cgroup.procs)" = "root 644 xspejoin 644" ] && [ -s $cg/task/pids.max ]'

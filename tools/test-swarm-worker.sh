@@ -90,7 +90,7 @@ chmod +x "$T/bin/cmake" "$T/bin/ctest" "$T/bin/ninja"
 for f in git ssh-keygen python3 du ps uname env sh cat chmod rm cp; do ln -s "$(command -v $f)" "$T/few/$f"; done
 
 cat > "$T/run.py" <<'PY'
-import hashlib, http.server, json, os, shutil, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.request
+import hashlib, http.server, json, os, re, shutil, sqlite3, subprocess, sys, threading, time, urllib.error, urllib.request
 tools, T = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -178,6 +178,7 @@ write(cfg + '/allowed_signers', 'asker namespaces="xspe-swarm-job" ' + pub('aske
 write(cfg + '/owner_signers', 'owner namespaces="xspe-swarm-revoked" ' + pub('owner') + '\n')
 # This filesystem is the machine's own, so as large as it is here; and root makes the real cgroup (test-swarm-limits.sh)
 write(cfg + '/config.json', json.dumps({'wall_ro': [T + '/bin'], 'disk_cap_gb': 1e6}))
+write(cfg + '/tight.json', json.dumps({'wall_ro': [T + '/bin'], 'disk_cap_gb': 1e6, 'disk_floor_gb': 50}))
 write(cfg + '/small.json', json.dumps({'wall_ro': [T + '/bin'], 'disk_cap_gb': shutil.disk_usage(T).total / 2**30 / 2}))
 write(T + '/cage/task/memory.max', '4000000000')
 write(T + '/cage/task/cgroup.procs', '')
@@ -214,13 +215,13 @@ try:
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=dict(env, **more), timeout=120)
         return r.returncode, r.stdout
 
-    def task(sha, tests='t-*', kind='glob'):
+    def task(sha, tests='t-*', kind='glob', config='config.json'):
         """Ask for SHA, let the worker run once: (what the board has of it, each step's probe, the worker's output)"""
         n = ask('/api/v1/jobs', sp.build_signed_job(sha, 'ps1', 'hle', kind, tests, T + '/keys/asker')[0])['job_id']
         log = wd + '/zone/builds/ps1-hle/probe.log'
         if os.path.exists(log):
             os.unlink(log)
-        rc, out = work()
+        rc, out = work(config)
         job = next(j for j in ask('/api/v1/status')['jobs'] if j['job_id'] == n)
         steps = [json.loads(l) for l in open(log)] if os.path.exists(log) else []
         return rc, job, steps, out
@@ -266,14 +267,20 @@ try:
 
     # ---- one branch's files
     _, job, s1, out = task(B1)
-    ok('a branch starts with main\'s caches', job['state'] == 'done' and s1[0]['caches'] == {'main1': 'of main1'}, (s1, out))
-    ok('and with no build of main\'s', s1[0]['old'] == [], s1[0]['old'])
+    main = s1[0]['old']
+    ok('a branch\'s commit starts with main\'s caches and builds', job['state'] == 'done' and s1[0]['caches'] == {'main1': 'of main1'} and main, (s1, out))
+    _, _, s2, _ = task(B1)
+    ok('another task of it has what it left', s2[0]['caches'] == {'main1': 'changed by b1', 'b1': 'of b1'}, s2[0]['caches'])
     _, _, s2, _ = task(B2)
-    ok('a later commit of it has what it left', s2[0]['caches'] == {'main1': 'changed by b1', 'b1': 'of b1'}, s2[0]['caches'])
+    ok('a later commit of the branch has nothing of it, and main\'s again', s2[0]['caches'] == {'main1': 'of main1'} and s2[0]['old'] == main, s2[0])
     _, _, s3, _ = task(C1)
-    ok('another branch has nothing of it', s3[0]['caches'] == {'main1': 'of main1'} and s3[0]['old'] == [], s3[0])
+    ok('nor has another branch', s3[0]['caches'] == {'main1': 'of main1'} and s3[0]['old'] == main, s3[0])
     _, _, s4, _ = task(M2)
     ok('nor has main, whose own is as it was', s4[0]['caches'] == {'main1': 'of main1'}, s4[0]['caches'])
+
+    _, job, s5, out = task(C1, config='tight.json')
+    ok('no room for the copy of main\'s: the task is refused with the number, and another machine may take it',
+       s5 == [] and job['state'] == 'open' and re.search(r'refused job #\d+: .* takes [0-9.]+ GB here, and 0.00 GB are free for it', out), (job, out))
 
     # ---- files for the configure
     write('%s/official/downloads/%s/one.tar.gz' % (wd, pin), one.decode())

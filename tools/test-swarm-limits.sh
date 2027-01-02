@@ -111,6 +111,28 @@ try:
     said = refused(lambda: sw.disk(D, 'nobody', '999999'))
     ok('more than there is, is refused', 'say less with --disk-gb' in said and os.path.ismount(home), said)
 
+    want = 'ufs' if sw.FREEBSD else 'xfs' if shutil.which('mkfs.xfs') and sw.clones(home) else 'ext4'
+    said = sw.copies(home)
+    ok('--start says what a copy of the caches costs here (%s)' % want, sw.filesystem(home) == want and '(%s) it is a %s' % (want, 'clone' if want == 'xfs' else 'whole one') in said, said)
+    if want == 'xfs':
+        def big():
+            with open(home + '/big', 'wb') as f:
+                f.write(os.urandom(600 * MB))
+            os.sync()
+            free = shutil.disk_usage(home).free
+            subprocess.run(['cp', '-a', '--reflink=auto', home + '/big', home + '/too'], check=True)
+            os.sync()
+            return free - shutil.disk_usage(home).free < 20 * MB
+        ok('... and a clone takes next to none', as_he(big) == 'True')
+        which, sw.shutil.which = shutil.which, lambda name: None if name == 'mkfs.xfs' else which(name)
+        sw.disk(D, 'nobody', '1')
+        ok('without mkfs.xfs it is ext4, where a copy is a whole one', sw.filesystem(home) == 'ext4' and not sw.clones(home) and 'XFS makes clones' in sw.copies(home), sw.copies(home))
+        sw.shutil.which = which
+        fs, sw.LINUX_FS = sw.LINUX_FS, (('false',), sw.LINUX_FS[1])
+        sw.disk(D, 'nobody', '1.5')
+        ok('... and also where mkfs.xfs cannot make one', sw.filesystem(home) == 'ext4')
+        sw.LINUX_FS = fs
+
     if not sw.FREEBSD:
         sw.cage(D, 'nobody', 300 * MB)
         as_he(lambda: os.makedirs(home + '/work/zone'))

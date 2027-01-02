@@ -956,6 +956,12 @@ def dir_size_bytes(path):
     return _load_wall().tree_bytes(path)
 
 
+def used_bytes(work_dir):
+    """What WORK_DIR takes of its disk. du counts twice what two files share (a clone), and the filesystem does not, but
+    that may hold other things too."""
+    return min(dir_size_bytes(work_dir), shutil.disk_usage(work_dir).used)
+
+
 def _entry_lru_ts(path):
     try:
         st = os.lstat(path)
@@ -1015,8 +1021,13 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
         return int(probe_disk_free_gb(work_dir) * gb)
 
     def _need():
-        return dir_size_bytes(work_dir) > cap_bytes or _free_b() < floor_bytes
+        return used_bytes(work_dir) > cap_bytes or _free_b() < floor_bytes
 
+    if not _need():
+        return evicted
+
+    # 0. A branch's commit, before anything of main's
+    sw.Zone(work_dir).let_go()
     if not _need():
         return evicted
 
@@ -1075,9 +1086,9 @@ def enforce_disk_budget(work_dir, cfg, active_build=None):
     if _need():
         _load_deps().Deps(os.path.join(work_dir, 'official', 'downloads'), '', _log).prune(lambda: not _need())
 
-    if dir_size_bytes(work_dir) > cap_bytes:
+    if used_bytes(work_dir) > cap_bytes:
         raise DeferTask('disk cap exceeded after LRU eviction (used %.2f GB > %.2f GB)' % (
-            dir_size_bytes(work_dir) / float(gb), cfg['disk_cap_gb']))
+            used_bytes(work_dir) / float(gb), cfg['disk_cap_gb']))
     if _free_b() < floor_bytes:
         raise DeferTask('disk floor unmet after LRU eviction (free %.2f GB < %.2f GB)' % (
             _free_b() / float(gb), cfg['disk_floor_gb']))
@@ -1716,22 +1727,25 @@ def job_build_dir(work_dir, job):
     return os.path.join(work_dir, 'zone', 'builds', '%s-%s' % (job['machine'].replace('/', '_'), job['mode']))
 
 
-def enter_zone(work_dir, sha, cfg):
-    """Make the folder that tasks write in ready for SHA: main's, or its branch's alone (swarm_wall.Zone)."""
+def enter_zone(work_dir, job, cfg):
+    """Make the folder that tasks write in ready for JOB: main's, or its commit's alone (swarm_wall.Zone). Returns '', or
+    why this machine cannot do it."""
     sw = _load_wall()
     repo_git = os.path.join(work_dir, 'official', 'repo.git')
 
-    def is_ancestor(a, b):
-        return _git(['--git-dir', repo_git, 'merge-base', '--is-ancestor', a, b], work_dir=work_dir).returncode == 0
+    on_main = _git(['--git-dir', repo_git, 'merge-base', '--is-ancestor', job['sha'], MAIN_REF], work_dir=work_dir).returncode == 0
 
     def room():
         free = probe_disk_free_gb(work_dir) - float(cfg['disk_floor_gb'])
-        return int(min(free, float(cfg['disk_cap_gb']) - dir_size_bytes(work_dir) / 1024.0 ** 3) * 1024 ** 3)
+        return int(min(free, float(cfg['disk_cap_gb']) - used_bytes(work_dir) / 1024.0 ** 3) * 1024 ** 3)
 
     try:
-        sw.Zone(work_dir).enter(sha, is_ancestor(sha, MAIN_REF), is_ancestor, room, _log)
+        sw.Zone(work_dir).enter(job['sha'], on_main, os.path.basename(job_build_dir(work_dir, job)), room)
+    except sw.NoRoom as e:
+        return str(e)
     except (OSError, subprocess.SubprocessError) as e:
         raise DeferTask('the folder for the task: %s' % e)
+    return ''
 
 
 def deps_for(work_dir, state_dir, src_dir, sha, why_stop, most_gb):
@@ -1847,7 +1861,9 @@ def execute_job(job, lease_id, job_id, cfg, profile, state_dir, work_dir, forbid
             why = 'aborted_low_ram'
         return rc, peak, why
 
-    enter_zone(work_dir, job['sha'], cfg)
+    why = enter_zone(work_dir, job, cfg)
+    if why:
+        return None, {}, {}, [], why
     try:
         deps = deps_for(work_dir, state_dir, src_dir, job['sha'],
                         lambda: 'the worker stops' if stop_event[0] else 'the time of the task is over' if time.monotonic() > deadline else '',

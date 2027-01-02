@@ -328,40 +328,70 @@ if not wall.fds:
     zwork = base + '/zwork'
     os.makedirs(zwork)
     z = sw.Zone(zwork)
-    older = {('a1', 'a2')}           # a2 has a1 in its history; b1 has none of them
-    logged = []
-    enter = lambda sha, main, room=1 << 40: z.enter(sha, main, lambda a, b: (a, b) in older or a == b, lambda: room, logged.append)
+    enter = lambda sha, main, room=1 << 40, kit='ps3': z.enter(sha, main, kit, lambda: room)
     at = lambda *p: os.path.join(z.path, *p)
     read = lambda p: open(at(p)).read() if os.path.exists(at(p)) else None
     enter('m1', True)
     write(at('caches/ccache/x'), 'main')
     write(at('builds/ps3/o'), 'main')
+    write(at('builds/ps2/o'), 'main')
     enter('m2', True)
     ok('main\'s tasks keep their builds and caches', read('builds/ps3/o') == 'main')
     enter('a1', False)
-    ok('a branch has a copy of main\'s caches, and not its builds', read('caches/ccache/x') == 'main' and not os.path.exists(at('builds')))
+    as_main = lambda kit='ps3': sorted(os.listdir(z.path)) == ['builds', 'caches'] and read('caches/ccache/x') == 'main' and read('builds/%s/o' % kit) == 'main' and os.listdir(at('builds')) == [kit]
+    ok('a branch\'s commit has a copy of main\'s caches and of its build of that kit', as_main(), os.listdir(at('builds')))
     write(at('caches/ccache/x'), 'poison')
     write(at('builds/ps3/o'), 'branch a')
     os.symlink(state, at('caches/xspe-ctil'))
     os.symlink(base, at('up'))
     os.makedirs(at('shut/in'))
     os.chmod(at('shut'), 0)
-    enter('a2', False)
-    ok('a later commit of the branch finds what it left', read('builds/ps3/o') == 'branch a')
     enter('a1', False)
-    ok('an earlier one does not', os.listdir(z.path) == ['caches'] and read('caches/ccache/x') == 'main', os.listdir(z.path))
+    ok('another task of the same commit finds what it left', read('builds/ps3/o') == 'branch a')
+    enter('a1', False, kit='ps2')
+    ok('... but one of another kit does not, and has main\'s', as_main('ps2'), os.listdir(z.path))
+    write(at('caches/ccache/x'), 'poison')
+    enter('a2', False)
+    ok('a later commit of the same branch finds nothing of it, and main\'s again', as_main(), os.listdir(z.path))
     write(at('caches/ccache/x'), 'poison')
     write(at('builds/ps3/o'), 'branch a')
     enter('b1', False)
-    ok('nor does another branch', os.listdir(z.path) == ['caches'] and read('caches/ccache/x') == 'main')
+    ok('nor does another branch', as_main())
     write(at('caches/ccache/x'), 'poison')
     enter('m3', True)
     ok('nor does main, which has its own back as it was',
        read('caches/ccache/x') == 'main' and read('builds/ps3/o') == 'main' and not os.listdir(z.parked))
     ok('what a link pointed to is still there, as it was', os.path.isfile(key) and os.stat(key).st_mode & 0o777 == 0o400)
-    enter('a1', False, room=10)
-    ok('a copy that does not fit is not made, and that is said', not os.path.exists(at('caches')) and 'without a copy of ccache' in logged[-1], logged)
-    write(z.note, '{"kind": "moving", "shas": []}')
+    write(at('caches/cpm/big'), os.urandom(3 << 19).hex())
+    end = time.monotonic() + 60         # ZFS says what a file takes on the disk some seconds after it was written
+    while sw.tree_bytes(at('caches/cpm')) <= 1 << 20 and time.monotonic() < end:
+        time.sleep(0.2)
+    clones, kind, said = sw.clones, sw.filesystem, {}
+    sw.filesystem = lambda folder: 'zfs' if shared == 'zfs' else 'xfs'
+    for shared in (False, True, 'zfs'):
+        sw.clones = lambda folder: shared
+        for room in (1 << 20, 10 << 10):
+            try:
+                enter('a%d' % room, False, room=room)
+                said[shared, room] = ''
+            except sw.NoRoom as e:
+                said[shared, room] = str(e)
+                ok('a copy that does not fit is not begun', os.listdir(z.path) == [] and sorted(os.listdir(z.parked)) == ['builds', 'caches'])
+    sw.clones, sw.filesystem = clones, kind
+    ok('... and the commit does not start without it: what it takes and what is free is said',
+       'takes 0.00 GB here, and 0.00 GB are free' in said[False, 1 << 20] and '--disk-gb' in said[False, 1 << 20], said)
+    ok('a clone needs a part of that, but not where a quota counts it whole',
+       said[True, 1 << 20] == '' and said[True, 10 << 10] != '' and said['zfs', 1 << 20] != '', said)
+    enter('a1', False)
+    write(at('builds/ps3/o'), 'branch a')
+    z.let_go()
+    ok('when the disk is full, what a commit left goes first', os.listdir(z.path) == [] and os.path.exists(z.parked + '/caches/cpm/big'))
+    enter('a1', False)
+    ok('... and the next task of it starts from main\'s again', read('builds/ps3/o') == 'main')
+    enter('m3', True)
+    z.let_go()
+    ok('... but nothing of main\'s does', read('builds/ps3/o') == 'main')
+    write(z.note, '{"kind": "moving"}')
     write(at('builds/who'), 'knows')
     enter('m4', True)
     ok('a move that broke off leaves nothing to anybody', os.listdir(z.path) == [] == os.listdir(z.parked))

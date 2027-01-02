@@ -15,6 +15,7 @@ The worker (lock_join.py) uses wall_of(), Wall.command(), Wall.prove() and Zone.
 
     swarm_wall.py disk DIR USER GB [--busy]                           DIR/home on a filesystem of GB (--busy: a worker runs)
     swarm_wall.py disk-down DIR                                       and away with it
+    swarm_wall.py copies FOLDER                                       say what a copy of main's caches costs there
     swarm_wall.py cage DIR USER                                       Linux: make the cgroup that tasks run in
     swarm_wall.py cage-down DIR                                       and take it away
   FreeBSD:
@@ -35,6 +36,7 @@ import stat
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.dont_write_bytecode = True
@@ -278,43 +280,51 @@ def wall_of(ro, write, hide, cards=()):
 
 # ---------------------------------------------------------------- the folder that tasks write in
 
+class NoRoom(Exception):
+    """The copy that a commit starts from does not fit"""
+
+
 class Zone:
     """WORK/zone, the one folder a task can write in (its builds and caches), and whose turn it has. What main's tasks left
-    is never there for a branch's to change: it is parked beside, where no task sees it, and the branch gets a copy of its
-    caches. What a branch's left is there for a later commit of it alone: one that has all the commits that wrote there."""
-    KEEP = ('cpm', 'xspe-search', 'xspe-deps', 'xspe-ctil', 'ccache')    # what a copy is worth most for, first
+    is never there for a branch's to change: it is parked beside, where no task sees it. A commit of a branch starts from a
+    copy of it, and what its tasks leave is there for that same commit and kit alone: a later commit of the same branch may
+    be somebody else's, and a library or a ccache entry that an earlier one left would be in its result."""
+    KEEP = ('caches/cpm', 'caches/xspe-search', 'caches/xspe-deps', 'caches/xspe-ctil', 'caches/ccache', 'builds/%s')
 
     def __init__(self, work):
         self.path = os.path.join(work, 'zone')
         self.parked = os.path.join(work, 'parked')
         self.note = os.path.join(work, 'zone.json')
 
-    def _write(self, kind, shas=()):
+    def _write(self, kind, sha='', kit=''):
         with open(self.note + '.new', 'w', encoding='ascii') as f:
-            json.dump({'kind': kind, 'shas': list(shas)}, f)
+            json.dump({'kind': kind, 'sha': sha, 'kit': kit}, f)
         os.replace(self.note + '.new', self.note)
+
+    def _was(self):
+        try:
+            with open(self.note, encoding='ascii') as f:
+                was = json.load(f)
+        except (OSError, ValueError):
+            return {}
+        return was if isinstance(was, dict) else {}
 
     @staticmethod
     def _empty(path):
         for name in os.listdir(path):
             remove(os.path.join(path, name))
 
-    def _move(self, a, b):
-        # what is in them, and not the folders: the jail has the zone mounted
-        self._empty(b)
+    @staticmethod
+    def _move(a, b):
         for name in os.listdir(a):
             os.rename(os.path.join(a, name), os.path.join(b, name))
 
-    def enter(self, sha, on_main, is_ancestor, room, log):
-        """Make it ready for a task of SHA. IS_ANCESTOR(a, b): git's; ROOM(): the bytes a copy may take"""
+    def enter(self, sha, on_main, kit, room):
+        """Make it ready for a task of SHA that builds in builds/KIT. ROOM(): the bytes a copy may take. Raises NoRoom"""
         for d in (self.path, self.parked):
             os.makedirs(d, 0o700, exist_ok=True)
-        try:
-            with open(self.note, encoding='ascii') as f:
-                was = json.load(f)
-        except (OSError, ValueError):
-            was = {}
-        kind, shas = was.get('kind'), was.get('shas', [])
+        was = self._was()
+        kind = was.get('kind')
         want = 'main' if on_main else 'branch'
         if kind not in ('main', 'branch', 'none'):       # new, or ended halfway through a move: nobody knows whose it is
             self._empty(self.path)
@@ -324,30 +334,68 @@ class Zone:
             self._write('moving')
             self._move(self.path, self.parked)
             kind = 'none'
-        elif kind == 'branch' and (want == 'main' or not all(is_ancestor(s, sha) for s in shas)):
+        elif kind == 'branch' and (want == 'main' or (was.get('sha'), was.get('kit')) != (sha, kit)):
             kind = 'none'
         if kind == 'none':
             self._write('none')
             self._empty(self.path)
-            shas = []
             if want == 'main':
                 self._write('moving')
                 self._move(self.parked, self.path)
             else:
-                self._copy(room, log)
-        self._write(want, [] if want == 'main' else shas + [sha] * (sha not in shas))
+                self._copy(kit, room)
+        self._write(want, *(() if want == 'main' else (sha, kit)))
 
-    def _copy(self, room, log):
-        for name in self.KEEP:
-            a, b = os.path.join(self.parked, 'caches', name), os.path.join(self.path, 'caches', name)
-            if not (is_folder(self.parked, 'caches', name) and os.listdir(a)):
-                continue
-            size, free = tree_bytes(a), room()
-            if size > free:
-                log('the branch starts without a copy of %s: %.1f GB, and %.1f are free for it' % (name, size / 2**30, free / 2**30))
-                continue
-            os.makedirs(os.path.dirname(b), 0o700, exist_ok=True)
-            subprocess.run(['cp', '-a', a, b], check=True)
+    def let_go(self):
+        """What a commit of a branch left goes: it is of use for more tasks of that one commit"""
+        if self._was().get('kind') == 'branch':
+            self._write('none')
+            self._empty(self.path)
+
+    def _copy(self, kit, room):
+        names = [n.replace('%s', kit) for n in self.KEEP]
+        names = [n for n in names if is_folder(self.parked, *n.split('/')) and os.listdir(os.path.join(self.parked, n))]
+        shared = clones(self.path)
+        size = sum(tree_bytes(os.path.join(self.parked, n)) for n in names)
+        # A clone takes its names and dates, 2 % where it was measured; but a quota of ZFS counts it whole
+        need, free = size // 20 if shared and filesystem(self.path) != 'zfs' else size, room()
+        if need > free:
+            raise NoRoom("a branch's commit starts from a copy of main's caches and build, which takes %.2f GB here, and %.2f GB are "
+                         'free for it: this worker needs more disk (swarm-join.sh --disk-gb)' % (need / 2**30, max(0, free) / 2**30))
+        for name in names:
+            to = os.path.join(self.path, name)
+            os.makedirs(os.path.dirname(to), 0o700, exist_ok=True)
+            subprocess.run(['cp', '-a'] + ['--reflink=auto'] * (shared and not FREEBSD) + [os.path.join(self.parked, name), to], check=True)
+
+
+def clones(folder):
+    """Whether a copy in FOLDER shares its blocks with what it was made from until one of them changes (a reflink)"""
+    if FREEBSD:
+        try:
+            return os.pathconf(folder, 69) > 0      # _PC_CLONE_BLKSIZE, of FreeBSD 15: cp asks for it by itself
+        except (OSError, ValueError):
+            return False
+    with tempfile.TemporaryDirectory(dir=folder) as d:
+        with open(d + '/a', 'wb') as f:
+            f.write(bytes(1 << 16))
+        return subprocess.run(['cp', '--reflink=always', d + '/a', d + '/b'], stderr=subprocess.DEVNULL).returncode == 0
+
+
+def filesystem(folder):
+    """The name of its kind: xfs, ext4, zfs, ufs..."""
+    return subprocess.run(['df', '-PT', folder], stdout=subprocess.PIPE, text=True, check=True).stdout.split('\n')[1].split()[1]
+
+
+def copies(folder):
+    """For who lends the machine: what each commit of a branch costs it before it begins, as it was measured once"""
+    kind, shared = filesystem(folder), clones(folder)
+    return "Each commit of a branch starts from a copy of main's caches. On this filesystem (%s) " % kind + (
+        'it is a clone: about 10 s for 5 GB, and hardly any disk, but the quota counts it whole.' if shared and kind == 'zfs' else
+        'it is a clone: about 12 s for 5 GB, and hardly any disk.' if shared else
+        'it is a whole one: about 1.5 minutes for 5 GB, and as much disk again. A ZFS dataset with a quota, mounted there before the '
+        'set-up, makes clones.' if FREEBSD else
+        'it is a whole one: about 3 to 4.5 minutes for 5 GB, and as much disk again. XFS makes clones: with mkfs.xfs here (xfsprogs), '
+        'set it up again with another --disk-gb.')
 
 
 def is_folder(top, *parts):
@@ -710,16 +758,30 @@ def md_of(image):
     return subprocess.run(['mdconfig', '-l', '-f', image], capture_output=True, text=True).stdout.split()
 
 
+# XFS first: its copies are clones. What makes none (an old xfsprogs), or a kernel without it, leaves the other.
+LINUX_FS = (('mkfs.xfs', '-q', '-f', '-m', 'reflink=1'), ('mkfs.ext4', '-q', '-F', '-m', '0'))
+
+
 def mount_image(image, where, new=False):
     if FREEBSD:
         dev = '/dev/' + (md_of(image) or [run('mdconfig', '-a', '-t', 'vnode', '-f', image).strip()])[0]
         if new:
             run('newfs', '-U', '-t', dev)
         run('mount', '-o', 'nosuid,noatime', dev, where)
-    else:
-        if new:
-            run('mkfs.ext4', '-q', '-F', '-m', '0', image)
-        run('mount', '-o', 'loop,nosuid,nodev,noatime,discard', image, where)
+        return
+    for make in LINUX_FS if new else ((),):
+        if make and not shutil.which(make[0]):
+            continue
+        try:
+            if make:
+                run(*make, image)
+            run('mount', '-o', 'loop,nosuid,nodev,noatime,discard', image, where)
+            return
+        except (OSError, subprocess.CalledProcessError) as e:
+            if make == LINUX_FS[-1] or not make:
+                raise
+            print('swarm_wall: %s, so the next kind of filesystem is tried' % e, file=sys.stderr)
+    raise OSError('no ' + ' and no '.join(m[0] for m in LINUX_FS))
 
 
 def unmount_image(image, where):
@@ -956,6 +1018,8 @@ def main(args):
         disk(args[0], args[1], args[2], '--busy' in args[3:])
     elif do == 'disk-down':
         disk_down(args[0])
+    elif do == 'copies':
+        print(copies(args[0]))
     elif do == 'cage':
         cage(args[0], args[1])
     elif do == 'cage-down':
