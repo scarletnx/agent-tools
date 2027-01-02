@@ -13,7 +13,17 @@ TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 python3 - "$TOOLS" "$T" <<'PY'
-import json, os, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+import json, os, re, signal, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+
+
+def late(*_):
+    raise TimeoutError('the cases did not end in %d minutes: the line above is where they wait' % (LIMIT // 60))
+
+
+LIMIT = int(os.environ.get('SWARM_TEST_LIMIT', 900))
+signal.signal(signal.SIGALRM, late)
+signal.alarm(LIMIT)
+
 tools, tmp = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)

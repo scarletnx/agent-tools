@@ -677,7 +677,17 @@ EOF
 chmod +x "$FAKE_BIN/cmake" "$FAKE_BIN/ctest"
 
 out=$(PATH="$FAKE_BIN:$PATH" LOCK_JOIN_TEST=1 python3 - "$TOOLS" "$RO_TOOLS" "$T" "$UPSTREAM" "$OFFICIAL_SHA" <<'PY' 2>&1
-import json, os, subprocess, sys, time, urllib.error, urllib.request
+import json, os, signal, subprocess, sys, time, urllib.error, urllib.request
+
+
+def late(*_):
+    raise TimeoutError('the cases did not end in %d minutes: the line above is where they wait' % (LIMIT // 60))
+
+
+LIMIT = int(os.environ.get('SWARM_TEST_LIMIT', 900))
+signal.signal(signal.SIGALRM, late)
+signal.alarm(LIMIT)
+
 tools_dir, ro_tools, tmp, upstream, ok_sha = sys.argv[1:6]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools_dir)
@@ -754,11 +764,13 @@ def start_board(name, extra_args=()):
          '--max-joins-per-ip-day', '50', '--max-jobs-per-key-hour', '100'] + list(extra_args),
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
     )
-    for _ in range(80):
+    end = time.monotonic() + 60            # a busy machine takes more than the 4 s of before
+    while proc.poll() is None and time.monotonic() < end:
         if os.path.isfile(pf) and os.path.getsize(pf) > 0:
             port = int(open(pf).read().strip())
             return proc, f'http://127.0.0.1:{port}', db
         time.sleep(0.05)
+    proc.kill()                            # its stderr has no end while it lives
     raise RuntimeError(f'board {name} failed to start: {proc.stderr.read()}')
 
 def req_json(url, method='GET', body=None):
