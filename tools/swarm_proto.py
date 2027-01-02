@@ -33,10 +33,11 @@ import tempfile
 import time
 
 PROTO_VERSION = '1'
-MSG_TYPES = ('JOIN', 'ADMIN', 'JOB', 'CLAIM', 'PING', 'RESULT')
+MSG_TYPES = ('JOIN', 'ADMIN', 'REVOKED', 'JOB', 'CLAIM', 'PING', 'RESULT')
 NAMESPACES = {
     'JOIN': 'xspe-swarm-join',
     'ADMIN': 'xspe-swarm-admin',
+    'REVOKED': 'xspe-swarm-revoked',
     'JOB': 'xspe-swarm-job',
     'CLAIM': 'xspe-swarm-claim',
     'PING': 'xspe-swarm-ping',
@@ -58,6 +59,7 @@ PING_MIN_SEC = 30
 PING_MAX_SEC = 90
 LEASE_TTL_SEC = 3 * PING_MAX_SEC
 MAX_JOB_RETURNS = 2
+REVOKED_MOST = 400                   # keys in a list of revoked ones: it must fit in a message
 MAX_FAIL_LINES = 8
 MAX_RESULT_TESTS = 250
 SSH_VERIFY_TIMEOUT_SEC = 5
@@ -768,6 +770,16 @@ def validate_admin_fields(fields, now=None, check_ts=True):
     raise ProtoError('invalid_action', 'admin action must be approve, revoke, or canary')
 
 
+def validate_revoked_fields(fields, now=None, check_ts=True):
+    """The whole list of the keys that count no more. A later one takes its place."""
+    msg_ts, nonce, _ = _check_common_header(fields, now=now, check_ts=check_ts)
+    _req_keys(fields, ('v', 'ts', 'nonce', 'revoked'))
+    fps = [] if fields['revoked'] == 'none' else fields['revoked'].split(',')
+    if len(fps) > REVOKED_MOST or fps != sorted(set(fps)) or not all(FP_RE.match(f) for f in fps):
+        raise ProtoError('invalid_revoked', 'revoked must be none or up to %d fingerprints, each once and in order' % REVOKED_MOST)
+    return {'ts': msg_ts, 'nonce': nonce, 'revoked': fps}
+
+
 def validate_job_fields(fields, now=None, mode='submit'):
     """Validate JOB fields.
     mode='submit': enforces |ts - now| <= MAX_CLOCK_SKEW_SEC and ts < exp <= ts + 3 days.
@@ -994,6 +1006,9 @@ def parse_and_verify(raw_text, msg_type, *, allowed_signers=None, pubkeys=None,
     elif msg_type == 'ADMIN':
         parsed = validate_admin_fields(fields, now=now, check_ts=check_ts)
         expires_at = parsed['ts'] + 2 * MAX_CLOCK_SKEW_SEC
+    elif msg_type == 'REVOKED':
+        parsed = validate_revoked_fields(fields, now=now, check_ts=check_ts)
+        expires_at = parsed['ts'] + 2 * MAX_CLOCK_SKEW_SEC
     elif msg_type == 'JOB':
         parsed = validate_job_fields(fields, now=now, mode=job_mode)
         expires_at = parsed['exp']
@@ -1202,6 +1217,12 @@ def build_signed_admin(action, key_path, *, target_fp='', target_pubkey='', prin
     if reason:
         pairs.append(('reason', sanitize_line(reason, max_len=120)))
     return format_envelope('ADMIN', pairs, key_path)
+
+
+def build_signed_revoked(fps, key_path, now=None):
+    ts = int(time.time()) if now is None else int(now)
+    return format_envelope('REVOKED', [
+        ('v', PROTO_VERSION), ('ts', ts), ('nonce', new_nonce()), ('revoked', ','.join(sorted(set(fps))) or 'none')], key_path)
 
 
 def build_signed_job(sha, machine, mode, tests_kind, tests, key_path, *,

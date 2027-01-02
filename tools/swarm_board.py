@@ -505,6 +505,12 @@ CREATE TABLE IF NOT EXISTS seen_msgs (
     expires_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS revoked (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    ts INTEGER NOT NULL,
+    raw TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS rate_limits (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     bucket TEXT NOT NULL,
@@ -762,7 +768,7 @@ class SwarmBoard:
         with self._lock:
             if self.conn.execute('SELECT 1 FROM seen_msgs WHERE msg_id = ? AND expires_at >= ?', (msg_id, now)).fetchone():
                 raise BoardError(409, 'replay_detected', 'duplicate msg_id rejected')
-            if msg_type == 'ADMIN':
+            if msg_type in ('ADMIN', 'REVOKED'):
                 return
             row = self.conn.execute('SELECT status FROM keys WHERE fp = ?', (self.sp.signature_fingerprint(sig),)).fetchone()
         status = row['status'] if row else ''
@@ -1169,32 +1175,7 @@ class SwarmBoard:
                     existing = self.conn.execute('SELECT fp FROM keys WHERE fp = ?', (fp,)).fetchone()
                     if existing is None:
                         raise BoardError(404, 'unknown_key', 'target_fp not found')
-                    self.conn.execute(
-                        "UPDATE keys SET status = 'revoked', suspend_reason = ?, updated_at = ? WHERE fp = ?",
-                        (parsed.get('reason') or action, now, fp),
-                    )
-                    # Cancel any active leases held by this key as a worker
-                    self.conn.execute(
-                        "UPDATE leases SET state = 'cancelled' WHERE worker_fp = ? AND state = 'active'",
-                        (fp,),
-                    )
-                    # Cancel any active leases on open/disputed jobs submitted by this requester
-                    self.conn.execute(
-                        """UPDATE leases SET state = 'cancelled'
-                           WHERE state = 'active'
-                             AND job_id IN (
-                                 SELECT job_id FROM jobs
-                                 WHERE requester_fp = ? AND state IN ('open', 'disputed')
-                             )""",
-                        (fp,),
-                    )
-                    # Transition all of this requester's open/disputed jobs to 'cancelled'
-                    jcur = self.conn.execute(
-                        """UPDATE jobs SET state = 'cancelled', updated_at = ?
-                           WHERE requester_fp = ? AND state IN ('open', 'disputed')""",
-                        (now, fp),
-                    )
-                    cancelled_jobs = int(jcur.rowcount or 0)
+                    cancelled_jobs = self._revoke(fp, parsed.get('reason') or action, now)
                     self._weights_dirty = True
                     self._recompute_and_store_speeds()
                     resp = {
@@ -1222,6 +1203,66 @@ class SwarmBoard:
                 raise
 
         return 200, resp
+
+    def _revoke(self, fp, reason, now):
+        """FP counts no more: end its leases and its open jobs. How many jobs. Inside BEGIN IMMEDIATE."""
+        self.conn.execute(
+            "UPDATE keys SET status = 'revoked', suspend_reason = ?, updated_at = ? WHERE fp = ?",
+            (reason, now, fp),
+        )
+        # Cancel any active leases held by this key as a worker
+        self.conn.execute(
+            "UPDATE leases SET state = 'cancelled' WHERE worker_fp = ? AND state = 'active'",
+            (fp,),
+        )
+        # Cancel any active leases on open/disputed jobs submitted by this requester
+        self.conn.execute(
+            """UPDATE leases SET state = 'cancelled'
+               WHERE state = 'active'
+                 AND job_id IN (
+                     SELECT job_id FROM jobs
+                     WHERE requester_fp = ? AND state IN ('open', 'disputed')
+                 )""",
+            (fp,),
+        )
+        # Transition all of this requester's open/disputed jobs to 'cancelled'
+        jcur = self.conn.execute(
+            """UPDATE jobs SET state = 'cancelled', updated_at = ?
+               WHERE requester_fp = ? AND state IN ('open', 'disputed')""",
+            (now, fp),
+        )
+        return int(jcur.rowcount or 0)
+
+    # ---- GET and POST /api/v1/revoked ----
+
+    def handle_get_revoked(self):
+        """The list as its owner signed it, for the workers to check: '' when there is none yet"""
+        with self._lock:
+            row = self.conn.execute('SELECT raw FROM revoked').fetchone()
+        return 200, {'raw_signed': row['raw'] if row else ''}
+
+    def handle_post_revoked(self, raw_text, client_ip='127.0.0.1'):
+        now = self.now()
+        verified = self._verify_msg(raw_text, 'REVOKED', allowed_signers=self.owners_signers, now=now, client_ip=client_ip)
+        ts, fps = verified['parsed']['ts'], verified['parsed']['revoked']
+        with self._lock:
+            self._begin_immediate()
+            try:
+                self._record_msg_id(verified['msg_id'], verified['expires_at'])
+                row = self.conn.execute('SELECT ts FROM revoked').fetchone()
+                if row and ts <= row['ts']:
+                    raise BoardError(409, 'older_list', 'the list here is of %d, and this one of %d' % (row['ts'], ts))
+                self.conn.execute('INSERT OR REPLACE INTO revoked(id, ts, raw) VALUES (1, ?, ?)', (ts, verified['raw_signed']))
+                for fp in fps:
+                    if self.conn.execute("SELECT 1 FROM keys WHERE fp = ? AND status != 'revoked'", (fp,)).fetchone():
+                        self._revoke(fp, 'revoke', now)
+                self._weights_dirty = True
+                self._recompute_and_store_speeds()
+                self._commit()
+            except Exception:
+                self._rollback()
+                raise
+        return 200, {'ok': True, 'revoked': len(fps)}
 
     # ---- Endpoint 4: POST /api/v1/jobs ----
 
@@ -2388,6 +2429,8 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 code, resp = board.handle_get_weights()
             elif path == '/api/v1/status':
                 code, resp = board.handle_get_status()
+            elif path == '/api/v1/revoked':
+                code, resp = board.handle_get_revoked()
             else:
                 raise BoardError(404, 'not_found', 'unknown endpoint')
             self._send_json(code, resp)
@@ -2405,7 +2448,7 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
         try:
             if path not in (
                 '/api/v1/join', '/api/v1/admin', '/api/v1/jobs',
-                '/api/v1/claim', '/api/v1/ping', '/api/v1/results',
+                '/api/v1/claim', '/api/v1/ping', '/api/v1/results', '/api/v1/revoked',
             ):
                 raise BoardError(404, 'not_found', 'unknown endpoint')
             raw_text = self._read_bounded_body()
@@ -2413,6 +2456,8 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 code, resp = board.handle_join(raw_text, client_ip)
             elif path == '/api/v1/admin':
                 code, resp = board.handle_admin(raw_text, client_ip)
+            elif path == '/api/v1/revoked':
+                code, resp = board.handle_post_revoked(raw_text, client_ip)
             elif path == '/api/v1/jobs':
                 code, resp = board.handle_post_job(raw_text, client_ip)
             elif path == '/api/v1/claim':

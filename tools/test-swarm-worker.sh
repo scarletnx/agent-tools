@@ -2,7 +2,8 @@
 # Gate test of what lock_join.py does with a commit that means harm, against a real swarm_board.py: each step of its task
 # (configure, list of tests, kit query, tests, results) runs behind the wall, one branch's files never reach another's or
 # main's, a link in the commit leads nowhere, what it answers cannot end the worker, and a result that the leak guard holds
-# back does not bring the same task again and again. Needs bubblewrap; on FreeBSD test-swarm-wall.sh --jail has the wall.
+# back does not bring the same task again and again. And a key that the board's owner revokes counts no more on any machine,
+# whatever the board says later. Needs bubblewrap; on FreeBSD test-swarm-wall.sh --jail has the wall.
 set -u
 export LC_ALL=C.UTF-8
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
@@ -89,7 +90,7 @@ chmod +x "$T/bin/cmake" "$T/bin/ctest" "$T/bin/ninja"
 for f in git ssh-keygen python3 du ps uname env sh cat chmod rm cp; do ln -s "$(command -v $f)" "$T/few/$f"; done
 
 cat > "$T/run.py" <<'PY'
-import hashlib, json, os, subprocess, sys, time, urllib.request
+import hashlib, json, os, sqlite3, subprocess, sys, time, urllib.error, urllib.request
 tools, T = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -162,7 +163,7 @@ J1 = commit('j1', 'j', M1, tests='{"tests": [[7]]}')
 
 # ---- a board and a worker
 os.mkdir(T + '/keys', 0o700)
-for n in ('owner', 'asker', 'worker'):
+for n in ('owner', 'asker', 'worker', 'late'):
     sh('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', n, '-f', '%s/keys/%s' % (T, n))
 pub = lambda n: sp.normalize_pubkey(open('%s/keys/%s.pub' % (T, n)).read().strip())
 home, st, wd = T + '/home', T + '/home/state', T + '/home/work'
@@ -173,7 +174,8 @@ os.chmod(key, 0o600)
 write(home + '/.netrc', 'PRIVATE')
 cfg = T + '/cfg'
 write(cfg + '/owners_signers', 'owner ' + pub('owner') + '\n')
-write(cfg + '/allowed_signers', 'asker ' + pub('asker') + '\n')
+write(cfg + '/allowed_signers', 'asker namespaces="xspe-swarm-job" ' + pub('asker') + '\nlate namespaces="xspe-swarm-job" ' + pub('late') + '\n')
+write(cfg + '/owner_signers', 'owner namespaces="xspe-swarm-revoked" ' + pub('owner') + '\n')
 write(cfg + '/config.json', json.dumps({'wall_ro': [T + '/bin']}))
 write(cfg + '/open.json', json.dumps({'wall_ro': [T + '/bin', st]}))
 for n in os.listdir(cfg):
@@ -193,7 +195,7 @@ try:
             return json.load(r)
 
     sh(sys.executable, T + '/tools/lock.py', 'join', '--probe', '--no-bench', '--register', '--board', url, '--key', key, '--worker-id', 'w1')
-    for who, role in (('asker', 'ask'), ('worker', 'run')):
+    for who, role in (('asker', 'ask'), ('worker', 'run'), ('late', 'ask')):
         ask('/api/v1/admin', sp.build_signed_admin('approve', T + '/keys/owner', target_pubkey=pub(who), principal=who, owner='us', roles=role)[0])
 
     write(T + '/bin/ask.json', json.dumps({
@@ -276,6 +278,53 @@ try:
     r = sh(sys.executable, T + '/tools/lock.py', 'join', '--sign-job', '--key', T + '/keys/asker', '--', 'run', M1, 'ps1', 'hle', '^t-')
     v = dict(l.split('=', 1) for l in r.splitlines() if '=' in l)
     ok('a task is asked for 4 hours', int(v['exp']) - int(v['ts']) == 4 * 3600, r)
+
+    # ---- revoked keys
+    def admin(*a):
+        r = subprocess.run([sys.executable, T + '/tools/lock.py', 'join', '--sign-admin', '--key', T + '/keys/owner', '--board', url, *a],
+                           stdout=subprocess.PIPE, text=True)
+        return r.returncode, json.loads(r.stdout)
+
+    def board_says(raw):
+        """what a board of ill will shows from now on"""
+        db = sqlite3.connect(T + '/board.db', timeout=20)
+        with db:
+            db.execute('DELETE FROM revoked')
+            if raw is not None:
+                db.execute('INSERT INTO revoked VALUES (1, ?, ?)', (int(raw.split('\nts=')[1].split()[0]), raw))
+            db.execute("UPDATE keys SET status = 'approved'")
+            db.execute("UPDATE jobs SET state = 'open' WHERE job_id = ?", (n,))
+            db.execute('DELETE FROM seen_msgs')
+        db.close()
+
+    late, gone = sp.pubkey_fingerprint(pub('late')), 'SHA256:' + 'A' * 43
+    rc, said = admin('--action', 'revoke', '--target-fp', gone)
+    first = ask('/api/v1/revoked')['raw_signed']
+    ok('a key that the board never saw can be revoked', rc == 0 and gone in first, said)
+    n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'names', 't-one', T + '/keys/late')[0])['job_id']
+    rc, said = admin('--action', 'revoke', '--target-fp', late)
+    newer = ask('/api/v1/revoked')['raw_signed']
+    ok('revoking a key adds it to the signed list, and ends its tasks', rc == 0 and gone in newer and late in newer and state() == 'cancelled', (said, state()))
+    board_says(newer)
+    rc, out = work()
+    ok('a worker leaves the task of a revoked key, also when the board offers it', rc == 0 and 'ignoring job #%d: the key that asks for it is revoked' % n in out and state() == 'open', out)
+    for what, raw in (('no list', None), ('an older one', first)):
+        board_says(raw)
+        rc, out = work()
+        ok('and when the board then shows %s' % what, 'the key that asks for it is revoked' in out and state() == 'open', out)
+    board_says(sp.build_signed_revoked([], T + '/keys/late', now=int(time.time()) + 100)[0])
+    rc, out = work()
+    ok('and a list that somebody else signed', "not of the board's owner" in out and 'the key that asks for it is revoked' in out and state() == 'open', out)
+    board_says(newer)
+    for name, body, want in (('an older list', first, 409), ('a list that somebody else signed', sp.build_signed_revoked([], T + '/keys/late')[0], 403)):
+        try:
+            got = ask('/api/v1/revoked', body) and 200
+        except urllib.error.HTTPError as e:
+            got = e.code
+        ok('the board takes not %s' % name, got in (want, 400), got)
+    rc, said = admin('--action', 'approve', '--target-pubkey', pub('late'), '--principal', 'late', '--owner', 'us', '--roles', 'ask')
+    rc2, out = work()
+    ok('approved again it counts again', rc == 0 and late not in ask('/api/v1/revoked')['raw_signed'] and state() == 'done', (said, out))
 finally:
     board.terminate()
     board.wait()

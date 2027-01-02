@@ -442,7 +442,8 @@ CFG_RO="$T/cfg-ro"
 mkdir -p "$CFG_RO"
 printf 'req1 %s\n' "$(awk '{print $1, $2}' "$ST1/worker_ed25519.pub")" > "$CFG_RO/allowed_signers"
 printf '{"worker_id": "testw1", "board_url": "http://127.0.0.1:1"}\n' > "$CFG_RO/config.json"
-chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/config.json"
+cp "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers"
+chmod 0444 "$CFG_RO/allowed_signers" "$CFG_RO/owner_signers" "$CFG_RO/config.json"
 chmod 0555 "$CFG_RO"
 
 # Refusal: worker refuses even 0444 agent-tools/allowed_signers when owned by current user (WITHOUT test bypass!)
@@ -499,7 +500,8 @@ CFG_BAD="$T/cfg-bad"
 mkdir -p "$CFG_BAD"
 printf '{"bogus_key": 1}\n' > "$CFG_BAD/config.json"
 cp "$CFG_RO/allowed_signers" "$CFG_BAD/allowed_signers"
-chmod 0444 "$CFG_BAD/config.json" "$CFG_BAD/allowed_signers"
+cp "$CFG_RO/allowed_signers" "$CFG_BAD/owner_signers"
+chmod 0444 "$CFG_BAD/config.json" "$CFG_BAD/allowed_signers" "$CFG_BAD/owner_signers"
 chmod 0555 "$CFG_BAD"
 out=$(LOCK_JOIN_TEST=1 SWARM_TEST_ALLOW_OWNER_PATHS=1 python3 "$RO_TOOLS/lock.py" join --once --config-dir "$CFG_BAD" --state-dir "$ST1" --work-dir "$WD1" 2>&1)
 rc=$?
@@ -708,6 +710,8 @@ allowed_ro = os.path.join(ro_cfg_dir, 'allowed_signers')
 cfg_run_as = os.path.join(ro_cfg_dir, 'config.json')
 open(owners_ro, 'w').write('owner1 ' + pub_own + '\n')
 open(allowed_ro, 'w').write('req1 ' + pub_req + '\n')
+open(os.path.join(ro_cfg_dir, 'owner_signers'), 'w').write('owner1 ' + pub_own + '\n')
+os.chmod(os.path.join(ro_cfg_dir, 'owner_signers'), 0o444)
 open(cfg_run_as, 'w').write(json.dumps({'run_as': [os.path.join(tmp, 'fake-bin', 'run-as-wrapper')],
                                        'wall_ro': [os.path.join(tmp, 'fake-bin')]}) + '\n')
 os.chmod(owners_ro, 0o444)

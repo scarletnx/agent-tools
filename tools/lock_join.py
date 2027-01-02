@@ -83,7 +83,7 @@ GPU_NAME_RE = re.compile(r'(?:^|_)(?:gpu|vk|vulkan|sdl|window|audio|render)(?:_|
 
 CONFIG_KEYS = frozenset((
     'board_url', 'repo', 'git_url', 'worker_id', 'owner', 'work_dir', 'state_dir',
-    'allowed_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb',
+    'allowed_signers', 'owner_signers', 'key', 'disk_cap_gb', 'disk_floor_gb', 'ccache_cap_gb',
     'search_cache_cap_gb', 'ctil_cache_cap_gb', 'ram_reserve_gb', 'ram_abort_gb',
     'kit_default_gb', 'lane_default_gb', 'kit_mem_gb', 'max_cpus', 'poll_sec',
     'timeout_sec', 'task_timeout_sec', 'allow_gpu', 'quiet_utc', 'cmake_args',
@@ -252,14 +252,15 @@ def check_readonly_path(path, label, check_parent=False, *, allow_owner_for_test
         raise Refused(pe.detail)
 
 
-def check_trust_and_code_readonly(allowed_signers, config_path=None):
-    """Enforce read-only & non-worker-owned agent-tools, allowed_signers, config.json, and all ancestors to /."""
+def check_trust_and_code_readonly(allowed_signers, owner_signers, config_path=None):
+    """Enforce read-only & non-worker-owned agent-tools, allowed_signers, owner_signers, config.json, and all ancestors to /."""
     check_readonly_path(HERE, 'agent-tools directory', check_parent=False)
     for fname in CODE:
         fpath = os.path.join(HERE, fname)
         if os.path.exists(fpath):
             check_readonly_path(fpath, fname, check_parent=False)
     check_readonly_path(allowed_signers, 'allowed_signers', check_parent=True)
+    check_readonly_path(owner_signers, 'owner_signers (the key of the board\'s owner, whose list of revoked keys counts)', check_parent=True)
     if config_path and os.path.exists(config_path):
         check_readonly_path(config_path, 'config.json', check_parent=True)
 
@@ -1384,6 +1385,53 @@ def board_post_signed(board_url, path, signed_text):
         return 0, {'error': str(e) if isinstance(e, ValueError) else type(e).__name__}
 
 
+class RevokedKeys:
+    """The keys that the board's owner has revoked: a list that he signs and the board passes on. The worker keeps the
+    newest that it has seen, so a board cannot hide it again behind an older one, or none."""
+
+    def __init__(self, board_url, owner_signers, path):
+        self.board_url, self.owner_signers, self.path = board_url, owner_signers, path
+        self.ts, self.fps, self.raw, self.said = 0, frozenset(), '', ''
+        raw = read_json(path, {}).get('raw')
+        if raw:
+            self._say(self._take(raw))
+
+    def _say(self, text):
+        if text and text != self.said:
+            _log(text)
+        self.said = text
+
+    def _take(self, raw):
+        """'' or what is wrong with RAW"""
+        try:
+            got = _load_proto().parse_and_verify(raw, 'REVOKED', allowed_signers=self.owner_signers, check_ts=False)['parsed']
+        except _load_proto().ProtoError as e:
+            return 'a list of revoked keys that is not of the board\'s owner: %s' % e.detail
+        if got['ts'] < self.ts:
+            return 'the board shows an older list of revoked keys than before: the newer one counts'
+        if got['ts'] > self.ts:
+            self.ts, self.fps, self.raw = got['ts'], frozenset(got['revoked']), raw
+            atomic_write_json(self.path, {'raw': raw})
+            _log('%d key(s) are revoked' % len(self.fps))
+        return ''
+
+    def refresh(self):
+        """Ask the board. False when no task may be taken: who knows what is revoked now?"""
+        code, data = board_get_json(self.board_url, '/api/v1/revoked')
+        raw = data.get('raw_signed') if code == 200 and isinstance(data, dict) else None
+        if not isinstance(raw, str):
+            self._say('no task is taken: the board does not say which keys are revoked (HTTP %d %s)' % (
+                code, data.get('error', '') if isinstance(data, dict) else ''))
+            return False
+        if not raw and self.ts:
+            self._say('the board shows no list of revoked keys any more: the one from before counts')
+        elif raw and raw != self.raw:
+            self._say(self._take(raw))
+        else:
+            self._say('')
+        return True
+
+
 def ping_range(answer):
     """(least, most) seconds between pings, as the board's ANSWER to a claim says, within what it may say: neither a
     flood nor silence until the lease is over"""
@@ -2189,11 +2237,38 @@ def cmd_sign_admin(args):
         reason=args.reason or '',
     )
     if args.board:
+        fp = args.target_fp or (pub and sp.pubkey_fingerprint(sp.normalize_pubkey(pub)))
         code, resp = board_post_signed(args.board, '/api/v1/admin', armored)
-        print(json.dumps({'http': code, 'response': resp}, indent=2, sort_keys=True))
-        return 0 if code in (200, 201) else 1
+        said, good = {'http': code, 'response': resp}, code in (200, 201)
+        # A revoked key that the board does not know may still be in some machine's allowed_signers
+        if args.action == 'revoke' or (good and args.action == 'approve'):
+            lcode, said['list'] = change_revoked(args.board, args.key, fp, args.action == 'revoke')
+            good = lcode == 200 and (good or resp.get('error') == 'unknown_key')
+        print(json.dumps(said, indent=2, sort_keys=True))
+        return 0 if good else 1
     sys.stdout.write(armored)
     return 0
+
+
+def change_revoked(board_url, key_path, fp, revoke):
+    """Sign the board's list of revoked keys anew with FP in it, or without, for every worker to read: (HTTP code, answer)"""
+    sp = _load_proto()
+    code, data = board_get_json(board_url, '/api/v1/revoked')
+    if code != 200:
+        return code, data
+    fps, ts = set(), 0
+    if data.get('raw_signed'):
+        with open(key_path + '.pub', encoding='utf-8') as f:
+            pub = sp.normalize_pubkey(f.read().strip())
+        try:
+            old = sp.parse_and_verify(data['raw_signed'], 'REVOKED', pubkeys=[('owner', pub)], check_ts=False)['parsed']
+        except sp.ProtoError as e:
+            return 0, {'error': 'the list on the board is not signed by this key, so it was left as it is: %s' % e.detail}
+        fps, ts = set(old['revoked']), old['ts']
+    new = fps | {fp} if revoke else fps - {fp}
+    if new == fps:
+        return 200, {'revoked': len(fps), 'changed': False}
+    return board_post_signed(board_url, '/api/v1/revoked', sp.build_signed_revoked(new, key_path, now=max(int(time.time()), ts + 1))[0])
 
 
 def cmd_sign_job(args):
@@ -2271,6 +2346,7 @@ def load_config(args):
         'work_dir': os.path.expanduser('~/.cache/xspe-join'),
         'state_dir': os.path.expanduser('~/.local/state/xspe-join'),
         'allowed_signers': os.path.join(config_dir, 'allowed_signers'),
+        'owner_signers': '',
         'key': '',
         'disk_cap_gb': DEFAULT_DISK_CAP_GB,
         'disk_floor_gb': DEFAULT_DISK_FLOOR_GB,
@@ -2317,6 +2393,7 @@ def load_config(args):
         ('work_dir', args.work_dir),
         ('state_dir', args.state_dir),
         ('allowed_signers', args.allowed_signers),
+        ('owner_signers', args.owner_signers),
         ('key', args.key),
         ('disk_cap_gb', args.disk_cap_gb),
         ('disk_floor_gb', args.disk_floor_gb),
@@ -2364,6 +2441,8 @@ def load_config(args):
     cfg['work_dir'] = os.path.abspath(os.path.expanduser(str(cfg['work_dir'])))
     cfg['state_dir'] = os.path.abspath(os.path.expanduser(str(cfg['state_dir'])))
     cfg['allowed_signers'] = os.path.abspath(os.path.expanduser(str(cfg['allowed_signers'])))
+    cfg['owner_signers'] = os.path.abspath(os.path.expanduser(str(
+        cfg['owner_signers'] or os.path.join(os.path.dirname(cfg['allowed_signers']), 'owner_signers'))))
     if not cfg['key']:
         cfg['key'] = os.path.join(cfg['state_dir'], 'worker_ed25519')
     else:
@@ -2417,7 +2496,7 @@ def run_worker(args):
     sp = _load_proto()
     check_not_root()
     cfg, config_path = load_config(args)
-    check_trust_and_code_readonly(cfg['allowed_signers'], config_path=config_path)
+    check_trust_and_code_readonly(cfg['allowed_signers'], cfg['owner_signers'], config_path=config_path)
     if not args.dry_run or os.path.exists(cfg['key']):
         sp.check_secret_file_0600(cfg['key'], 'signing key')
 
@@ -2471,6 +2550,7 @@ def run_worker(args):
         seen_path = os.path.join(state_dir, 'seen-msgs.json')
         seen_msgs = _prune_seen_msgs(read_json(seen_path, {}), int(time.time()))
         next_idle_ping = 0.0
+        revoked = RevokedKeys(cfg['board_url'], cfg['owner_signers'], os.path.join(state_dir, 'revoked.json'))
 
         while not stop_event[0]:
             if os.path.exists(stop_path):
@@ -2512,7 +2592,7 @@ def run_worker(args):
             now = int(time.time())
             seen_msgs = _prune_seen_msgs(seen_msgs, now)
 
-            if code == 200 and isinstance(data.get('jobs'), list):
+            if code == 200 and isinstance(data.get('jobs'), list) and data['jobs'] and revoked.refresh():
                 wcode, weights_data = board_get_json(cfg['board_url'], '/api/v1/weights')
                 my_speed = 1.0
                 if wcode == 200 and isinstance(weights_data, dict):
@@ -2547,6 +2627,10 @@ def run_worker(args):
                         )
                     except sp.ProtoError as pe:
                         _log('ignoring job #%d (%s)' % (job_id, pe.detail))
+                        continue
+
+                    if verified['fp'] in revoked.fps:
+                        _log('ignoring job #%d: the key that asks for it is revoked' % job_id)
                         continue
 
                     msg_id = verified['msg_id']
@@ -2747,6 +2831,8 @@ def build_parser():
     ap.add_argument('--work-dir', help='Worker cache/checkout/build directory')
     ap.add_argument('--state-dir', help='Worker private state directory')
     ap.add_argument('--allowed-signers', help='Path to read-only OpenSSH allowed_signers file')
+    ap.add_argument('--owner-signers', help='The same for the key of the board\'s owner, whose list of revoked keys counts '
+                                            '(default: owner_signers beside allowed_signers)')
     ap.add_argument('--key', help='Path to Ed25519 private key (mode 0600)')
     ap.add_argument('--repo', help='GitHub OWNER/NAME (default: scarletnx/xspe)')
     ap.add_argument('--git-url', help='Override git fetch URL')
