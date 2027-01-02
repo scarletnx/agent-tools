@@ -4,18 +4,25 @@
 # and unified shared-test.py dispatch + LAN spillover detection.
 set -u
 export LC_ALL=C.UTF-8
+# What the caller set is not the cases'. Under lock.sh it is more than a label: it leaves LOCK_SH_FROM_PY=1, with which
+# the cases' lock.sh never asks lock.py for another host, and one of them waited for its own measurement without an end.
+unset ${!LOCK_@} ${!CLAUDE_LOCK_@} ${!SHARED_TEST_@} MACHINE_LOCK_MODE CMAKE_BUILD_PARALLEL_LEVEL CTEST_PARALLEL_LEVEL MAKEFLAGS
 TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 export XDG_STATE_HOME="$T/state"
 export AGENT_BOARD_FILE="$T/state/agent-board/board.jsonl"
 printf 'procs_running 1\n' > "$T/idle-stat"
-export LOCK_PROC_STAT="$T/idle-stat"
+echo '0.10 0.10 0.10 1/100 1' > "$T/idle-load"
+export LOCK_PROC_STAT="$T/idle-stat" LOCK_PROC_LOADAVG="$T/idle-load" # nor are its processes and its load
 export LOCK_IO_MAX=0 # the machine's disk is not the cases'
 trap 'kill $(jobs -p) 2>/dev/null; sleep 0.2; [ -n "${KEEP:-}" ] || rm -rf "$T"' EXIT
 fail=0
 check() { if eval "$2"; then echo "ok   $1"; else echo "FAIL $1"; [ -n "${out:-}" ] && echo "$out" | sed 's/^/     | /' | head -20; fail=1; fi; }
 has() { grep -qF -- "$1" <<<"$2"; }
 
+# Every request has an end: one that waits for what never comes fails its case, by name, and the next ones run.
+python3() { timeout -k 5 120 python3 "$@"; }
+bash() { timeout -k 5 120 bash "$@"; }
 LP() {
     CLAUDE_LOCK_DIR="$T/locks" LOCK_ENGINE=python LOCK_NCPU=4 LOCK_DISK_FLOOR_GB=0 \
         timeout 20 python3 "$TOOLS/lock.py" "$@"
@@ -40,6 +47,7 @@ def ok(name, cond):
     print(('ok   ' if cond else 'FAIL ') + name)
     if not cond: bad.append(name)
 
+ok('the load is the one that the test gives (LOCK_PROC_LOADAVG)', lk.loadavg_1m() == 0.10)
 ok('local_build_saturated: free machine is not saturated',
    not lk.local_build_saturated('cpu free | gpu free')
    and not lk.local_build_saturated('cpu b1 | builds 1/3 | gpu free'))
