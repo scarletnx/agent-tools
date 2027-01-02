@@ -2417,7 +2417,8 @@ def check_results(job, sha, workers, revoked):
 
 
 def cmd_check_results(args):
-    """0 when each task that the board has of the commit was passed by machines of two owners; the signatures say so"""
+    """0 when each task that the board has of the commit was passed by machines of two owners; the signatures say so. How many
+    tasks it has is the board's own word, and the newest are all that it sends: with one missing nothing is decided."""
     sp = _load_proto()
     if not (args.board and args.workers):
         raise Refused('--check-results SHA requires --board URL and --workers FILE (a line NAME OWNER ssh-ed25519 KEY for each approved machine)')
@@ -2432,7 +2433,7 @@ def cmd_check_results(args):
         raise Refused('the board does not answer: %d %s' % (code, data.get('error', '')))
     print('%s, with the keys of %s and the list of revoked ones of %s:' % (
         args.check_results, args.workers, time.strftime('%Y-%m-%d %H:%M UTC', time.gmtime(gone['ts']))))
-    jobs = data.get('jobs') or []
+    jobs, count = data.get('jobs') or [], data.get('jobs_in_all')
     good = bool(jobs)
     for job in jobs:
         try:
@@ -2443,6 +2444,11 @@ def cmd_check_results(args):
         print('%s  %s' % ('CHECKED ' + status if status else 'NOTICE ', what))
         for line in lines:
             print('    ' + line)
+    print('The board says that it has %s of this commit; %d judged here.' % (
+        '%d task(s)' % count if isinstance(count, int) else 'an unknown number of tasks', len(jobs)))
+    if count != len(jobs):
+        print('Tasks are missing, and one of them may have failed: nothing is decided.')
+        return 1
     print('Each of these passed on machines of two owners.' if good else 'This does not say that the commit is good%s.' % (
         '' if jobs else ': the board has no task of it'))
     return 0 if good else 1

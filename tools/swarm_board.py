@@ -2089,12 +2089,14 @@ class SwarmBoard:
                 for r in krows
             ]
             jobs_out, disputes_out = self._query_jobs_and_disputes_locked(sha=sha)
+            count = self.conn.execute("SELECT COUNT(*) FROM jobs WHERE ? IN ('', sha)", (sha,)).fetchone()[0]
 
         return 200, {
             'now': now,
             'version': int(self.sp.PROTO_VERSION),
             'machines': machines,
             'jobs': jobs_out,
+            'jobs_in_all': count,          # JOBS has the newest of them
             'disputes': disputes_out,
         }
 

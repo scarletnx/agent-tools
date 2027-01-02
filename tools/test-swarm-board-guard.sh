@@ -469,6 +469,13 @@ clock[0] += 1
 post_revoked([sp.pubkey_fingerprint(asker_pub)])
 rc, out = check()
 ok('two machines of two owners, whose signatures are right: it counts', rc == 0 and 'CHECKED pass  ps3 hle x' in out and 'one, of annika: pass, 2 of 2' in out, out)
+ok('... and it says how many tasks there are and how many it judged', 'it has 1 task(s) of this commit; 1 judged here' in out, out)
+honest = b.handle_get_status
+for name, said in (('has one more', 2), ('does not say how many', None)):
+    b.handle_get_status = lambda sha='': (200, dict(honest(sha)[1], jobs_in_all=said))
+    rc, out = check()
+    ok('a board that %s: nothing is decided, whatever the others are' % name, rc == 1 and 'CHECKED pass' in out and 'nothing is decided' in out, out)
+b.handle_get_status = honest
 ok('the status says who signed only when a commit is asked for', 'signed' not in json.dumps(b.handle_get_status()[1]))
 code, r = call(b.handle_get_status, 'A' * 40)
 ok('... and only a whole one', code == 400 and r['error'] == 'invalid_sha', r)
@@ -525,6 +532,13 @@ p = subprocess.run([sys.executable, '-B', tools + '/lock.py', 'join', '--status'
 ok('... nor does join --status keep it to itself', p.stdout.count(SAYS) == 1, p.stdout + p.stderr)
 rc, out = check('c' * 40)
 ok('... and it never counts', rc == 1 and 'CHECKED' not in out and 'no machines of two owners (%s)' % SAYS in out, out)
+b.conn.execute('CREATE TEMP TABLE more AS SELECT * FROM jobs WHERE job_id = ?', (jid,))
+for n in range(50):
+    b.conn.execute("UPDATE more SET job_id = NULL, msg_id = ?, sha = ?", ('more%d' % n, 'c' * 40))
+    b.conn.execute('INSERT INTO jobs SELECT * FROM more')
+b.conn.commit()
+rc, out = check('c' * 40)
+ok('of 51 tasks it gets 50, and decides nothing', rc == 1 and 'it has 51 task(s) of this commit; 50 judged here' in out and 'nothing is decided' in out, out[-400:])
 clock[0] += 1
 post_revoked([sp.pubkey_fingerprint(asker_pub), sp.pubkey_fingerprint(w2_pub)])
 rc, out = check()
