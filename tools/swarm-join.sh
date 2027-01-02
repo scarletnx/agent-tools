@@ -346,7 +346,7 @@ start() {
         wall up "$DIR" "$WHO" "$DIR/home/work" "$@"
         pid=$(wall launch "$DIR" "$WHO" "$DIR/home/worker.log" -- $JOIN --config "$DIR/etc/config.json")
     else
-        pid=$(as_worker "cd $DIR/home && { nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }")
+        pid=$(as_worker "cd $DIR/home && { setsid nohup $JOIN --config $DIR/etc/config.json </dev/null >worker.log 2>&1 & echo \$!; }")
     fi
     n=0
     while [ $n -lt 30 ] && [ "$(running)" != "$pid" ] && kill -0 "$pid" 2>/dev/null; do n=$((n + 1)); sleep 1; done

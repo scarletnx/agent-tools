@@ -316,8 +316,23 @@ def tree_bytes(path):
 
 # ---------------------------------------------------------------- inside
 
+KEYCTL = {'x86_64': 250, 'aarch64': 219, 'riscv64': 219, 'loongarch64': 219, 'ppc64': 271, 'ppc64le': 271, 's390x': 280}
+JOIN, READ, MY_SESSION = 1, 11, -3
+
+
+def keyctl(*args):
+    """The Linux system call, for which libc has no name. -1 when it fails, as where the kernel keeps no keys"""
+    import ctypes
+    machine = os.uname().machine
+    if machine not in KEYCTL or sys.maxsize < 1 << 32:
+        sys.exit('swarm_wall.py does not know the number of keyctl on %s' % machine)
+    return ctypes.CDLL(None).syscall(ctypes.c_long(KEYCTL[machine]), *[ctypes.c_long(a) for a in args])
+
+
 def go_in(args):
     cut = args.index('--')
+    if sys.platform.startswith('linux') and keyctl(JOIN, 0) < 0 and keyctl(READ, MY_SESSION, 0, 0) >= 0:
+        sys.exit("the kernel's keys of whoever started the worker cannot be left behind")
     for d in args[:cut]:
         os.makedirs(d, 0o700, exist_ok=True)
     import resource
@@ -355,6 +370,8 @@ def look(ask):
             holes.append('there is a way to %s' % far)
         except OSError:
             pass
+    if sys.platform.startswith('linux') and keyctl(READ, MY_SESSION, 0, 0) > 0:
+        holes.append("keys of the kernel's keyring can be read")
     for d in ('/dev/dri', '/dev/drm'):
         for name in os.listdir(d) if os.path.isdir(d) else ():
             at = os.path.realpath(d + '/' + name)

@@ -242,6 +242,25 @@ names = set(sw.SYSTEM['freebsd']) | set(sw.SYSTEM['linux'])
 ok('neither list of what is shown has a whole /usr, /usr/local, /etc or /var, or a service\'s settings',
    not names & {'/', '/usr', '/usr/local', '/usr/local/etc', '/usr/home', '/etc', '/var', '/home', '/root', '/run', '/tmp', '/proc', '/sys', '/dev'})
 
+# ---------------------------------------------------------------- the kernel's keys
+if not wall.fds:
+    KEYS = '''import ctypes, sys
+libc = ctypes.CDLL(None, use_errno=True)
+n = {"x86_64": (248, 250), "ppc64": (269, 271), "ppc64le": (269, 271), "s390x": (278, 280)}.get(__import__("os").uname().machine, (217, 219))
+call = lambda *a: libc.syscall(*[ctypes.c_long(x) if isinstance(x, int) else x for x in a])
+find = lambda: call(n[1], 10, -3, b"user", b"xspe-wall-test", 0)
+'''
+    here = subprocess.run([sys.executable, '-c', KEYS + '''
+if call(n[1], 1, 0) < 0: print("no keys here"); sys.exit()
+call(n[0], b"user", b"xspe-wall-test", b"PRIVATE", 7, -3)
+import subprocess
+print(find() > 0, subprocess.run(sys.argv[1:], capture_output=True, text=True))'''] + wall.command([sys.executable, '-c', KEYS + 'print("found" if find() > 0 else "nothing")'], src, ENV),
+        capture_output=True, text=True).stdout
+    if 'no keys here' in here:
+        print('skip this kernel keeps no keys')
+    else:
+        ok('a key that whoever started the worker keeps in the kernel is not found inside', here.startswith('True') and "'nothing" in here, here)
+
 # ---------------------------------------------------------------- what a step has in memory, where only the jail sees it
 if wall.fds:
     EAT = "import time; x = b'x' * (150 << 20); time.sleep(3)"
