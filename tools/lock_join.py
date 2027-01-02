@@ -2288,7 +2288,7 @@ def change_revoked(board_url, key_path, fp, revoke):
             return 0, {'error': 'the list on the board is not signed by this key, so it was left as it is: %s' % e.detail}
         fps, ts = set(old['revoked']), old['ts']
     new = fps | {fp} if revoke else fps - {fp}
-    if new == fps:
+    if new == fps and ts:        # without a list on the board nothing counts: the first one is signed also when it is empty
         return 200, {'revoked': len(fps), 'changed': False}
     return board_post_signed(board_url, '/api/v1/revoked', sp.build_signed_revoked(new, key_path, now=max(int(time.time()), ts + 1))[0])
 

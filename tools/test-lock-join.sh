@@ -834,7 +834,7 @@ try:
         def __init__(self, xff):
             self.headers = {'X-Forwarded-For': xff}
             self.client_address = ('127.0.0.1', 12345)
-            self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For'})()
+            self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For', 'say_once': lambda *_: None})()
     ok('board: X-Forwarded-For picks rightmost proxy-appended IP (not spoofed leftmost)',
        _FakeH('1.2.3.4, 203.0.113.7')._client_ip() == '203.0.113.7')
 

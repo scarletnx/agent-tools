@@ -13,7 +13,7 @@ TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
 python3 - "$TOOLS" "$T" <<'PY'
-import json, os, socket, subprocess, sys, threading, time, urllib.error, urllib.request
+import json, os, re, socket, subprocess, sys, threading, time, urllib.error, urllib.request
 tools, tmp = sys.argv[1:]
 sys.dont_write_bytecode = True
 sys.path.insert(0, tools)
@@ -207,6 +207,15 @@ ok('a board that is not told whether a proxy is before it does not start, and sa
 ok('... nor one that is told both', start('--no-proxy', '--trust-proxy-header', 'X-Real-IP')[0] == 2)
 for a in (['--no-proxy'], ['--trust-proxy-header', 'X-Real-IP']):
     ok('it starts with ' + a[0], 'listening' in start(*a)[1])
+p = subprocess.Popen([sys.executable, tools + '/swarm_board.py', '--db', tmp + '/start.db', '--owners-signers', owners, '--allow-writable-for-test',
+                      '--port', '0', '--trust-proxy-header', 'X-Real-IP'], stderr=subprocess.PIPE, text=True)
+at = re.search(r'http://[0-9.:]+', p.stderr.readline()).group()
+for h in ({'X-Forwarded-For': '192.0.2.1'}, {'X-Real-IP': 'nobody'}, {'X-Real-IP': '192.0.2.1'}, {'X-Real-IP': '192.0.2.2'}):
+    urllib.request.urlopen(urllib.request.Request(at + '/api/v1/health', headers=h), timeout=10).close()
+p.terminate()
+said = p.communicate(timeout=20)[1]
+ok('its log says, once each, that a request came without the header and that one had it, and no address',
+   said.count('without an address in X-Real-IP') == 1 == said.count('X-Real-IP says who asks') and '192.0.2.' not in said, said)
 JAILED = '''import socket, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, %r)
@@ -239,7 +248,7 @@ class H(sb.SwarmRequestHandler):
     def __init__(self, xff, peer):
         self.headers = {'X-Forwarded-For': xff} if xff else {}
         self.client_address = (peer, 1)
-        self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For'})()
+        self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For', 'say_once': lambda *_: None})()
 
 
 ok('the board counts so what the proxy says and who connects',
@@ -581,6 +590,8 @@ for n, who, pub in ALL:
                         '--principal', n, '--owner', who, '--roles', 'run', '--target-pubkey', pub], capture_output=True, text=True)
 ok('who approves a machine has it noted in the list', p.returncode == 0 and sorted(x for x in open(listed).read().splitlines() if x[0] != '#') == sorted(' '.join(a) for a in ALL),
    p.stdout + p.stderr)
+rc, out = check()
+ok('... and the board has its first signed list of revoked keys, without one in it', rc == 1 and 'no task of it' in out and b.conn.execute('SELECT COUNT(*) FROM revoked').fetchone()[0] == 1, out)
 httpd.shutdown()
 httpd.server_close()
 clock[0] = was

@@ -2203,8 +2203,7 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
     ):
         self.board = board
         self.trust_proxy_header = trust_proxy_header
-        self._warned_untrusted_proxy = False
-        self._warn_lock = threading.Lock()
+        self._said, self._said_lock = set(), threading.Lock()
         self.max_workers = max(1, int(max_workers))
         self.socket_timeout = max(0.5, float(socket_timeout))
         proto_cap = int(getattr(board.sp, 'MAX_BODY_BYTES', MAX_HTTP_BODY_BYTES))
@@ -2220,6 +2219,13 @@ class SwarmHTTPServer(http.server.ThreadingHTTPServer):
             max_workers=self.max_workers, thread_name_prefix='swarm-http',
         )
         super().__init__(server_address, SwarmRequestHandler)
+
+    def say_once(self, what):
+        with self._said_lock:
+            new = what not in self._said
+            self._said.add(what)
+        if new:
+            _log(what)
 
     def on_line(self, request, came):
         """REQUEST waits for its client, since CAME; None: it does not, the board is at work on it"""
@@ -2326,29 +2332,22 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
 
     def _client_ip(self):
         hdr_name = self.server.trust_proxy_header
-        hdr_low = hdr_name.lower() if hdr_name else ''
-        for fwd_hdr in ('X-Forwarded-For', 'Forwarded'):
-            if self.headers.get(fwd_hdr) and fwd_hdr.lower() != hdr_low:
-                if not getattr(self.server, '_warned_untrusted_proxy', True):
-                    lock = getattr(self.server, '_warn_lock', None)
-                    if lock is not None:
-                        with lock:
-                            if not self.server._warned_untrusted_proxy:
-                                self.server._warned_untrusted_proxy = True
-                                _log('WARNING: received %s header while --trust-proxy-header=%s; ignoring forwarding header and using peer IP' % (
-                                    fwd_hdr, hdr_name or 'none',
-                                ))
-                break
         if hdr_name:
-            val = self.headers.get(hdr_name, '')
-            if val:
-                # Use the rightmost valid IP appended by the trusted reverse proxy (not spoofable leftmost)
-                for part in reversed(val.split(',')):
-                    cand = part.strip()
-                    try:
-                        return rate_address(cand)
-                    except ValueError:
-                        continue
+            # Use the rightmost valid IP appended by the trusted reverse proxy (not spoofable leftmost)
+            for part in reversed((self.headers.get(hdr_name) or '').split(',')):
+                try:
+                    address = rate_address(part.strip())
+                except ValueError:
+                    continue
+                self.server.say_once('%s says who asks: seen in a request' % hdr_name)
+                return address
+            self.server.say_once('WARNING: a request without an address in %s: it counts by who connected here. If it came through the '
+                                 'proxy, that writes another header, and the limits count everybody behind it as one' % hdr_name)
+        else:
+            for fwd_hdr in ('X-Forwarded-For', 'Forwarded'):
+                if self.headers.get(fwd_hdr):
+                    self.server.say_once('WARNING: received %s header without --trust-proxy-header; ignoring forwarding header and '
+                                         'using peer IP' % fwd_hdr)
         return rate_address(self.client_address[0]) if self.client_address else '127.0.0.1'
 
     def _send_json(self, status, payload):
