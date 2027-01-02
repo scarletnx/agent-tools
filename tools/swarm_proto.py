@@ -71,6 +71,7 @@ MAX_FAIL_LINES = 8
 MAX_RESULT_TESTS = 250
 MAX_TEST_GLOBS = 16
 SSH_VERIFY_TIMEOUT_SEC = 5
+SIGN_TIMEOUT_SEC = 300                # somebody may have to type a passphrase
 
 SHA_RE = re.compile(r'^[0-9a-f]{40}$')
 SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
@@ -351,12 +352,18 @@ def load_allowed_signers_fps(allowed_signers_path):
 def sign_bytes(payload_bytes, namespace, key_path):
     """Sign PAYLOAD_BYTES with OpenSSH `ssh-keygen -Y sign` under NAMESPACE."""
     check_secret_file_0600(key_path, 'signing key')
-    r = subprocess.run(
-        ['ssh-keygen', '-Y', 'sign', '-n', namespace, '-f', key_path],
-        input=payload_bytes, capture_output=True, env=clean_env(), timeout=30,
-    )
+    try:
+        # a key with a passphrase: an agent that has it signs, or ssh-keygen asks at the terminal. Without both it fails at once
+        r = subprocess.run(
+            ['ssh-keygen', '-Y', 'sign', '-n', namespace, '-f', key_path],
+            input=payload_bytes, capture_output=True, timeout=SIGN_TIMEOUT_SEC,
+            env=clean_env({k: os.environ[k] for k in ('SSH_AUTH_SOCK',) if k in os.environ}),
+        )
+    except subprocess.TimeoutExpired:
+        raise ProtoError('sign_failed', 'ssh-keygen -Y sign had no passphrase after %d s' % SIGN_TIMEOUT_SEC)
     if r.returncode != 0:
-        raise ProtoError('sign_failed', 'ssh-keygen -Y sign failed (rc=%d)' % r.returncode)
+        why = r.stderr.decode('utf-8', errors='replace').strip().splitlines()
+        raise ProtoError('sign_failed', 'ssh-keygen -Y sign failed (rc=%d): %s' % (r.returncode, why[-1] if why else ''))
     sig = r.stdout.decode('utf-8', errors='replace')
     if SIG_BEGIN not in sig or SIG_END not in sig:
         raise ProtoError('sign_failed', 'ssh-keygen -Y sign produced invalid output')

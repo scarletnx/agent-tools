@@ -13,12 +13,49 @@ has() { grep -qF -- "$1" <<<"$2"; }
 if [ -z "${SWARM_JOIN_ROOM:-}" ]; then
     T=$(mktemp -d)
     trap 'rm -rf "${T:?}"' EXIT
-    join() { out=$(env HOME="$T" XDG_CONFIG_HOME= sh "$TOOLS/swarm-join.sh" "$@" 2>&1); rc=$?; }
+    join() { out=$(env HOME="$T" XDG_CONFIG_HOME= sh "$TOOLS/swarm-join.sh" "$@" 2>&1 </dev/null); rc=$?; }
     join --ask --name liz --dry-run
     check "--ask --dry-run makes nothing" '[ $rc = 0 ] && [ ! -e "$T/.config" ]'
     join --ask --name liz
     line=$(cat "$T/.config/xspe-swarm/liz_ed25519.pub"); mode=$(stat -c %a "$T/.config/xspe-swarm/liz_ed25519")
     check "--ask makes a key and prints its public line" '[ $rc = 0 ] && has "$line" "$out" && [ "$mode" = 600 ]'
+    check "... without a passphrase, as there is no terminal to ask for one, and says so" 'has "has no passphrase" "$out" && ssh-keygen -y -P "" -f "$T/.config/xspe-swarm/liz_ed25519" >/dev/null'
+    # at_tty PASSPHRASE COMMAND...: the command at a terminal of its own, where somebody types the passphrase when asked
+    at_tty() { out=$(env HOME="$T" XDG_CONFIG_HOME= python3 -B - "$@" <<'PY'
+import os, pty, select, sys
+pid, fd = pty.fork()
+if pid == 0:
+    os.execvp(sys.argv[2], sys.argv[2:])
+got, asked = b'', 0
+while select.select([fd], [], [], 30)[0]:
+    try:
+        b = os.read(fd, 4096)
+    except OSError:
+        break
+    if not b:
+        break
+    got += b
+    while got.lower().count(b'passphrase for') + got.lower().count(b'same passphrase') > asked:
+        asked += 1
+        os.write(fd, sys.argv[1].encode() + b'\n')
+print(got.decode(), 'asked %d times' % asked)
+sys.exit(os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+PY
+    ); rc=$?; }
+    key=$T/.config/xspe-swarm/pass_ed25519
+    at_tty 'a secret' sh "$TOOLS/swarm-join.sh" --ask --name pass
+    check "--ask at a terminal: the key has the passphrase that was typed" '[ $rc = 0 ] && has "asked 2 times" "$out" && ! has "has no passphrase" "$out" && ! ssh-keygen -y -P "" -f "$key" >/dev/null 2>&1 && ssh-keygen -y -P "a secret" -f "$key" >/dev/null'
+    at_tty '' sh "$TOOLS/swarm-join.sh" --ask --name empty
+    check "... and none when nothing was typed" '[ $rc = 0 ] && has "asked 2 times" "$out" && has "has no passphrase" "$out"'
+    at_tty x sh "$TOOLS/swarm-join.sh" --ask --name bare --no-passphrase
+    check "... and is not asked for with --no-passphrase" '[ $rc = 0 ] && has "asked 0 times" "$out" && has "has no passphrase" "$out"'
+    sign='import sys; sys.path.insert(0, sys.argv[1]); import swarm_proto as sp; print(sp.sign_bytes(b"x", "xspe-swarm-job", sys.argv[2]).split()[0])'
+    at_tty 'a secret' python3 -B -c "$sign" "$TOOLS" "$key"
+    check "such a key signs a task, after the passphrase" '[ $rc = 0 ] && has "asked 1 times" "$out" && has "-----BEGIN" "$out"'
+    out=$(setsid -w env -u DISPLAY -u WAYLAND_DISPLAY -u SSH_AUTH_SOCK timeout 20 python3 -B -c "$sign" "$TOOLS" "$key" 2>&1 </dev/null); rc=$?
+    check "... and without a terminal it is refused at once, with the reason" '[ $rc = 1 ] && has "sign_failed" "$out" && has "passphrase" "$out"'
+    out=$(setsid -w ssh-agent sh -c 'printf "echo a secret" > "$1/askpass"; chmod +x "$1/askpass"; sed -i "1i#!/bin/sh" "$1/askpass"; SSH_ASKPASS=$1/askpass SSH_ASKPASS_REQUIRE=force ssh-add -q "$2" && exec python3 -B -c "$3" "$4" "$2"' sh "$T" "$key" "$sign" "$TOOLS" 2>&1 </dev/null); rc=$?
+    check "... but signs by an agent that has the key" '[ $rc = 0 ] && has "-----BEGIN" "$out"'
     join --ask --name liz
     check "--ask again: the same key" '[ $rc = 0 ] && has "$line" "$out"'
     join --ask --name 'Liz box'

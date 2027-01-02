@@ -9,7 +9,9 @@
 #
 # and as yourself, to ask the swarm for work (that needs no worker):
 #
-#   sh swarm-join.sh --ask --name OWNER                    make a key to ask with, and print its public line
+#   sh swarm-join.sh --ask --name OWNER                    make a key to ask with, and print its public line. At a
+#                                                          terminal it asks for a passphrase, which may be empty;
+#                                                          with --no-passphrase, or without a terminal, it has none
 #
 #   --dry-run                only say what would be done (also with --remove)
 #   --dir DIR                where everything goes (/var/db/xspe-swarm, on Linux /var/lib/xspe-swarm)
@@ -406,19 +408,28 @@ ask() {
         if [ -n "$DRY" ]; then say "swarm-join: makes the key $key"; exit 0; fi
         mkdir -p "$d"
         chmod 700 "$d"
-        ssh-keygen -q -t ed25519 -N '' -C "xspe-swarm-$NAME" -f "$key"
+        if [ -t 0 ] && [ -z "$BARE" ]; then
+            say "swarm-join: a passphrase keeps the key yours where others can read your files. Empty: none." >&2
+            ssh-keygen -q -t ed25519 -C "xspe-swarm-$NAME" -f "$key"
+        else
+            ssh-keygen -q -t ed25519 -N '' -C "xspe-swarm-$NAME" -f "$key"
+        fi
+    fi
+    if ssh-keygen -y -P '' -f "$key" >/dev/null 2>&1; then
+        say "swarm-join: the key has no passphrase: who can read that file asks in your name. To give it one: ssh-keygen -p -f $key" >&2
     fi
     say "swarm-join: your key is $key, and stays there. Send us this line:" >&2
     cat "$key.pub"
 }
 
 main() {
-    do=set_up DRY='' NAME='' OWNER='' DIR='' DISK='' RAM='' GPU='' ASKER='' BOARD='' KING='' NOW=''
+    do=set_up DRY='' NAME='' OWNER='' DIR='' DISK='' RAM='' GPU='' ASKER='' BOARD='' KING='' NOW='' BARE=''
     [ $# -gt 0 ] || set -- --help
     while [ $# -gt 0 ]; do
         case $1 in
             --dry-run) DRY=1 ;;
             --now) NOW=--now ;;
+            --no-passphrase) BARE=1 ;;
             --start|--stop|--remove|--ask) do=${1#--} ;;
             -h|--help) sed -n '3,/^set -eu/{/^set -eu/d;s/^# \{0,1\}//p;}' "$0"; exit 0 ;;
             --name|--owner|--dir|--disk-gb|--ram-reserve-gb|--allow-gpu|--asker|--board|--board-owner)
