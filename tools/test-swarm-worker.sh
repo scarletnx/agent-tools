@@ -163,7 +163,7 @@ J1 = commit('j1', 'j', M1, tests='{"tests": [[7]]}')
 
 # ---- a board and a worker
 os.mkdir(T + '/keys', 0o700)
-for n in ('owner', 'asker', 'worker', 'late'):
+for n in ('owner', 'asker', 'worker', 'late', 'other'):
     sh('ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', n, '-f', '%s/keys/%s' % (T, n))
 pub = lambda n: sp.normalize_pubkey(open('%s/keys/%s.pub' % (T, n)).read().strip())
 home, st, wd = T + '/home', T + '/home/state', T + '/home/work'
@@ -195,7 +195,7 @@ try:
             return json.load(r)
 
     sh(sys.executable, T + '/tools/lock.py', 'join', '--probe', '--no-bench', '--register', '--board', url, '--key', key, '--worker-id', 'w1')
-    for who, role in (('asker', 'ask'), ('worker', 'run'), ('late', 'ask')):
+    for who, role in (('asker', 'ask'), ('worker', 'run'), ('late', 'ask'), ('other', 'run')):
         ask('/api/v1/admin', sp.build_signed_admin('approve', T + '/keys/owner', target_pubkey=pub(who), principal=who, owner='us', roles=role)[0])
 
     write(T + '/bin/ask.json', json.dumps({
@@ -278,6 +278,17 @@ try:
     r = sh(sys.executable, T + '/tools/lock.py', 'join', '--sign-job', '--key', T + '/keys/asker', '--', 'run', M1, 'ps1', 'hle', '^t-')
     v = dict(l.split('=', 1) for l in r.splitlines() if '=' in l)
     ok('a task is asked for 4 hours', int(v['exp']) - int(v['ts']) == 4 * 3600, r)
+
+    # ---- a task that another machine is at stays in the list
+    n = ask('/api/v1/jobs', sp.build_signed_job(M1, 'ps1', 'hle', 'names', 't-one', T + '/keys/asker')[0])['job_id']
+    ask('/api/v1/claim', sp.build_signed_claim(n, 1.0, 8.0, 50.0, 2, T + '/keys/other')[0])
+    p = subprocess.Popen([sys.executable, T + '/tools/lock.py', 'join', '--config', cfg + '/config.json', '--board', url, '--git-url', up, '--poll-sec', '1',
+                          '--allowed-signers', cfg + '/allowed_signers', '--key', key, '--state-dir', st, '--work-dir', wd, '--worker-id', 'w1'],
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+    time.sleep(6)
+    p.terminate()
+    out = p.communicate(timeout=60)[0]
+    ok('a worker asks for it once, and not at each look', out.count('claim job #%d declined (409: not_available)' % n) == 1, out)
 
     # ---- revoked keys
     def admin(*a):

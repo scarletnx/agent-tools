@@ -1,7 +1,8 @@
 #!/bin/bash
 # Gate test of what tools/swarm_board.py refuses and hides: no ssh-keygen for a key that is not approved, a message seen
 # before or a bad join beyond the address's share; an IPv6 /64 counts as one address; a join nobody approved goes after
-# 72 hours and is in no public answer; one machine's failure is never "verified"; a result's sums must add up; and the
+# 72 hours and is in no public answer; whether another machine checks a task, no answer tells who is at work on it, and no
+# machine alone ends one; one machine's failure is never "verified"; a result's sums must add up; and the
 # public answers hold no owner, no processor and no time finer than the hour.
 set -u
 export LC_ALL=C.UTF-8
@@ -190,7 +191,8 @@ def both(name, a, c, sa='pass', sc='pass'):
     for k, t, s in ((w1, a, sa), (w2, c, sc)):
         r = call(b.handle_post_result, result(k, claim(b, k, jid), jid, t, s))
         assert r[0] == 200, r
-    return b, r[1]['trust_state'], b.get_local_status()
+    st = b.get_local_status()
+    return b, st['jobs'][0]['trust_state'], st
 
 
 _, trust, _ = both('same', P, P)
@@ -206,6 +208,80 @@ ok('the same tests with another verdict are never verified', trust != 'verified'
 ok('... and nobody is punished for it', all(m['state'] == 'approved' and not m['warn_count'] for m in st['machines']))
 _, trust, _ = both('fails', dict(P, t3='fail'), dict(P, t3='fail'), 'fail', 'fail')
 ok('the same failure on both is verified', trust == 'verified', trust)
+
+# ---------------------------------------------------------------- does a machine find out that it is checked?
+def try_claim(b, k, jid):
+    return call(b.handle_claim, sp.build_signed_claim(jid, 10.0, 8.0, 50.0, 2, k, now=clock[0])[0])
+
+
+def seen(b):
+    st = b.handle_get_status()[1]
+    st.pop('now')
+    return json.dumps([b.handle_get_jobs(), st, b.handle_get_weights()], sort_keys=True)
+
+
+w4, w4_pub, w4_fp = key('w4')
+start, task = clock[0], job(asker)
+logs = {}
+for audit in (0.0, 1.0):
+    clock[0] = start
+    b = board('blind%d' % audit, audit_rate=audit)
+    log = logs[audit] = []
+    approve(b, asker_pub, 'annika', 'annika', 'ask')
+    for pub, name, who in ((w1_pub, 'one', 'annika'), (w2_pub, 'two', 'annika'), (w3_pub, 'three', 'bobby'), (w4_pub, 'four', 'carl')):
+        approve(b, pub, name, who, 'run')
+    jid = call(b.handle_post_job, task)[1]['job_id']
+    lease = claim(b, w1, jid)
+    log.append(('the lists, once a machine has the task', seen(b)))
+    log.append(('the same machine asking again', try_claim(b, w1, jid)))
+    log.append(("the same owner's other machine asking", try_claim(b, w2, jid)))
+    other = try_claim(b, w3, jid)
+    ok('another owner\'s machine %s' % ('checks the task' if audit else 'is not needed'), other[0] == (200 if audit else 409), other)
+    log.append(('the lists, with another machine at it too', seen(b)))
+    for _ in range(4):
+        clock[0] += 200
+        for k, l in ((w1, lease), (w3, other[1].get('lease_id'))):
+            assert not l or call(b.handle_ping, ping(k, l, jid))[0] == 200
+    log.append(("the same owner's other machine asking later", try_claim(b, w2, jid)))
+    if audit:
+        call(b.handle_post_result, result(w3, other[1]['lease_id'], jid, {}, 'timeout'))
+    log.append(('the lists, when another machine gave it back', seen(b)))
+    if audit:
+        call(b.handle_post_result, result(w4, claim(b, w4, jid), jid, P))
+    log.append(('the lists, when another machine has answered', seen(b)))
+    r = call(b.handle_post_result, result(w1, lease, jid, P))
+    log.append(('the answer to its own result', (r[0], sorted(r[1]))))
+for (what, a), (_, c) in zip(*logs.values()):
+    ok('nothing tells a machine that it is checked: ' + what, a == c, '%.300s\n     | %.300s' % (a, c))
+ok('... and it was checked', b.get_local_status()['jobs'][0]['trust_state'] == 'verified', b.get_local_status()['jobs'][0])
+
+b = board('alone')
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+approve(b, w1_pub, 'one', 'annika', 'run')
+approve(b, w2_pub, 'two', 'bobby', 'run')
+jid = call(b.handle_post_job, job(asker))[1]['job_id']
+state = lambda: [j for j in b.get_local_status()['jobs'] if j['job_id'] == jid][0]['state']
+again = []
+for _ in range(3):
+    r = try_claim(b, w1, jid)
+    if r[0] == 200:
+        call(b.handle_post_result, result(w1, r[1]['lease_id'], jid, {}, 'timeout'))
+    again.append(try_claim(b, w1, jid)[0])
+    clock[0] += 900
+ok('one machine that always gives a task back does not end it', state() == 'open', state())
+ok('... and has it again only after the others had their time', again == [409] * 3, again)
+ok('... and the operator sees it', [m.get('tasks_without_verdict') for m in b.get_local_status()['machines'] if m['name'] == 'one'] == [1])
+lease = try_claim(b, w2, jid)[1].get('lease_id', 'none')
+call(b.handle_post_result, result(w2, lease, jid, {}, 'timeout'))
+ok('two machines that do end it', state() == 'flagged', state())
+jid = call(b.handle_post_job, job(asker, '^long$'))[1]['job_id']
+lease, held = claim(b, w1, jid), 0
+while held < 9 * 3600 and call(b.handle_ping, ping(w1, lease, jid))[0] == 200:
+    clock[0] += 200
+    held += 200
+ok('no machine holds a task for ever, however well it pings', held <= 5 * 3600, held)
+clock[0] += 300
+ok('... and then another one can have it', try_claim(b, w2, jid)[0] == 200)
 
 # ---------------------------------------------------------------- sums
 b = board('sums')
@@ -239,7 +315,7 @@ for what, got in (('status', b.handle_get_status()[1]), ('jobs', None)):
         elif isinstance(v, list):
             for x in v:
                 walk(x, name)
-        elif isinstance(v, int) and v > 10 ** 9 and name not in ('now', 'owner_priority_until'):
+        elif isinstance(v, int) and v > 10 ** 9 and name != 'now':
             times.append((name, v))
     walk(got)
     text = json.dumps(got)

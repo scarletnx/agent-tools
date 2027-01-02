@@ -884,10 +884,10 @@ try:
     ok('e2e no false greens: job #1 with excluded GPU test recorded status=partial & notrun=1',
        j1.get('state') == 'done' and r1_rec.get('status') == 'partial' and r1_rec.get('notrun') == 1, str(j1))
 
-    # Public /api/v1/status privacy: machines entries expose ONLY {name, state, speed, busy}!
+    # Public /api/v1/status privacy: machines entries expose ONLY {name, state, speed}!
     m_pub = stA.get('machines', [{}])[0]
-    ok('board privacy: public GET /api/v1/status exposes ONLY {name, state, speed, busy}',
-       set(m_pub.keys()) == {'name', 'state', 'speed', 'busy'}, str(m_pub))
+    ok('board privacy: public GET /api/v1/status exposes ONLY {name, state, speed}',
+       set(m_pub.keys()) == {'name', 'state', 'speed'}, str(m_pub))
 
     # lock.py join --status --board URL + local swarm_board.py --db --status
     r_st_cli = subprocess.run(
@@ -992,6 +992,13 @@ try:
     ])
     procs.append(pB)
 
+    def told(jid, db=dbB):
+        """What the operator sees of a task: the machines themselves hear only that their result came"""
+        out = subprocess.run([sys.executable, os.path.join(tools_dir, 'swarm_board.py'), '--db', db, '--status'],
+                             capture_output=True, text=True, timeout=10).stdout
+        j = next(j for j in json.loads(out)['jobs'] if j['job_id'] == jid)
+        return {'job_state': j['state'], 'trust_state': j['trust_state']}
+
     def join_and_approve(kp, pub, name, owner, roles, isa_list):
         if 'run' in roles:
             jt, _ = sp.build_signed_join({
@@ -1029,25 +1036,30 @@ try:
     c_ok1, r_ok1 = req_json(urlB + '/api/v1/claim', 'POST', cl_w1)
     ok('board: requester owner claims immediately during priority window', c_ok1 == 200)
 
-    # 2. Cross-owner fallback (2s): w1b (same owner dravee) blocked before 2s, allowed after 2s -> verified_same_owner!
-    cl_w1b_early, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
-    c_same_early, _ = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b_early)
-    ok('board: same-owner slot 2 blocked before fallback window', c_same_early == 409)
-    time.sleep(2.2)
-    cl_w1b, _ = sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)
-    c_same_ok, r_same_ok = req_json(urlB + '/api/v1/claim', 'POST', cl_w1b)
-    ok('board: same-owner slot 2 allowed after fallback window', c_same_ok == 200, str(r_same_ok))
+    # 2. Cross-owner fallback (2s): w1b (same owner dravee) gets the second slot only after w1 answered and 2s more -> verified_same_owner!
+    def try_w1b():
+        return req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid1, 10.0, 12.0, 40.0, 2, k_w1b)[0])
 
-    # Both submit matching pass results -> verified_same_owner!
-    for kp, lid in ((k_w1, r_ok1['lease_id']), (k_w1b, r_same_ok['lease_id'])):
-        rt, _ = sp.build_signed_result({
+    def t1_pass(kp, lid):
+        return req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
             'lease_id': lid, 'job_id': jid1, 'sha': ok_sha, 'status': 'pass',
             'total': 1, 'passed': 1, 'failed': 0, 'skipped': 0, 'notrun': 0,
             'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'a' * 64,
             'cpu': 'Test CPU', 'isa': ['avx2'],
-        }, {'t1': ('pass', 1.0)}, [], kp)
-        cr, rr = req_json(urlB + '/api/v1/results', 'POST', rt)
-    ok('board: same-owner dual-run tagged verified_same_owner', rr.get('trust_state') == 'verified_same_owner', str(rr))
+        }, {'t1': ('pass', 1.0)}, [], kp)[0])
+
+    time.sleep(2.2)
+    c_same_early, _ = try_w1b()
+    ok('board: an owner\'s second machine gets no slot before the first has answered, however long it waits', c_same_early == 409)
+    t1_pass(k_w1, r_ok1['lease_id'])
+    c_same_early, _ = try_w1b()
+    ok('board: ... nor right after', c_same_early == 409)
+    time.sleep(2.2)
+    c_same_ok, r_same_ok = try_w1b()
+    ok('board: same-owner slot 2 allowed after fallback window', c_same_ok == 200, str(r_same_ok))
+    _, rr = t1_pass(k_w1b, r_same_ok['lease_id'])
+    ok('board: a machine hears of its result only that it came', set(rr) == {'ok', 'result_id'}, str(rr))
+    ok('board: same-owner dual-run tagged verified_same_owner', told(jid1)['trust_state'] == 'verified_same_owner', str(told(jid1)))
 
     # 3. ISA divergence (avx2 vs avx2,avx512f): job marked isa_divergence, NEITHER worker suspended!
     jt2, _ = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^t2$', k_req)
@@ -1068,6 +1080,7 @@ try:
     }, {'t2': ('fail', 1.0)}, ['t2: diff'], k_w2)[0])
     _, stB = req_json(urlB + '/api/v1/status')
     w2_rec = next(m for m in stB['machines'] if m['name'] == 'w2')
+    r_div = told(jid2)
     ok('board: differing ISA disagreement flagged isa_divergence & NOT suspended',
        r_div.get('job_state') == 'isa_divergence' and w2_rec.get('state') == 'approved', str((r_div, w2_rec)))
 
@@ -1090,6 +1103,7 @@ try:
         'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'FreeBSD CPU', 'isa': ['avx2'],
     }, {'sub_common': ('pass', 0.5), 'sub_fbsd': ('pass', 0.3), 'sub_linux': ('notrun', 0.0)}, [], k_w3,
        notrun_reasons={'sub_linux': 'unregistered'})[0])
+    r_sub = told(jid_sub)
     ok('board: Linux/FreeBSD differing subsets agree on intersection without false dispute',
        r_sub.get('job_state') == 'done' and r_sub.get('trust_state') == 'verified', str(r_sub))
 
@@ -1117,7 +1131,7 @@ try:
             'total': len(t2_map), 'passed': p2, 'failed': f2, 'skipped': 0, 'notrun': n2,
             'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'b' * 64, 'cpu': 'CPU 2', 'isa': ['avx2'],
         }, t2_map, [], k_w3, notrun_reasons=nr2)[0])
-        return r2
+        return told(jid)
 
     r_zo1 = run_zero_overlap(
         'zo1', {'zo1_a': ('pass', 0.4)}, 'pass',
@@ -1157,6 +1171,7 @@ try:
         'total': 1, 'passed': 0, 'failed': 0, 'skipped': 0, 'notrun': 1,
         'elapsed_s': 0.5, 'peak_rss_mb': 100, 'log_sha256': 'c' * 64, 'cpu': 'CPU 3', 'isa': ['avx2'],
     }, {'ztb': ('notrun', 0.0)}, [], k_w3, notrun_reasons={'ztb': 'needs_gpu'})[0])
+    r_tb3 = told(jid_tb)
     ok('board: all-notrun tie-breaker (corroborated=False) does not falsely verify or strike peer',
        r_tb3.get('job_state') == 'disputed' and r_tb3.get('trust_state') == 'disputed', str(r_tb3))
 
@@ -1181,7 +1196,7 @@ try:
             'total': 1, 'passed': 0, 'failed': 1, 'skipped': 0, 'notrun': 0,
             'elapsed_s': 1.0, 'peak_rss_mb': 100, 'log_sha256': 'e' * 64, 'cpu': 'AVX2 B', 'isa': ['avx2'],
         }, {tname: ('fail', 1.0)}, [tname + ': lie'], k_w4)[0])
-        return jid, r_d
+        return jid, told(jid)
 
     jid_tie1, r_disp1 = run_same_isa_dispute('ttie1')
     ok('board: same-ISA 2-way disagreement enters disputed state', r_disp1.get('job_state') == 'disputed', str(r_disp1))
@@ -1189,11 +1204,12 @@ try:
     # While disputed slot 3 is unfilled: GET /status MUST redact peer results AND different-ISA worker MUST be rejected from claiming slot 3!
     _, st_disp = req_json(urlB + '/api/v1/status')
     j_disp = next(j for j in st_disp['jobs'] if j['job_id'] == jid_tie1)
-    ok('board: GET /status hides peer results while disputed tie-breaker slot is open',
-       j_disp.get('results') == [], str(j_disp))
+    ok('board: GET /status hides peer results, and that there is a dispute, while disputed tie-breaker slot is open',
+       j_disp.get('results') == [] and j_disp.get('state') == 'open' and 'disputed' not in json.dumps(j_disp)
+       and jid_tie1 not in [d['job_id'] for d in st_disp['disputes']], str(j_disp))
     c_isa_cl, r_isa_cl = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie1, 5.0, 12.0, 40.0, 2, k_w2)[0])
     ok('board: different-ISA worker blocked from claiming disputed tie-breaker slot',
-       c_isa_cl == 409 and r_isa_cl.get('error') == 'tiebreaker_isa_mismatch', str((c_isa_cl, r_isa_cl)))
+       c_isa_cl == 409 and r_isa_cl.get('error') == 'not_available', str((c_isa_cl, r_isa_cl)))
 
     _, lt3 = req_json(urlB + '/api/v1/claim', 'POST', sp.build_signed_claim(jid_tie1, 5.0, 12.0, 40.0, 2, k_w3)[0])
     _, r_res1 = req_json(urlB + '/api/v1/results', 'POST', sp.build_signed_result({
@@ -1259,14 +1275,24 @@ try:
     req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1, principal='w1', owner='dravee', roles='run')[0])
     _, rj_fl = req_json(urlC + '/api/v1/jobs', 'POST', sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^tfl$', k_req)[0])
     jfl = rj_fl['job_id']
-    c_cl1, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    req_json(urlC + '/api/v1/admin', 'POST', sp.build_signed_admin('approve', k_own, target_pubkey=pub_w1b, principal='w1b', owner='dravee', roles='run')[0])
+
+    def claim_c(kp):
+        return req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, kp)[0])[0]
+
+    def state_c():
+        return next(j for j in req_json(urlC + '/api/v1/status')[1]['jobs'] if j['job_id'] == jfl)
+
+    c_cl1 = claim_c(k_w1)
     time.sleep(2.2)
-    c_cl2, _ = req_json(urlC + '/api/v1/claim', 'POST', sp.build_signed_claim(jfl, 5.0, 12.0, 40.0, 1, k_w1)[0])
+    jfl_rec = state_c()
+    ok('board: a machine that stops pinging gives the task back, and it stays open', c_cl1 == 200 and jfl_rec['state'] == 'open', str(jfl_rec))
+    ok('board: ... and is not given it again at once', claim_c(k_w1) == 409)
+    c_cl2 = claim_c(k_w1b)
     time.sleep(2.2)
-    _, stC = req_json(urlC + '/api/v1/status')
-    jfl_rec = next(j for j in stC['jobs'] if j['job_id'] == jfl)
-    ok('board: 2 missed-ping lease returns mark job flagged',
-       c_cl1 == 200 and c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) >= 2,
+    jfl_rec = state_c()
+    ok('board: missed-ping lease returns of 2 machines mark job flagged',
+       c_cl2 == 200 and jfl_rec.get('state') == 'flagged' and jfl_rec.get('returns', 0) == 2,
        str(jfl_rec))
 
     # Bad-signature per-IP rate limit -> 3rd bad sig gets 429, while verify_busy / verify_timeout MUST NOT count!

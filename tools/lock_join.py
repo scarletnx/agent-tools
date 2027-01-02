@@ -62,6 +62,7 @@ DEFAULT_TEST_TIMEOUT_SEC = 1800
 DEFAULT_TASK_TIMEOUT_SEC = 7200
 MAX_HTTP_RESPONSE_BYTES = 2 * 1024 * 1024
 PING_LEAST_SEC, PING_MOST_SEC = 15, 120
+NOT_NOW_SEC = 60, 600                # a task that the board did not give is asked for again after so long, at first and at most
 TASK_DISK_LEFT_GB = 1.0              # a task that leaves less free is stopped
 TASK_LOG_MOST = 1 << 30              # ... and one that prints more
 TASK_OUTPUT_MOST = 128 << 20         # what is read of ctest's list and of the results
@@ -2313,10 +2314,7 @@ def cmd_status(args):
     for m in machines:
         name = m.get('name') or m.get('principal') or '?'
         state = m.get('state') or m.get('status') or '?'
-        busy = 'yes' if m.get('busy') else 'no'
-        print('  machine %-16s state=%-10s busy=%-3s speed=%.2f' % (
-            name, state, busy, float(m.get('speed', 1.0)),
-        ))
+        print('  machine %-16s state=%-10s speed=%.2f' % (name, state, float(m.get('speed', 1.0))))
     for j in jobs[:20]:
         print('  job #%-5s %-12s %s/%s state=%-14s trust=%s' % (
             j.get('job_id', '?'), str(j.get('sha', ''))[:10],
@@ -2550,6 +2548,7 @@ def run_worker(args):
         seen_path = os.path.join(state_dir, 'seen-msgs.json')
         seen_msgs = _prune_seen_msgs(read_json(seen_path, {}), int(time.time()))
         next_idle_ping = 0.0
+        not_now = {}        # job id: (not before, how long that was), of the tasks that the board did not give
         revoked = RevokedKeys(cfg['board_url'], cfg['owner_signers'], os.path.join(state_dir, 'revoked.json'))
 
         while not stop_event[0]:
@@ -2601,6 +2600,7 @@ def run_worker(args):
                     except (ValueError, TypeError):
                         my_speed = 1.0
 
+                not_now = {j: v for j, v in not_now.items() if any(isinstance(i, dict) and i.get('job_id') == j for i in data['jobs'])}
                 for item in data['jobs']:
                     if stop_event[0] or os.path.exists(stop_path):
                         break
@@ -2635,7 +2635,7 @@ def run_worker(args):
 
                     msg_id = verified['msg_id']
                     job = verified['parsed']
-                    if msg_id in seen_msgs:
+                    if msg_id in seen_msgs or time.monotonic() < not_now.get(job_id, (0, 0))[0]:
                         continue
                     if job['worker'] != 'any' and job['worker'] != cfg['worker_id']:
                         continue
@@ -2683,6 +2683,11 @@ def run_worker(args):
                     ccode, cresp = board_post_signed(cfg['board_url'], '/api/v1/claim', claim_txt)
                     if ccode != 200:
                         _log('claim job #%d declined (%d: %s)' % (job_id, ccode, cresp.get('error', '')))
+                        if cresp.get('error') == 'not_available':
+                            # A task stays in the list until it is over, and the board does not say why it is not for this
+                            # machine: most often another one is at it. So ask again later, and later still.
+                            wait = min(NOT_NOW_SEC[1], 2 * not_now.get(job_id, (0, NOT_NOW_SEC[0] / 2))[1])
+                            not_now[job_id] = (time.monotonic() + wait, wait)
                         continue
 
                     # Guard against board swapping job payload between GET /jobs and POST /claim
