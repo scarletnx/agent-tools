@@ -703,7 +703,8 @@ class SwarmBoard:
         with self._lock:
             self._begin_immediate()
             try:
-                self._add_rate(bucket, now)
+                if self._count_rate(bucket, now - BAD_SIG_WINDOW_SEC) < self.max_bad_sigs_per_ip_hour:
+                    self._add_rate(bucket, now)      # past the limit one more says nothing new, and a flood would fill the disk
                 self._commit()
             except BaseException:
                 self._rollback()

@@ -178,6 +178,8 @@ forged = lambda txt: txt.replace('load1=0.10', 'load1=0.20')
 n = len(runs)
 codes = [call(b2.handle_ping, forged(ping(w1)))[0] for _ in range(10)]
 ok('a message that somebody else changed is refused', set(codes) == {403}, codes)
+rows = b2.conn.execute("SELECT COUNT(*) FROM rate_limits WHERE bucket LIKE 'forged:%'").fetchone()[0]
+ok('... and past the limit the board writes no more of them down', rows == 5, rows)
 code, r = call(b2.handle_ping, ping(w1))
 ok('... and after all that, from the same address, the approved key is heard', code == 200, r)
 ok('... its join too', join(b2, w1, w1_pub, 'one')[0][0] == 200 and [join(b2, w1, w1_pub, 'one')[0][0] for _ in range(5)] == [200] * 5)
