@@ -350,6 +350,20 @@ def sign_bytes(payload_bytes, namespace, key_path):
     return sig.strip() + '\n'
 
 
+def signature_fingerprint(sig_text):
+    """The fingerprint of the key that an SSH signature names, read from the signature itself without ssh-keygen, so that
+    who verifies can turn away a key it does not know before it costs a process. '' when it is no ed25519 signature.
+    It proves nothing: anybody can write another's key there."""
+    try:
+        blob = base64.b64decode(''.join(sig_text.replace(SIG_BEGIN, '').replace(SIG_END, '').split()), validate=True)
+        size = int.from_bytes(blob[10:14], 'big')
+        if blob[:10] != b'SSHSIG\x00\x00\x00\x01' or len(blob) < 14 + size:
+            return ''
+        return pubkey_fingerprint('ssh-ed25519 ' + base64.b64encode(blob[14:14 + size]).decode('ascii'))
+    except (ValueError, ProtoError):
+        return ''
+
+
 def _run_verify_with_file(payload_bytes, sig_text, namespace, allowed_signers_path,
                           timeout=SSH_VERIFY_TIMEOUT_SEC, sem=None):
     """Run ssh-keygen -Y find-principals + verify against ALLOWED_SIGNERS_PATH.
@@ -918,6 +932,16 @@ def validate_result_fields(fields, now=None, check_ts=True):
             raise ProtoError('false_green', 'status=pass forbidden when total=0, failed>0, notrun>0, or truncated_count>0')
         if any(st in ('fail', 'timeout', 'notrun') for st, _s in tests.values()):
             raise ProtoError('false_green', 'status=pass forbidden when per-test entries contain fail/timeout/notrun')
+
+    # the sums say what the entries say: a failure that is counted and not listed, or a test that is neither, is no result
+    listed = [st for st, _s in tests.values()]
+    for said, kinds in ((passed, ('pass',)), (failed, ('fail', 'timeout')), (skipped, ('skipped',)), (notrun, ('notrun',))):
+        seen = sum(1 for st in listed if st in kinds)
+        if seen > said or (seen < said and not truncated_count):
+            raise ProtoError('bad_sums', '%d %s, and the entries have %d' % (said, '/'.join(kinds), seen))
+    if total != passed + failed + skipped + notrun or total != len(listed) + truncated_count:
+        raise ProtoError('bad_sums', 'total=%d is not the sum of its parts, or of the %d entries and the %d left out' % (
+            total, len(listed), truncated_count))
 
     fails.sort(key=lambda x: x[0])
     return {

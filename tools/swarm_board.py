@@ -60,6 +60,10 @@ DEFAULT_MAX_OPEN_JOBS_PER_OWNER = 20
 DEFAULT_MAX_BAD_SIGS_PER_IP_HOUR = 20
 BAD_SIG_WINDOW_SEC = 3600
 
+PENDING_JOIN_SEC = 72 * 3600    # a join that nobody approves is forgotten after this
+PUBLIC_TIME_SEC = 3600          # the finest time that the public answers give
+
+BAD_TEST = frozenset(('fail', 'timeout'))
 INCONCLUSIVE_STATUSES = frozenset(('timeout', 'aborted_low_ram', 'refused'))
 TRANSIENT_VERIFY_ERROR_CODES = frozenset(('verify_timeout', 'verify_busy'))
 AUTH_ERROR_CODES = frozenset((
@@ -269,11 +273,24 @@ def _unpack_test_entry(entry):
     return None, 0.0, ''
 
 
+def _public_time(ts):
+    return int(ts) - int(ts) % PUBLIC_TIME_SEC
+
+
 def _serialize_test_entry(entry):
     st, secs, reason = _unpack_test_entry(entry)
     if reason:
         return [st, float(secs), reason]
     return [st, float(secs)]
+
+
+def rate_address(ip):
+    """What an address counts as where the board limits how often one may ask: an IPv6 one as its /64, which one person has
+    whole; an IPv4 one as itself, also when it comes inside IPv6."""
+    a = ipaddress.ip_address(str(ip).split('%')[0])
+    if a.version == 6 and a.ipv4_mapped:
+        a = a.ipv4_mapped
+    return str(a) if a.version == 4 else str(ipaddress.ip_network((a, 64), strict=False))
 
 
 def _compare_results(r1, r2):
@@ -282,7 +299,9 @@ def _compare_results(r1, r2):
 
     Tests run by only one side or marked `notrun` on either side are reported separately
     so honest OS/platform differences (e.g. Linux vs FreeBSD test registration) never
-    trigger false disputes or worker penalties.
+    trigger false disputes or worker penalties. But they corroborate each other (`verified`)
+    only when nothing else speaks against it: the same status, the same number of failures,
+    and no failure or timeout that the other side did not have.
     """
     t1 = r1.get('tests') or {}
     t2 = r2.get('tests') or {}
@@ -323,7 +342,10 @@ def _compare_results(r1, r2):
     hard_fail = ('build_failed', 'configure_failed', 'runner_failed')
     if shared_tests:
         agree = (len(mismatched_tests) == 0)
-        corroborated = agree
+        corroborated = (agree and r1.get('status') == r2.get('status') and r1.get('failed') == r2.get('failed')
+                        and not any((_unpack_test_entry(t1.get(n))[0] in BAD_TEST) != (_unpack_test_entry(t2.get(n))[0] in BAD_TEST)
+                                    for n in all_names)
+                        and not any(_unpack_test_entry(t.get(n))[0] == 'timeout' for t in (t1, t2) for n in all_names))
     else:
         # Zero tests overlapped as executed on both sides.
         # Only corroborate when both hit the exact same hard build/configure/runner failure;
@@ -604,6 +626,7 @@ class SwarmBoard:
         """Must be called inside an active BEGIN IMMEDIATE transaction."""
         self.conn.execute('DELETE FROM seen_msgs WHERE expires_at < ?', (now,))
         self.conn.execute('DELETE FROM rate_limits WHERE ts < ?', (now - 86400,))
+        self.conn.execute("DELETE FROM keys WHERE status = 'pending' AND updated_at < ?", (now - PENDING_JOIN_SEC,))
 
     def _expire_stale_leases(self, now):
         """Expire leases past expires_at, requeue slots, and flag jobs after MAX_JOB_RETURNS.
@@ -688,7 +711,7 @@ class SwarmBoard:
 
     def _snapshot_known_pubkeys(self):
         with self._lock:
-            rows = self.conn.execute('SELECT fp, pubkey FROM keys').fetchall()
+            rows = self.conn.execute("SELECT fp, pubkey FROM keys WHERE status = 'approved'").fetchall()
         return [(_safe_principal_label(r['fp']), r['pubkey']) for r in rows]
 
     def _verify_msg(self, raw_text, msg_type, *, allowed_signers=None, pubkeys=None,
@@ -697,6 +720,7 @@ class SwarmBoard:
         signatures per IP, and map errors to BoardError."""
         ts_now = self.now() if now is None else int(now)
         self._check_bad_sig_rate_limit(client_ip, ts_now)
+        self._refuse_cheaply(raw_text, msg_type, client_ip, ts_now)
         try:
             return self.sp.parse_and_verify(
                 raw_text, msg_type,
@@ -708,6 +732,8 @@ class SwarmBoard:
                 sem=self.verify_sem,
             )
         except self.sp.ClockSkewError as ce:
+            if self_signed:
+                self._record_bad_sig(client_ip, ts_now)
             raise BoardError(400, 'clock_skew', ce.detail, extra={
                 'board_ts': ce.board_ts,
                 'msg_ts': ce.msg_ts,
@@ -720,7 +746,34 @@ class SwarmBoard:
             if pe.code in AUTH_ERROR_CODES:
                 self._record_bad_sig(client_ip, ts_now)
                 raise BoardError(403, pe.code, pe.detail)
+            if self_signed:
+                # anybody can sign a join: one that does not hold costs its address as much as a bad signature
+                self._record_bad_sig(client_ip, ts_now)
             raise BoardError(400, pe.code, pe.detail)
+
+    def _refuse_cheaply(self, raw_text, msg_type, client_ip, now):
+        """Turn away, before ssh-keygen runs, what it could only confirm: a message seen before (a task's text is there for
+        everybody to read and send again), and one of a key that is not approved. Only an approved key costs the board a
+        process, and a join, which has its own limit for each address."""
+        try:
+            _payload, _fields, sig, msg_id, _raw = self.sp.extract_envelope(raw_text, msg_type)
+        except self.sp.ProtoError as pe:
+            raise BoardError(400, pe.code, pe.detail)
+        with self._lock:
+            if self.conn.execute('SELECT 1 FROM seen_msgs WHERE msg_id = ? AND expires_at >= ?', (msg_id, now)).fetchone():
+                raise BoardError(409, 'replay_detected', 'duplicate msg_id rejected')
+            if msg_type == 'ADMIN':
+                return
+            row = self.conn.execute('SELECT status FROM keys WHERE fp = ?', (self.sp.signature_fingerprint(sig),)).fetchone()
+        status = row['status'] if row else ''
+        if msg_type == 'JOIN':
+            if status in ('revoked', 'suspended'):
+                raise BoardError(403, 'key_' + status, 'key is %s' % status)
+        elif not status:
+            self._record_bad_sig(client_ip, now)
+            raise BoardError(403, 'untrusted_signer', 'unknown key')
+        elif status != 'approved':
+            raise BoardError(403, ('key_' if msg_type == 'JOB' else 'worker_') + status, 'key status is %s' % status)
 
     def _get_job_slot_occupancy(self, job_id):
         """Return (active_by_slot, filled_by_slot, participated_fps, participated_owners).
@@ -1263,8 +1316,7 @@ class SwarmBoard:
                 _sfp, _spr, test_ref = self._compute_weights_locked()
 
                 rows = self.conn.execute(
-                    """SELECT job_id, created_at, requester_owner, owner_priority_until,
-                              tests_kind, tests_raw, raw_signed, slots_needed
+                    """SELECT job_id, created_at, owner_priority_until, tests_kind, tests_raw, raw_signed, slots_needed
                        FROM jobs
                        WHERE state IN ('open', 'disputed') AND exp >= ?
                        ORDER BY job_id ASC""",
@@ -1282,11 +1334,10 @@ class SwarmBoard:
                     )
                     if not has_free:
                         continue
-                    # NEVER expose is_audit, is_canary, expected_json, slots_needed, or peer results!
+                    # NEVER expose is_audit, is_canary, expected_json, slots_needed, the asker, or peer results!
                     jobs_out.append({
                         'job_id': jid,
-                        'created_at': int(r['created_at']),
-                        'requester_owner': r['requester_owner'],
+                        'created_at': _public_time(r['created_at']),
                         'owner_priority_until': int(r['owner_priority_until']),
                         'est_weight_s': self._estimate_job_weight_s(r['tests_kind'], r['tests_raw'], test_ref),
                         'raw_signed': r['raw_signed'],
@@ -1696,7 +1747,7 @@ class SwarmBoard:
                     # Dual-run / tie-breaker evaluation across definitive results
                     def_rows = self.conn.execute(
                         """SELECT result_id, slot, worker_fp, worker_principal, worker_owner,
-                                  status, isa_json, tests_json
+                                  status, failed, isa_json, tests_json
                            FROM results
                            WHERE job_id = ? AND status NOT IN ('timeout', 'aborted_low_ram', 'refused')
                            ORDER BY slot ASC, result_id ASC""",
@@ -1711,6 +1762,7 @@ class SwarmBoard:
                             'worker_principal': dr['worker_principal'],
                             'worker_owner': dr['worker_owner'],
                             'status': dr['status'],
+                            'failed': int(dr['failed']),
                             'isa': sorted(set(json.loads(dr['isa_json'] or '[]'))),
                             'tests': json.loads(dr['tests_json'] or '{}'),
                         })
@@ -1955,8 +2007,7 @@ class SwarmBoard:
                 res_obj = {
                     'result_id': int(rr['result_id']),
                     'worker_principal': rr['worker_principal'],
-                    'worker_owner': rr['worker_owner'],
-                    'received_at': int(rr['received_at']),
+                    'received_at': int(rr['received_at']) if local_operator else _public_time(rr['received_at']),
                     'status': rr['status'],
                     'total': int(rr['total']),
                     'passed': int(rr['passed']),
@@ -1966,14 +2017,13 @@ class SwarmBoard:
                     'truncated_count': int(rr['truncated_count']),
                     'elapsed_s': float(rr['elapsed_s']),
                     'log_sha256': rr['log_sha256'],
-                    'cpu': rr['cpu'],
                     'isa': json.loads(rr['isa_json'] or '[]'),
                     'tests': json.loads(rr['tests_json'] or '{}'),
                     'fails': json.loads(rr['fails_json'] or '[]'),
                     'trust_state': rr['trust_state'],
                 }
                 if local_operator:
-                    res_obj['peak_rss_mb'] = int(rr['peak_rss_mb'])
+                    res_obj.update(peak_rss_mb=int(rr['peak_rss_mb']), worker_owner=rr['worker_owner'], cpu=rr['cpu'])
                 results_by_job.setdefault(int(rr['job_id']), []).append(res_obj)
 
         jobs_out = []
@@ -1992,10 +2042,8 @@ class SwarmBoard:
             comp = json.loads(jr['comparison_json'] or '{}')
             jobj = {
                 'job_id': jid,
-                'created_at': int(jr['created_at']),
-                'exp': int(jr['exp']),
-                'requester_principal': jr['requester_principal'],
-                'requester_owner': jr['requester_owner'],
+                'created_at': int(jr['created_at']) if local_operator else _public_time(jr['created_at']),
+                'exp': int(jr['exp']) if local_operator else _public_time(jr['exp']),
                 'sha': jr['sha'],
                 'machine': jr['machine'],
                 'mode': jr['mode'],
@@ -2010,6 +2058,8 @@ class SwarmBoard:
                 'results': jresults,
             }
             if local_operator:
+                jobj['requester_principal'] = jr['requester_principal']
+                jobj['requester_owner'] = jr['requester_owner']
                 jobj['slots_needed'] = int(jr['slots_needed'])
                 jobj['is_audit'] = bool(jr['is_audit'])
                 jobj['is_canary'] = bool(jr['is_canary'])
@@ -2029,25 +2079,17 @@ class SwarmBoard:
                     'trust_state': jr['trust_state'],
                     'comparison': {} if hide_results else comp,
                     'results': [
-                        {
-                            'result_id': res['result_id'],
-                            'worker_principal': res['worker_principal'],
-                            'worker_owner': res['worker_owner'],
-                            'status': res['status'],
-                            'cpu': res['cpu'],
-                            'isa': res['isa'],
-                            'tests': res['tests'],
-                            'fails': res['fails'],
-                            'trust_state': res['trust_state'],
-                        }
+                        {k: res[k] for k in ('result_id', 'worker_principal', 'worker_owner', 'status', 'cpu', 'isa', 'tests',
+                                             'fails', 'trust_state') if k in res}
                         for res in jresults
                     ],
                 })
         return jobs_out, disputes_out
 
     def handle_get_status(self):
-        """Public status endpoint: per-worker exposes ONLY name, state, speed, and busy.
-        Strips quiet_utc, load, RAM, disk, schedule, and host telemetry."""
+        """Public status endpoint: per-worker exposes ONLY name, state, speed, and busy, of the machines that the operator
+        approved (not of who only asks, waits, or was revoked). Strips owners, processors, quiet_utc, load, RAM, disk, schedule, and host telemetry, and gives no
+        time finer than the hour."""
         now = self.now()
         with self._lock:
             self._begin_immediate()
@@ -2064,7 +2106,8 @@ class SwarmBoard:
                 for r in self.conn.execute("SELECT DISTINCT worker_fp FROM leases WHERE state = 'active'").fetchall()
             }
             krows = self.conn.execute(
-                'SELECT fp, principal, status, speed FROM keys ORDER BY principal ASC, fp ASC',
+                """SELECT fp, principal, status, speed FROM keys
+                   WHERE status IN ('approved', 'suspended') AND roles_json LIKE '%"run"%' ORDER BY principal ASC, fp ASC""",
             ).fetchall()
             machines = [
                 {
@@ -2282,10 +2325,10 @@ class SwarmRequestHandler(http.server.BaseHTTPRequestHandler):
                 for part in reversed(val.split(',')):
                     cand = part.strip()
                     try:
-                        return str(ipaddress.ip_address(cand))
+                        return rate_address(cand)
                     except ValueError:
                         continue
-        return self.client_address[0] if self.client_address else '127.0.0.1'
+        return rate_address(self.client_address[0]) if self.client_address else '127.0.0.1'
 
     def _send_json(self, status, payload):
         body = (json.dumps(payload, sort_keys=True, separators=(',', ':')) + '\n').encode('utf-8')

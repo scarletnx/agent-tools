@@ -1264,9 +1264,10 @@ try:
         raise sb_busy.sp.ProtoError('verify_busy', 'busy')
     sb_busy.sp.parse_and_verify = _raise_busy
     busy_codes = []
+    busy_txt = sp.build_signed_job(ok_sha, 'ps3', 'hle', 'regex', '^busy$', k_req)[0]
     for _ in range(4):
         try:
-            sb_busy._verify_msg('x', 'JOB', pubkeys=[], client_ip='198.51.100.9')
+            sb_busy._verify_msg(busy_txt, 'JOB', pubkeys=[], client_ip='198.51.100.9')
         except sb_mod.BoardError as be:
             busy_codes.append((be.status, be.code))
     sb_busy.sp.parse_and_verify = orig_pv

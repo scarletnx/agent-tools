@@ -1,0 +1,254 @@
+#!/bin/bash
+# Gate test of what tools/swarm_board.py refuses and hides: no ssh-keygen for a key that is not approved, a message seen
+# before or a bad join beyond the address's share; an IPv6 /64 counts as one address; a join nobody approved goes after
+# 72 hours and is in no public answer; one machine's failure is never "verified"; a result's sums must add up; and the
+# public answers hold no owner, no processor and no time finer than the hour.
+set -u
+export LC_ALL=C.UTF-8
+TOOLS=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+python3 - "$TOOLS" "$T" <<'PY'
+import json, os, subprocess, sys
+tools, tmp = sys.argv[1:]
+sys.dont_write_bytecode = True
+sys.path.insert(0, tools)
+import swarm_board as sb
+import swarm_proto as sp
+
+bad = []
+
+
+def ok(name, cond, extra=''):
+    print(('ok   ' if cond else 'FAIL ') + name + ('' if cond or extra == '' else '\n     | %s' % (extra,)))
+    if not cond:
+        bad.append(name)
+
+
+def key(name):
+    path = os.path.join(tmp, name)
+    subprocess.run(['ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', 't', '-f', path], check=True)
+    pub = sp.normalize_pubkey(open(path + '.pub').read().strip())
+    return path, pub, sp.pubkey_fingerprint(pub)
+
+
+owner, owner_pub, _ = key('owner')
+asker, asker_pub, asker_fp = key('asker')
+w1, w1_pub, w1_fp = key('w1')
+w2, w2_pub, w2_fp = key('w2')
+w3, w3_pub, w3_fp = key('w3')
+owners = os.path.join(tmp, 'owners')
+open(owners, 'w').write('boss ' + owner_pub + '\n')
+
+clock = [1_800_001_234]
+runs = []       # one entry for each message that was given to ssh-keygen
+board_sp = sb._load_proto()
+real_b = board_sp._run_verify_with_file
+
+
+def counted(*a, **k):
+    runs.append(1)
+    return real_b(*a, **k)
+
+
+board_sp._run_verify_with_file = counted
+
+
+def board(name, **kw):
+    kw.setdefault('audit_rate', 0.0)
+    kw.setdefault('owner_priority_sec', 0)
+    kw.setdefault('max_joins_per_ip_day', 50)
+    return sb.SwarmBoard(os.path.join(tmp, name + '.db'), owners, clock=lambda: clock[0], **kw)
+
+
+def call(fn, *a, **k):
+    try:
+        return fn(*a, **k)
+    except sb.BoardError as e:
+        return e.status, e.to_dict()
+
+
+PROFILE = {'os': 'linux', 'os_ver': '6.1', 'arch': 'x86_64', 'cpu': 'AMD Ryzen 9 5900X', 'isa': ['avx', 'avx2'], 'cores': 4,
+           'threads': 8, 'load1': 0.1, 'ram_gb': 16.0, 'avail_ram_gb': 12.0, 'swap_gb': 0.0, 'disk_free_gb': 100.0,
+           'disk_gb': 50.0, 'gpus': [], 'allowed_gpus': [], 'vulkan': False, 'quiet_utc': 'none', 'probe_tests': {}}
+
+
+def join(b, k, pub, name, ip='192.0.2.1'):
+    txt, _ = sp.build_signed_join(dict(PROFILE, worker=name, pubkey=pub), k, now=clock[0])
+    return call(b.handle_join, txt, ip), txt
+
+
+def approve(b, pub, name, who, roles):
+    txt, _ = sp.build_signed_admin('approve', owner, target_pubkey=pub, target_fp=sp.pubkey_fingerprint(pub),
+                                   principal=name, owner=who, roles=roles, now=clock[0])
+    r = call(b.handle_admin, txt)
+    assert r[0] == 200, r
+
+
+def ping(k, lease='none', job=0):
+    return sp.build_signed_ping(lease, job, 0.0, 0.1, 8.0, 50.0, 30, k, now=clock[0])[0]
+
+
+def job(k, tests='^x$'):
+    return sp.build_signed_job('a' * 40, 'ps3', 'hle', 'regex', tests, k, now=clock[0])[0]
+
+
+def result(k, lease, jid, tests, status='pass', isa=('avx', 'avx2'), **over):
+    n = {s: sum(1 for v in tests.values() if v == s) for s in ('pass', 'fail', 'timeout', 'skipped', 'notrun')}
+    f = {'lease_id': lease, 'job_id': jid, 'sha': 'a' * 40, 'status': status, 'total': len(tests), 'passed': n['pass'],
+         'failed': n['fail'] + n['timeout'], 'skipped': n['skipped'], 'notrun': n['notrun'], 'elapsed_s': 3.0,
+         'peak_rss_mb': 100, 'log_sha256': '0' * 64, 'cpu': PROFILE['cpu'], 'isa': list(isa)}
+    f.update(over)
+    return sp.build_signed_result(f, {t: (s, 1.0) for t, s in tests.items()}, [], k, now=clock[0])[0]
+
+
+def claim(b, k, jid):
+    txt, _ = sp.build_signed_claim(jid, 10.0, 8.0, 50.0, 2, k, now=clock[0])
+    r = call(b.handle_claim, txt)
+    assert r[0] == 200, r
+    return r[1]['lease_id']
+
+
+# ---------------------------------------------------------------- what costs an ssh-keygen
+b = board('keys')
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+approve(b, w1_pub, 'one', 'annika', 'run')
+(code, _), _ = join(b, w2, w2_pub, 'two')
+ok('a join of a new key waits for approval', code == 201, code)
+runs.clear()
+codes = [call(b.handle_ping, ping(w2), '192.0.2.9') for _ in range(40)]
+ok('a key that waits for approval costs no ssh-keygen, however often it asks', not runs, len(runs))
+ok('... and is told so', all(c[0] == 403 and c[1]['error'] == 'worker_pending' for c in codes), codes[-1])
+approve(b, w2_pub, 'two', 'bobby', 'run')
+code, r = call(b.handle_ping, ping(w2), '192.0.2.9')
+ok('... and once approved it is heard at once', code == 200, r)
+
+runs.clear()
+code, r = call(b.handle_ping, ping(w3), '192.0.2.8')
+ok('a key that nobody knows is refused', code == 403 and r['error'] == 'untrusted_signer', r)
+ok('... without an ssh-keygen', not runs, len(runs))
+
+txt = job(asker)
+code, r = call(b.handle_post_job, txt, '192.0.2.7')
+ok('an asker gives a task', code == 201, r)
+runs.clear()
+codes = [call(b.handle_post_job, txt, '192.0.2.66')[0] for _ in range(30)]
+ok('the same task sent again costs no ssh-keygen (anybody can read it on the board)', not runs and set(codes) == {409},
+   '%d, %s' % (len(runs), set(codes)))
+
+b2 = board('joins', max_bad_sigs_per_ip_hour=5)
+txt, _ = sp.build_signed_join(dict(PROFILE, worker='late', pubkey=w3_pub), w3, now=clock[0] - 4000)
+runs.clear()
+codes = [call(b2.handle_join, txt, '192.0.2.5')[0] for _ in range(30)]
+ok('a join whose fields do not hold counts against its address', codes[-1] == 429 and len(runs) <= 5, '%s %d' % (codes[-1], len(runs)))
+
+# ---------------------------------------------------------------- an address
+if not hasattr(sb, "rate_address"):
+    sb.rate_address = str
+ok('an IPv6 /64 is one address', sb.rate_address('2001:db8:1:2:aaaa::1') == sb.rate_address('2001:db8:1:2:bbbb::9'))
+ok('... and another /64 is another', sb.rate_address('2001:db8:1:2::1') != sb.rate_address('2001:db8:1:3::1'))
+ok('an IPv4 address stands for itself, also inside IPv6',
+   sb.rate_address('203.0.113.7') == '203.0.113.7' == sb.rate_address('::ffff:203.0.113.7'))
+
+
+class H(sb.SwarmRequestHandler):
+    def __init__(self, xff, peer):
+        self.headers = {'X-Forwarded-For': xff} if xff else {}
+        self.client_address = (peer, 1)
+        self.server = type('S', (), {'trust_proxy_header': 'X-Forwarded-For'})()
+
+
+ok('the board counts so what the proxy says and who connects',
+   H('1.2.3.4, 2001:db8:5:6:7::8', '127.0.0.1')._client_ip() == H('', '2001:db8:5:6::1')._client_ip())
+
+# ---------------------------------------------------------------- joins that nobody approves
+b = board('old')
+approve(b, w1_pub, 'one', 'annika', 'run')
+join(b, w2, w2_pub, 'two')
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+st = b.handle_get_status()[1]
+ok('the public answer has the approved machine alone, not who waits or only asks', [m['name'] for m in st['machines']] == ['one'], st['machines'])
+ok('... and the operator sees who waits', {m['name'] for m in b.get_local_status()['machines']} == {'one', 'two', 'annika'})
+clock[0] += 71 * 3600
+b.handle_get_status()
+ok('a join waits 71 hours', len(b.get_local_status()['machines']) == 3)
+clock[0] += 2 * 3600
+b.handle_get_status()
+ok('... and is gone after 72', sorted(m['name'] for m in b.get_local_status()['machines']) == ['annika', 'one'])
+
+# ---------------------------------------------------------------- what two machines say of one task
+P = {'t1': 'pass', 't2': 'pass'}
+
+
+def both(name, a, c, sa='pass', sc='pass'):
+    """The trust that a task gets from one's machine saying A and the other's saying C"""
+    b = board(name, audit_rate=1.0, cross_owner_fallback_sec=0)
+    approve(b, asker_pub, 'annika', 'annika', 'ask')
+    approve(b, w1_pub, 'one', 'annika', 'run')
+    approve(b, w2_pub, 'two', 'bobby', 'run')
+    jid = call(b.handle_post_job, job(asker))[1]['job_id']
+    for k, t, s in ((w1, a, sa), (w2, c, sc)):
+        r = call(b.handle_post_result, result(k, claim(b, k, jid), jid, t, s))
+        assert r[0] == 200, r
+    return b, r[1]['trust_state'], b.get_local_status()
+
+
+_, trust, _ = both('same', P, P)
+ok('two machines that pass the same tests verify each other', trust == 'verified', trust)
+for name, c, sc in (('fail', dict(P, only='fail'), 'fail'), ('timeout', dict(P, only='timeout'), 'fail'),
+                    ('notrun', dict(P, only='notrun'), 'partial')):
+    _, trust, _ = both('one-' + name, P, c, sc=sc)
+    ok('a %s that one side alone has is never verified' % name, trust not in ('verified', 'verified_same_owner'), trust)
+_, trust, _ = both('late', dict(P, t3='timeout'), dict(P, t3='pass'), sa='fail')
+ok('a timeout here and a pass there is never verified', trust != 'verified', trust)
+_, trust, st = both('words', P, P, sa='pass', sc='fail')
+ok('the same tests with another verdict are never verified', trust != 'verified', trust)
+ok('... and nobody is punished for it', all(m['state'] == 'approved' and not m['warn_count'] for m in st['machines']))
+_, trust, _ = both('fails', dict(P, t3='fail'), dict(P, t3='fail'), 'fail', 'fail')
+ok('the same failure on both is verified', trust == 'verified', trust)
+
+# ---------------------------------------------------------------- sums
+b = board('sums')
+approve(b, asker_pub, 'annika', 'annika', 'ask')
+approve(b, w1_pub, 'one', 'annika', 'run')
+jid = call(b.handle_post_job, job(asker))[1]['job_id']
+lease = claim(b, w1, jid)
+for name, over in (('a total that is not the sum', {'total': 9}), ('more passes than the tests listed', {'total': 5, 'passed': 5}),
+                   ('a failure that is counted and not listed', {'status': 'fail', 'passed': 1, 'failed': 1}),
+                   ('tests left out that nobody counts', {'status': 'partial', 'total': 3, 'passed': 3})):
+    f = dict(over)
+    code, r = call(b.handle_post_result, result(w1, lease, jid, P, f.pop('status', 'pass'), **f))
+    ok('a result is refused: ' + name, code == 400 and r['error'] == 'bad_sums', r)
+code, r = call(b.handle_post_result, result(w1, lease, jid, P, 'partial', total=3, passed=3, truncated_count=1))
+ok('a result that says what it left out is taken', code == 200, r)
+
+# ---------------------------------------------------------------- what everybody may read
+b, _, _ = both('public', P, P)
+for what, got in (('status', b.handle_get_status()[1]), ('jobs', None)):
+    if got is None:
+        call(b.handle_post_job, job(asker, '^y$'))
+        got = b.handle_get_jobs()[1]
+        ok('the open tasks are there for the workers', len(got['jobs']) == 1 and 'raw_signed' in got['jobs'][0])
+    keys, times = set(), []
+
+    def walk(v, name=''):
+        if isinstance(v, dict):
+            for k, x in v.items():
+                keys.add(k)
+                walk(x, k)
+        elif isinstance(v, list):
+            for x in v:
+                walk(x, name)
+        elif isinstance(v, int) and v > 10 ** 9 and name not in ('now', 'owner_priority_until'):
+            times.append((name, v))
+    walk(got)
+    text = json.dumps(got)
+    ok('public %s: no owner, no processor' % what,
+       not [k for k in keys if k.endswith('_owner') or k in ('owner', 'cpu', 'requester_principal')]
+       and not [w for w in ('Ryzen', 'annika', 'bobby') if w in text], sorted(keys))
+    ok('public %s: no time finer than the hour' % what, all(v % 3600 == 0 for _, v in times), times)
+ok('the operator still sees them', 'Ryzen' in json.dumps(b.get_local_status()))
+
+print('%d failed' % len(bad))
+sys.exit(bool(bad))
+PY
